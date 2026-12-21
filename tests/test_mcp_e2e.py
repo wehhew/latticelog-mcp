@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""
+Gate 2 End-to-End stdio verification harness for `wehhew/latticelog_mcp`.
+Pure Python 3 standard library (zero third-party dependencies).
+
+Verifies:
+1. Legacy (2025-11-25) & Modern stateless (2026-07-28) NDJSON stdio flows
+2. Notification silence, -32700/-32601/-32600 error codes, >4 MiB line guard
+3. All 6 MCP tools (including scan_workspace on a real temp git repo with UTF-8 path + invalid path)
+4. Scale-500 release-mode demand-driven TouchedPkgReach timing & proof_nodes
+5. 100% byte-for-byte parity between Wasm (moonrun) and Native after stripping timing fields
+6. 200 consecutive simulate_what_if requests with RSS sampling at #50 / #100 / #200
+7. Zero non-JSON stdout lines and clean exit code 0 on stdin EOF
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+TIMING_KEYS = {"eval_us", "collect_us"}
+
+
+def find_binary(pattern: str) -> Path:
+    matches = sorted((ROOT / "_build").rglob(pattern))
+    release = [m for m in matches if "release" in m.parts and "test" not in m.parts]
+    if not release:
+        raise FileNotFoundError(f"Could not find release binary matching {pattern}")
+    return release[0]
+
+
+def strip_timings(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: strip_timings(v) for k, v in obj.items() if k not in TIMING_KEYS}
+    if isinstance(obj, list):
+        return [strip_timings(v) for v in obj]
+    return obj
+
+
+def read_rss_kb(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except OSError:
+        return None
+    return None
+
+
+def make_scale500_edges() -> list[list[str]]:
+    edges: list[list[str]] = []
+    seen: set[str] = set()
+
+    def add_edge(u: int, v: int) -> None:
+        key = f"{u}->{v}"
+        if u != v and key not in seen:
+            seen.add(key)
+            edges.append([f"pkg_{u}", f"pkg_{v}"])
+
+    for i in range(10):
+        add_edge(i + 1, i)
+    add_edge(8, 9)
+    seed = 20261221
+    mask = 0x7FFFFFFFFFFFFFFF
+    while len(edges) < 2458:
+        seed = (seed * 6364136223846793005 + 1442695040888963407) & mask
+        u = (seed >> 16) % 500
+        seed = (seed * 6364136223846793005 + 1442695040888963407) & mask
+        v = (seed >> 16) % 500
+        if v >= 12:
+            add_edge(u, v)
+    return edges
+
+
+class McpProc:
+    def __init__(self, cmd: list[str], label: str) -> None:
+        self.label = label
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=False,
+        )
+        self.next_id = 1
+        self.non_json_lines = 0
+
+    def send_raw(self, raw_bytes: bytes) -> None:
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(raw_bytes)
+        self.proc.stdin.flush()
+
+    def read_msg(self) -> tuple[dict[str, Any], float]:
+        assert self.proc.stdout is not None
+        t0 = time.perf_counter()
+        line = self.proc.stdout.readline()
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        if not line:
+            stderr_txt = self.proc.stderr.read().decode("utf-8", errors="replace") if self.proc.stderr else ""
+            raise RuntimeError(f"[{self.label}] Unexpected EOF on stdout. stderr={stderr_txt!r}")
+        text = line.decode("utf-8").rstrip("\r\n")
+        if text.startswith("Content-Length:"):
+            self.non_json_lines += 1
+            raise RuntimeError(f"[{self.label}] Forbidden Content-Length header on stdout: {text!r}")
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError as exc:
+            self.non_json_lines += 1
+            raise RuntimeError(f"[{self.label}] Non-JSON stdout line: {text!r} ({exc})") from exc
+        return obj, dt_ms
+
+    def rpc(self, method: str, params: dict[str, Any] | None = None) -> tuple[dict[str, Any], float]:
+        req_id = self.next_id
+        self.next_id += 1
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        self.send_raw((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+        resp, dt = self.read_msg()
+        assert resp.get("id") == req_id, f"[{self.label}] ID mismatch: {resp}"
+        return resp, dt
+
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        self.send_raw((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+
+    def tool_call(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        modern: bool = False,
+    ) -> tuple[dict[str, Any], float]:
+        params: dict[str, Any] = {"name": name, "arguments": arguments}
+        if modern:
+            params["_meta"] = {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}
+        return self.rpc("tools/call", params)
+
+    def close(self) -> tuple[int, str]:
+        if self.proc.stdin is not None:
+            self.proc.stdin.close()
+        rc = self.proc.wait(timeout=10)
+        stderr_txt = self.proc.stderr.read().decode("utf-8", errors="replace") if self.proc.stderr else ""
+        return rc, stderr_txt
+
+
+def create_temp_git_workspace(base_dir: Path) -> Path:
+    ws = base_dir / "demo_repo"
+    (ws / "core").mkdir(parents=True)
+    (ws / "app").mkdir(parents=True)
+    (ws / "docs").mkdir(parents=True)
+    (ws / "core" / "moon.pkg").write_text('import {}\n', encoding="utf-8")
+    (ws / "core" / "lib.mbt").write_text("pub fn f() -> Int { 1 }\n", encoding="utf-8")
+    (ws / "app" / "moon.pkg").write_text('import { "local/core" }\n', encoding="utf-8")
+    (ws / "app" / "main.mbt").write_text("fn main {}\n", encoding="utf-8")
+    (ws / "docs" / "测试说明.md").write_text("hello\n", encoding="utf-8")
+    (ws / ".guard-policy.json").write_text(
+        json.dumps({"public_release_pkgs": ["app"], "auto_clean_ignored_dirs": ["tmp_cache"]}),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=ws, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=ws, check=True)
+    subprocess.run(["git", "add", "."], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=ws, check=True)
+    return ws
+
+
+def canonicalize_tool_resp(resp: dict[str, Any]) -> str:
+    """Normalize structuredContent inside content[0].text as well so bytes match 100%."""
+    cleaned = strip_timings(resp)
+    if "result" in cleaned and isinstance(cleaned["result"], dict):
+        res = cleaned["result"]
+        if "structuredContent" in res and "content" in res and res["content"]:
+            txt = res["content"][0].get("text", "")
+            lines = txt.split("\n")
+            if len(lines) >= 2:
+                try:
+                    sc_in_txt = strip_timings(json.loads(lines[-1]))
+                    lines[-1] = json.dumps(sc_in_txt, separators=(",", ":"), ensure_ascii=False)
+                    res["content"][0]["text"] = "\n".join(lines)
+                except json.JSONDecodeError:
+                    pass
+    return json.dumps(cleaned, separators=(",", ":"), ensure_ascii=False, sort_keys=True)
+
+
+def run_suite(cmd: list[str], label: str, ws_dir: Path, scale_edges: list[list[str]]) -> tuple[list[tuple[str, str]], dict[str, Any]]:
+    transcript: list[tuple[str, str]] = []
+    metrics: dict[str, Any] = {"label": label}
+    p = McpProc(cmd, label)
+    try:
+        # 1. Legacy handshake + notification silence + ping
+        r, dt = p.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
+        assert r["result"]["protocolVersion"] == "2025-11-25"
+        metrics["init_ms"] = round(dt, 2)
+        transcript.append(("legacy.initialize", canonicalize_tool_resp(r)))
+
+        p.notify("notifications/initialized", {})
+        r, _ = p.rpc("ping", {})
+        assert r["result"] == {}
+        transcript.append(("legacy.ping", canonicalize_tool_resp(r)))
+
+        r, _ = p.rpc("tools/list", {})
+        tool_names = [t["name"] for t in r["result"]["tools"]]
+        assert len(tool_names) == 6
+        transcript.append(("legacy.tools/list", canonicalize_tool_resp(r)))
+
+        # 2. Modern stateless protocol (2026-07-28)
+        modern_meta = {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}
+        r, dt = p.rpc("server/discover", modern_meta)
+        assert r["result"]["resultType"] == "complete"
+        assert r["result"]["supportedVersions"] == ["2026-07-28"]
+        metrics["discover_ms"] = round(dt, 2)
+        transcript.append(("modern.discover", canonicalize_tool_resp(r)))
+
+        r, _ = p.rpc("tools/list", modern_meta)
+        assert r["result"]["resultType"] == "complete"
+        transcript.append(("modern.tools/list", canonicalize_tool_resp(r)))
+
+        # 3. SBOM audit full flow (modern)
+        r, _ = p.tool_call("load_policy", {"session": "sbom", "preset": "sbom_audit"}, modern=True)
+        assert r["result"]["resultType"] == "complete"
+        assert r["result"]["isError"] is False
+        transcript.append(("sbom.load_policy", canonicalize_tool_resp(r)))
+
+        cdx = {
+            "metadata": {
+                "component": {
+                    "bom-ref": "pkg:app@1.0.0",
+                    "licenses": [{"license": {"id": "Apache-2.0"}}],
+                }
+            },
+            "components": [
+                {
+                    "bom-ref": "pkg:router@2.0.0",
+                    "name": "router",
+                    "version": "2.0.0",
+                    "licenses": [{"license": {"id": "MIT"}}],
+                },
+                {
+                    "bom-ref": "pkg:legacy-codec@0.9.1",
+                    "name": "legacy-codec",
+                    "version": "0.9.1",
+                    "licenses": [{"license": {"id": "GPL-3.0-only"}}],
+                },
+            ],
+            "dependencies": [
+                {"ref": "pkg:app@1.0.0", "dependsOn": ["pkg:router@2.0.0"]},
+                {"ref": "pkg:router@2.0.0", "dependsOn": ["pkg:legacy-codec@0.9.1"]},
+            ],
+            "vulnerabilities": [
+                {
+                    "id": "CVE-2026-4242",
+                    "ratings": [{"severity": "critical"}],
+                    "affects": [{"ref": "pkg:legacy-codec@0.9.1"}],
+                }
+            ],
+        }
+        r, _ = p.tool_call("ingest_json", {"session": "sbom", "json_data": cdx}, modern=True)
+        assert r["result"]["isError"] is False
+        transcript.append(("sbom.ingest_json", canonicalize_tool_resp(r)))
+
+        r_chk, dt = p.tool_call("check_action", {"session": "sbom", "query_relations": ["VulnImpact", "LicenseConflict", "ProdDepth"]}, modern=True)
+        assert r_chk["result"]["structuredContent"]["decision"] == "deny"
+        metrics["sbom_check_ms"] = round(dt, 2)
+        metrics["demo_check"] = r_chk["result"]["structuredContent"]
+        transcript.append(("sbom.check_action", canonicalize_tool_resp(r_chk)))
+
+        r_exp, _ = p.tool_call("explain_verdict", {"session": "sbom", "max_nodes": 32}, modern=True)
+        assert r_exp["result"]["structuredContent"]["count"] >= 1
+        metrics["demo_explain"] = r_exp["result"]["structuredContent"]
+        transcript.append(("sbom.explain_verdict", canonicalize_tool_resp(r_exp)))
+
+        r_wif, dt = p.tool_call(
+            "simulate_what_if",
+            {
+                "session": "sbom",
+                "add_rows": {"VexExempt": [["CVE-2026-4242", "pkg:legacy-codec@0.9.1"]]},
+                "retract_keys": {"PkgLicense": [["pkg:legacy-codec@0.9.1", "GPL-3.0-only"]]},
+            },
+            modern=True,
+        )
+        assert r_wif["result"]["structuredContent"]["before_decision"] == "deny"
+        assert r_wif["result"]["structuredContent"]["after_decision"] == "allow"
+        metrics["sbom_what_if_ms"] = round(dt, 2)
+        metrics["demo_what_if"] = r_wif["result"]["structuredContent"]
+        transcript.append(("sbom.simulate_what_if", canonicalize_tool_resp(r_wif)))
+
+        # 4. RBAC audit flow
+        r, _ = p.tool_call("load_policy", {"session": "rbac", "preset": "rbac_audit"})
+        assert r["result"]["isError"] is False
+        r, _ = p.tool_call(
+            "ingest_json",
+            {
+                "session": "rbac",
+                "json_data": {
+                    "users": [{"id": "bob", "roles": ["oncall"]}],
+                    "role_inherits": [{"child": "oncall", "parent": "sre"}],
+                    "role_perms": [{"role": "sre", "resource": "billing-db", "action": "write"}],
+                    "explicit_denies": [{"subject": "oncall", "resource": "billing-db", "action": "write"}],
+                    "requests": [{"user": "bob", "resource": "billing-db", "action": "write"}],
+                },
+            },
+        )
+        r, _ = p.tool_call("check_action", {"session": "rbac"})
+        assert r["result"]["structuredContent"]["decision"] == "deny"
+        transcript.append(("rbac.check_action", canonicalize_tool_resp(r)))
+
+        # 5. scan_workspace on real temp git repo + invalid path
+        r, _ = p.tool_call(
+            "scan_workspace",
+            {
+                "session": "ws",
+                "workspace_dir": str(ws_dir),
+                "request": {
+                    "tool_name": "remove",
+                    "detail": "remove core/lib.mbt",
+                    "intent": ["clean unused file"],
+                },
+                "deny_only": True,
+            },
+        )
+        assert r["result"]["isError"] is False
+        assert r["result"]["structuredContent"]["decision"] == "deny"
+        assert any("transitive_release_impact" in v for v in r["result"]["structuredContent"]["deny_reasons"])
+        # Normalize workspace_dir path only if needed (same across wasm & native)
+        transcript.append(("ws.scan_workspace_ok", canonicalize_tool_resp(r)))
+
+        r_bad, _ = p.tool_call(
+            "scan_workspace",
+            {
+                "workspace_dir": str(ws_dir / "nonexistent_dir_xyz"),
+                "request": {"tool_name": "remove", "detail": "rm a"},
+            },
+        )
+        assert r_bad["result"]["isError"] is True
+        transcript.append(("ws.scan_workspace_bad", canonicalize_tool_resp(r_bad)))
+
+        # 6. Error handling: invalid JSON (-32700), unknown method (-32601), invalid request (-32600), >4 MiB line (-32600)
+        p.send_raw(b"{not-json\n")
+        err_parse, _ = p.read_msg()
+        assert err_parse["error"]["code"] == -32700
+        transcript.append(("err.parse", canonicalize_tool_resp(err_parse)))
+
+        err_meth, _ = p.rpc("no/such/method", {})
+        assert err_meth["error"]["code"] == -32601
+        transcript.append(("err.method", canonicalize_tool_resp(err_meth)))
+
+        p.send_raw(b"[1,2,3]\n")
+        err_req, _ = p.read_msg()
+        assert err_req["error"]["code"] == -32600
+        transcript.append(("err.invalid_req", canonicalize_tool_resp(err_req)))
+
+        big_line = b'{"x":"' + (b"a" * (4 * 1024 * 1024 + 32)) + b'"}\n'
+        p.send_raw(big_line)
+        err_big, _ = p.read_msg()
+        assert err_big["error"]["code"] == -32600
+        transcript.append(("err.too_long", canonicalize_tool_resp(err_big)))
+
+        # 7. Scale-500 release-mode demand-driven benchmark
+        r, _ = p.tool_call(
+            "load_policy",
+            {
+                "session": "scale500",
+                "preset": "workspace_guard",
+                "deny_only": True,
+                "max_facts": 300000,
+                "max_proof_nodes": 300000,
+            },
+        )
+        assert r["result"]["isError"] is False
+        r, _ = p.tool_call(
+            "ingest_json",
+            {
+                "session": "scale500",
+                "rows": {
+                    "PkgDep": scale_edges,
+                    "FileInPkg": [["pkg_499/mod.mbt", "pkg_499"]],
+                    "PublicReleasePkg": [["pkg_10"]],
+                },
+            },
+        )
+        assert r["result"]["isError"] is False
+        r_s500, dt_s500 = p.tool_call(
+            "check_action",
+            {
+                "session": "scale500",
+                "action_rows": {
+                    "Request": [["delete", "rm pkg_499/mod.mbt", "delete"]],
+                    "Target": [["pkg_499/mod.mbt"]],
+                    "TargetState": [["pkg_499/mod.mbt", "clean_tracked"]],
+                    "PathProp": [["pkg_499/mod.mbt", False, False, False, False, False]],
+                },
+            },
+        )
+        sc = r_s500["result"]["structuredContent"]
+        metrics["scale500_rtt_ms"] = round(dt_s500, 2)
+        metrics["scale500_eval_us"] = sc["eval_us"]
+        metrics["scale500_total_facts"] = sc["stats"]["total_facts"]
+        metrics["scale500_proof_nodes"] = sc["stats"]["proof_nodes"]
+        metrics["scale500_decision"] = sc["decision"]
+        transcript.append(("scale500.check", canonicalize_tool_resp(r_s500)))
+
+        # 8. 200 consecutive simulate_what_if calls with RSS sampling
+        rss_samples: dict[str, int | None] = {}
+        wif_latencies: list[float] = []
+        for i in range(1, 201):
+            r_loop, dt_loop = p.tool_call(
+                "simulate_what_if",
+                {
+                    "session": "sbom",
+                    "add_rows": {"VexExempt": [["CVE-2026-4242", "pkg:legacy-codec@0.9.1"]]},
+                    "explain_added": False,
+                },
+            )
+            assert r_loop["result"]["isError"] is False
+            wif_latencies.append(dt_loop)
+            if i in (50, 100, 200):
+                rss_samples[str(i)] = read_rss_kb(p.proc.pid)
+        wif_latencies.sort()
+        metrics["rss_kb"] = rss_samples
+        metrics["wif200_p50_ms"] = round(wif_latencies[99], 2)
+        metrics["wif200_p95_ms"] = round(wif_latencies[189], 2)
+        metrics["wif200_max_ms"] = round(wif_latencies[-1], 2)
+        metrics["non_json_lines"] = p.non_json_lines
+    finally:
+        rc, stderr_txt = p.close()
+    metrics["exit_code"] = rc
+    metrics["stderr_len"] = len(stderr_txt)
+    assert rc == 0, f"[{label}] Expected exit code 0, got {rc}; stderr={stderr_txt!r}"
+    assert p.non_json_lines == 0
+    return transcript, metrics
+
+
+def main() -> int:
+    wasm_bin = find_binary("*.wasm")
+    native_bin = find_binary("*.exe")
+    print(f"WASM binary:   {wasm_bin}")
+    print(f"NATIVE binary: {native_bin}")
+
+    scale_edges = make_scale500_edges()
+    with tempfile.TemporaryDirectory(prefix="latticelog_mcp_e2e_") as td:
+        ws_dir = create_temp_git_workspace(Path(td))
+        wasm_tx, wasm_m = run_suite(["moonrun", str(wasm_bin)], "wasm", ws_dir, scale_edges)
+        native_tx, native_m = run_suite([str(native_bin)], "native", ws_dir, scale_edges)
+
+    assert len(wasm_tx) == len(native_tx), "Transcript length mismatch"
+    diffs = 0
+    for (k1, v1), (k2, v2) in zip(wasm_tx, native_tx):
+        assert k1 == k2, f"Step mismatch: {k1} vs {k2}"
+        if v1 != v2:
+            diffs += 1
+            print(f"DIFF at {k1}:\n  wasm:   {v1[:300]}\n  native: {v2[:300]}")
+    assert diffs == 0, f"Found {diffs} wasm vs native byte differences!"
+
+    print("\n=== WASM VS NATIVE PARITY ===")
+    print(f"Steps compared: {len(wasm_tx)}, byte differences (timings stripped): {diffs} (100% IDENTICAL)")
+
+    print("\n=== METRICS ===")
+    for m in (wasm_m, native_m):
+        summary = {k: v for k, v in m.items() if not k.startswith("demo_")}
+        print(json.dumps(summary, ensure_ascii=False))
+
+    if os.environ.get("DUMP_DEMO_JSON"):
+        demo = {
+            "check_action": native_m["demo_check"],
+            "explain_verdict": native_m["demo_explain"],
+            "simulate_what_if": native_m["demo_what_if"],
+        }
+        Path(os.environ["DUMP_DEMO_JSON"]).write_text(
+            json.dumps(demo, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

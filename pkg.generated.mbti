@@ -1,0 +1,24 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "wehhew/latticelog_mcp"
+
+// Values
+
+// Errors
+type McpToolError
+
+type ParseI64Err
+
+// Types and methods
+type LineRead
+
+type ParsedRequest
+
+type PolicySession
+
+type PresetDef
+
+type SessionPool
+
+// Type aliases
+
+// Traits
