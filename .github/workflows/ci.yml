@@ -1,0 +1,54 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain versions and refresh registry index
+        run: |
+          moon version --all
+          moonx --version
+          moon update
+
+      - name: Strict check (wasm & native)
+        run: |
+          moon check --target wasm --deny-warn
+          moon check --target native --deny-warn
+
+      - name: Unit tests & Scale-500 benchmark (wasm & native)
+        run: |
+          moon test --target wasm -v
+          moon test --target native -v
+
+      - name: Build release artifacts (wasm & native)
+        run: |
+          moon build --target wasm --release
+          moon build --target native --release
+
+      - name: Run Wasm vs Native stdio E2E & RSS stress test
+        run: python3 tests/test_mcp_e2e.py
+
+      - name: Verify package manifest
+        run: moon package --list
