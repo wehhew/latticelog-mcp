@@ -1,10 +1,11 @@
 {
   "name": "latticelog-guard",
-  "description": "Zero-dependency Wasm/Native neuro-symbolic policy, SBOM, RBAC, and workspace guardrail with interactive Proof DAG & What-If UI powered by wehhew/latticelog.",
+  "description": "基于 wehhew/latticelog 的零依赖 Wasm/Native 神经符号策略、SBOM、RBAC 与工作区安全护栏（含交互式 Proof DAG 与 What-If 模拟面板） | Zero-dependency neuro-symbolic policy, SBOM, RBAC, and workspace guardrail with interactive Proof DAG & What-If UI.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Open the LatticeLog Guard panel and run the SBOM CycloneDX audit demo.",
-    "Audit our RBAC role hierarchy for implicit privilege escalation and explain any denials.",
-    "Check whether deleting core/auth.mbt impacts any public release package and simulate a safe what-if."
+    "打开 LatticeLog Guard 面板运行 SBOM 依赖漏洞与协议冲突演示，并用 What-If 模拟豁免",
+    "用 LatticeLog Guard 审计 RBAC 角色继承权限是否存在越权风险，并展开因果证明树",
+    "用 scan_workspace 检查删除核心依赖包文件对下游包的波及范围，并演示 What-If 反事实模拟",
+    "Open the LatticeLog Guard panel and run the SBOM CycloneDX audit demo."
   ]
 }

@@ -823,51 +823,246 @@ fn parse_commit_counts(out : String) -> Map[String, Int32] {
 }
 
 ///|
-fn parse_moon_pkg_deps(text : String) -> Array[String] {
-  let deps : Array[String] = []
-  let h = text.to_array()
-  let marker = "\"local/".to_array()
+/// Parse module `name = "<mod_name>"` from `moon.mod` (or JSON `"name"` from `moon.mod.json`).
+fn parse_moon_mod_name(text : String) -> String? {
+  let trimmed = text.trim().to_owned()
+  if trimmed.has_prefix("{") {
+    let parsed = @json.parse(trimmed) catch { _ => return None }
+    match parsed {
+      Object(m) =>
+        match j_get_str(m, "name") {
+          Some(n) if !n.trim().to_owned().is_empty() =>
+            return Some(n.trim().to_owned())
+          _ => return None
+        }
+      _ => return None
+    }
+  }
+  let stripped = strip_line_comments_for_code(text)
+  for line_v in stripped.split("\n") {
+    let line = line_v.trim().to_owned()
+    if !line.has_prefix("name") {
+      continue
+    }
+    let rest = line[4:].trim().to_owned()
+    if !rest.has_prefix("=") {
+      continue
+    }
+    let rhs = rest[1:].trim().to_owned()
+    if rhs.has_prefix("\"") {
+      let chars = rhs.to_array()
+      let sb = StringBuilder()
+      let mut i = 1
+      let mut esc = false
+      while i < chars.length() {
+        let c = chars[i]
+        if esc {
+          sb.write_char(c)
+          esc = false
+        } else if c == '\\' {
+          esc = true
+        } else if c == '"' {
+          let name = sb.to_string().trim().to_owned()
+          return if name.is_empty() { None } else { Some(name) }
+        } else {
+          sb.write_char(c)
+        }
+        i += 1
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Extract all package import paths from `moon.pkg` (`import { ... }` blocks,
+/// including `for "test"` / `for "wbtest"`) or legacy `moon.pkg.json`.
+fn extract_moon_pkg_imports(text : String) -> Array[String] {
+  let out : Array[String] = []
+  let trimmed = text.trim().to_owned()
+  if trimmed.has_prefix("{") {
+    let parsed = @json.parse(trimmed) catch { _ => return out }
+    match parsed {
+      Object(m) =>
+        for key in ["import", "test-import", "wbtest-import"] {
+          if j_get_arr(m, key) is Some(arr) {
+            for item in arr {
+              let path_opt = match item {
+                String(s) => Some(s)
+                Object(im) => j_get_str(im, "path")
+                _ => None
+              }
+              match path_opt {
+                Some(p) if !p.is_empty() && !out.contains(p) => out.push(p)
+                _ => ()
+              }
+            }
+          }
+        }
+      _ => ()
+    }
+    return out
+  }
+  let code = strip_line_comments_for_code(text)
+  let h = code.to_array()
   let hlen = h.length()
-  let mlen = marker.length()
+  let kw = "import".to_array()
+  let kwlen = kw.length()
   let mut i = 0
-  while i + mlen < hlen {
-    let mut matched = true
-    for j = 0; j < mlen; j = j + 1 {
-      if h[i + j] != marker[j] {
-        matched = false
-        break
+  let mut in_str = false
+  let mut esc = false
+  while i < hlen {
+    let c = h[i]
+    if in_str {
+      if esc {
+        esc = false
+      } else if c == '\\' {
+        esc = true
+      } else if c == '"' {
+        in_str = false
+      }
+      i += 1
+      continue
+    }
+    if c == '"' {
+      in_str = true
+      i += 1
+      continue
+    }
+    let mut matched = i + kwlen <= hlen
+    if matched {
+      for j = 0; j < kwlen; j = j + 1 {
+        if h[i + j] != kw[j] {
+          matched = false
+          break
+        }
       }
     }
     if matched {
-      let mut k = i + mlen
-      let sb = StringBuilder()
-      while k < hlen && h[k] != '"' && h[k] != '\n' {
-        sb.write_char(h[k])
-        k += 1
+      let left_ok = i == 0 || !is_word_char(h[i - 1])
+      let right_ok = i + kwlen == hlen || !is_word_char(h[i + kwlen])
+      if left_ok && right_ok {
+        let mut k = i + kwlen
+        while k < hlen &&
+          (h[k] == ' ' || h[k] == '\t' || h[k] == '\n' || h[k] == '\r') {
+          k += 1
+        }
+        if k < hlen && h[k] == '{' {
+          k += 1
+          let mut depth = 1
+          while k < hlen && depth > 0 {
+            let ch = h[k]
+            if ch == '"' {
+              k += 1
+              let sb = StringBuilder()
+              let mut s_esc = false
+              while k < hlen {
+                let sc = h[k]
+                if s_esc {
+                  sb.write_char(sc)
+                  s_esc = false
+                } else if sc == '\\' {
+                  s_esc = true
+                } else if sc == '"' {
+                  let imp = sb.to_string().trim().to_owned()
+                  if !imp.is_empty() && !out.contains(imp) {
+                    out.push(imp)
+                  }
+                  k += 1
+                  break
+                } else {
+                  sb.write_char(sc)
+                }
+                k += 1
+              }
+              continue
+            } else if ch == '{' {
+              depth += 1
+            } else if ch == '}' {
+              depth -= 1
+            }
+            k += 1
+          }
+          i = k
+          continue
+        }
       }
-      let dep = sb.to_string()
-      if !dep.is_empty() && !deps.contains(dep) {
-        deps.push(dep)
+    }
+    i += 1
+  }
+  out
+}
+
+///|
+/// Resolve raw `moon.pkg` imports into intra-repository relative package paths.
+/// Supports both legacy fixture `"local/<pkg>"` imports and real `moon.mod`
+/// module-name imports (e.g. `"wehhew/latticelog/lattice"` under `datalog/moon.mod`
+/// -> `"datalog/lattice"`, `"wehhew/latticelog"` -> `"datalog"`).
+/// Filters self-dependencies and external/non-existent packages.
+fn resolve_moon_pkg_deps(
+  pkg_name : String,
+  pkg_text : String,
+  modules : Array[(String, String)],
+  existing_pkgs : Map[String, Bool],
+) -> Array[String] {
+  let deps : Array[String] = []
+  let raw_imports = extract_moon_pkg_imports(pkg_text)
+  for imp_raw in raw_imports {
+    let imp = norm_slash(imp_raw)
+    if imp.has_prefix("local/") {
+      let cand = strip_trailing_slashes(imp[6:].to_owned())
+      if !cand.is_empty() && cand != pkg_name && !deps.contains(cand) {
+        deps.push(cand)
       }
-      i = k + 1
-    } else {
-      i += 1
+      continue
+    }
+    for mod_entry in modules {
+      let mod_root = mod_entry.0
+      let mod_name = mod_entry.1
+      let cand_opt : String? = if imp == mod_name {
+        Some(if mod_root.is_empty() { "root" } else { mod_root })
+      } else if imp.has_prefix("\{mod_name}/") {
+        let sub = strip_trailing_slashes(imp[mod_name.length() + 1:].to_owned())
+        if sub.is_empty() {
+          None
+        } else if mod_root.is_empty() {
+          Some(sub)
+        } else {
+          Some("\{mod_root}/\{sub}")
+        }
+      } else {
+        None
+      }
+      match cand_opt {
+        Some(cand) =>
+          if cand != pkg_name &&
+            existing_pkgs.get(cand) is Some(true) &&
+            !deps.contains(cand) {
+            deps.push(cand)
+          }
+        None => ()
+      }
     }
   }
   deps
 }
 
 ///|
-async fn walk_moon_pkgs(
+async fn scan_moon_tree(
   ws : String,
   rel_dir : String,
-  pkg_deps : Array[(String, String)],
+  modules : Array[(String, String)],
+  pkg_entries : Array[(String, String)],
+  existing_pkgs : Map[String, Bool],
   file_pkgs : Array[(String, String)],
 ) -> Unit {
   let abs_dir = if rel_dir.is_empty() { ws } else { "\{ws}/\{rel_dir}" }
   let entries = @fs.readdir(abs_dir) catch { _ => return }
   entries.sort()
+  let mut has_moon_mod = false
+  let mut has_moon_mod_json = false
   let mut has_moon_pkg = false
+  let mut has_moon_pkg_json = false
   let mbt_files : Array[String] = []
   let subdirs : Array[String] = []
   for name in entries {
@@ -881,8 +1076,14 @@ async fn walk_moon_pkgs(
     }
     let child_rel = if rel_dir.is_empty() { name } else { "\{rel_dir}/\{name}" }
     let child_abs = "\{ws}/\{child_rel}"
-    if name == "moon.pkg" {
+    if name == "moon.mod" {
+      has_moon_mod = true
+    } else if name == "moon.mod.json" {
+      has_moon_mod_json = true
+    } else if name == "moon.pkg" {
       has_moon_pkg = true
+    } else if name == "moon.pkg.json" {
+      has_moon_pkg_json = true
     } else if name.has_suffix(".mbt") || name.has_suffix(".mbti") {
       mbt_files.push(child_rel)
     } else {
@@ -892,18 +1093,54 @@ async fn walk_moon_pkgs(
       }
     }
   }
-  if has_moon_pkg {
-    let pkg_name = if rel_dir.is_empty() { "root" } else { rel_dir }
-    let pkg_text = @fs.read_text("\{abs_dir}/moon.pkg") catch { _ => "" }
-    for dep in parse_moon_pkg_deps(pkg_text) {
-      pkg_deps.push((pkg_name, dep))
+  if has_moon_mod || has_moon_mod_json {
+    let mod_file = if has_moon_mod {
+      "\{abs_dir}/moon.mod"
+    } else {
+      "\{abs_dir}/moon.mod.json"
     }
+    let mod_text = @fs.read_text(mod_file) catch { _ => "" }
+    match parse_moon_mod_name(mod_text) {
+      Some(mod_name) => modules.push((rel_dir, mod_name))
+      None => ()
+    }
+  }
+  if has_moon_pkg || has_moon_pkg_json {
+    let pkg_name = if rel_dir.is_empty() { "root" } else { rel_dir }
+    let pkg_file = if has_moon_pkg {
+      "\{abs_dir}/moon.pkg"
+    } else {
+      "\{abs_dir}/moon.pkg.json"
+    }
+    let pkg_text = @fs.read_text(pkg_file) catch { _ => "" }
+    existing_pkgs[pkg_name] = true
+    pkg_entries.push((pkg_name, pkg_text))
     for f in mbt_files {
       file_pkgs.push((f, pkg_name))
     }
   }
   for sub in subdirs {
-    walk_moon_pkgs(ws, sub, pkg_deps, file_pkgs)
+    scan_moon_tree(ws, sub, modules, pkg_entries, existing_pkgs, file_pkgs)
+  }
+}
+
+///|
+async fn walk_moon_pkgs(
+  ws : String,
+  rel_dir : String,
+  pkg_deps : Array[(String, String)],
+  file_pkgs : Array[(String, String)],
+) -> Unit {
+  let modules : Array[(String, String)] = []
+  let pkg_entries : Array[(String, String)] = []
+  let existing_pkgs : Map[String, Bool] = Map([])
+  scan_moon_tree(ws, rel_dir, modules, pkg_entries, existing_pkgs, file_pkgs)
+  for entry in pkg_entries {
+    let pkg_name = entry.0
+    let pkg_text = entry.1
+    for dep in resolve_moon_pkg_deps(pkg_name, pkg_text, modules, existing_pkgs) {
+      pkg_deps.push((pkg_name, dep))
+    }
   }
 }
 

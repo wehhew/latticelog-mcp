@@ -926,3 +926,131 @@ test "SEP-1865 tool _meta, open_guard_panel({}) empty call, and app_state live s
   }
   assert_eq(j_get_str(vm, "decision"), Some("allow"))
 }
+
+///|
+test "parse_moon_mod_name and resolve_moon_pkg_deps handle real module imports, local/, self-deps, and externals" {
+  let mod_src =
+    #|// comment: name = "ignored/name"
+    #|name = "wehhew/latticelog"
+    #|version = "0.2.2"
+  assert_eq(parse_moon_mod_name(mod_src), Some("wehhew/latticelog"))
+  assert_eq(
+    parse_moon_mod_name("{\"name\": \"acme/legacy_mod\", \"version\": \"0.1.0\"}"),
+    Some("acme/legacy_mod"),
+  )
+
+  let pkg_src =
+    #|import {
+    #|  "moonbitlang/core/json",
+    #|  "wehhew/latticelog",
+    #|  "wehhew/latticelog/ghost",
+    #|  "local/core",
+    #|}
+    #|import {
+    #|  "wehhew/latticelog/lattice" @lat,
+    #|} for "wbtest"
+  let modules : Array[(String, String)] = [
+    ("datalog", "wehhew/latticelog"),
+    ("test", "wehhew/latticelog_test"),
+  ]
+  let existing : Map[String, Bool] = Map([
+    ("datalog", true),
+    ("datalog/lattice", true),
+    ("test", true),
+  ])
+
+  // From datalog: self-dep "wehhew/latticelog" & missing "ghost" & external "moonbitlang/core/json" filtered out
+  let datalog_deps = resolve_moon_pkg_deps("datalog", pkg_src, modules, existing)
+  assert_eq(datalog_deps, ["core", "datalog/lattice"])
+
+  // From test: "wehhew/latticelog" maps to "datalog"
+  let test_pkg_src =
+    #|import {
+    #|  "wehhew/latticelog",
+    #|  "wehhew/latticelog/lattice",
+    #|}
+  let test_deps = resolve_moon_pkg_deps("test", test_pkg_src, modules, existing)
+  assert_eq(test_deps, ["datalog", "datalog/lattice"])
+}
+
+///|
+async test "scan_workspace detects real multi-module moon.mod imports and denies deleting depended package file" {
+  let ws = @fs.tmpdir(prefix="latticelog_modscan_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+
+  @fs.mkdir("\{ws}/datalog/lattice", recursive=true)
+  @fs.write_text(
+    "\{ws}/datalog/moon.mod",
+    "name = \"wehhew/latticelog\"\nversion = \"0.2.2\"\n",
+  )
+  @fs.write_text(
+    "\{ws}/datalog/moon.pkg",
+    "import {\n  \"moonbitlang/core/json\",\n}\n\nimport {\n  \"wehhew/latticelog/lattice\",\n} for \"wbtest\"\n",
+  )
+  @fs.write_text("\{ws}/datalog/engine.mbt", "pub fn engine() -> Int { 1 }\n")
+  @fs.write_text("\{ws}/datalog/lattice/moon.pkg", "import {}\n")
+  @fs.write_text(
+    "\{ws}/datalog/lattice/interval.mbt",
+    "pub fn iv() -> Int { 2 }\n",
+  )
+
+  let _ = @process.run("git", ["init", "-q"], cwd=ws, inherit_env=true, stdin=Empty, stdout=Collect, stderr=Collect)
+  let _ = @process.run("git", ["config", "user.name", "Test"], cwd=ws, inherit_env=true, stdin=Empty, stdout=Collect, stderr=Collect)
+  let _ = @process.run("git", ["config", "user.email", "test@example.com"], cwd=ws, inherit_env=true, stdin=Empty, stdout=Collect, stderr=Collect)
+  let _ = @process.run("git", ["add", "."], cwd=ws, inherit_env=true, stdin=Empty, stdout=Collect, stderr=Collect)
+  let _ = @process.run("git", ["commit", "-q", "-m", "init"], cwd=ws, inherit_env=true, stdin=Empty, stdout=Collect, stderr=Collect)
+
+  let pool = SessionPool::new()
+  let args : Map[String, Json] = Map([
+    ("session", j_str("dogfood")),
+    ("workspace_dir", j_str(ws)),
+    (
+      "request",
+      j_obj([
+        ("tool_name", j_str("remove")),
+        ("detail", j_str("remove datalog/lattice/interval.mbt")),
+        ("intent", j_arr([j_str("clean up unused lattice file")])),
+      ]),
+    ),
+    ("deny_only", j_bool(true)),
+  ])
+  let resp = handle_scan_workspace_call(pool, j_int(99), args, false)
+  guard resp is Object(rm) &&
+    j_get_obj(rm, "result") is Some(res) &&
+    j_get_bool(res, "isError") == Some(false) &&
+    j_get_obj(res, "structuredContent") is Some(sc) else {
+    abort("unexpected scan_workspace response: \{resp.stringify()}")
+  }
+  assert_eq(j_get_str(sc, "decision"), Some("deny"))
+  let deny_reasons = j_get_arr(sc, "deny_reasons").unwrap_or([])
+  let mut saw_dep_deny = false
+  for dr in deny_reasons {
+    if dr is String(s) &&
+      s.contains("delete_depended_pkg_file") &&
+      s.contains("datalog/lattice/interval.mbt") {
+      saw_dep_deny = true
+    }
+  }
+  assert_true(saw_dep_deny)
+  let proof_summary = j_get_str(sc, "proof_summary").unwrap_or("")
+  assert_true(
+    proof_summary.contains("PkgDep") &&
+    proof_summary.contains("datalog/lattice/interval.mbt"),
+  )
+
+  // Also assert exact PkgDep("datalog", "datalog/lattice") fact inside live session
+  guard pool.peek("dogfood") is Some(sess) else { abort("missing session dogfood") }
+  let deps_rows = sess.live_engine.query("PkgDep")
+  let mut found_edge = false
+  for row in deps_rows {
+    match row {
+      [Str("datalog"), Str("datalog/lattice")] => found_edge = true
+      _ => ()
+    }
+  }
+  assert_true(found_edge)
+}

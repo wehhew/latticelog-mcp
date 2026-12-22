@@ -1,21 +1,24 @@
 ---
 name: latticelog-guard
-description: Deterministic neuro-symbolic policy, SBOM supply-chain, RBAC, and workspace safety guardrail with interactive Verdict, Proof DAG, and What-If UI.
+description: 基于 wehhew/latticelog 的确定性神经符号策略、SBOM 供应链、RBAC 与工作区安全护栏（含交互式 Verdict、Proof DAG 与 What-If 面板） | Deterministic neuro-symbolic policy, SBOM, RBAC, and workspace safety guardrail with interactive UI.
 ---
 
-# LatticeLog Guard
+# LatticeLog Guard（神经符号策略与安全护栏）
+
+在执行依赖供应链审计（SBOM / 许可证传染 / CVE 漏洞）、RBAC 权限继承校验、自定义 Datalog 策略验证，或评估高风险代码删改波及面时，优先调用 `latticelog-guard` MCP Server。
 
 Use the `latticelog-guard` MCP server whenever auditing dependencies (SBOM / licenses / CVEs), checking RBAC permissions, validating custom Datalog rules, or pre-reviewing risky workspace edits/deletions.
 
-## When to Invoke
+## 调用场景 / When to Invoke
 
-- **Interactive inspection / side-pane console**: call `open_guard_panel` (with `{}` or `{ "preset": "sbom_audit" | "rbac_audit" | "workspace_guard" }`) to surface the interactive Verdict, Proof DAG, and What-If console.
-- **Dependency & SBOM audits**: call `load_policy(preset="sbom_audit")` -> `ingest_json(json_data=<CycloneDX>)` -> `check_action` -> `explain_verdict` -> `simulate_what_if` (e.g. test `VexExempt` or license replacement on a fork without mutating the session).
-- **Access-control / RBAC audits**: call `load_policy(preset="rbac_audit")` -> `ingest_json` -> `check_action` -> `simulate_what_if`.
-- **Workspace deletion / write safety checks**: call `scan_workspace(workspace_dir=..., request=...)` for read-only single-hop `git` + `moon.pkg` blast-radius evaluation.
-- **Custom neuro-symbolic policies**: call `load_policy(program="...")`; if compilation fails, inspect the formatted `^~~~` diagnostic and hint.
+- **交互式面板 / 侧栏与全页视图（Interactive console）**：调用 `open_guard_panel`（传入 `{}` 或 `{ "preset": "sbom_audit" | "rbac_audit" | "workspace_guard" }`）打开交互式 Verdict、因果证明树（Proof DAG）与 What-If 反事实模拟面板（自动跟随宿主语言切换简体中文 / English）。
+- **SBOM 供应链与协议审计（Dependency & SBOM audits）**：`load_policy(preset="sbom_audit")` → `ingest_json(json_data=<CycloneDX>)` → `check_action` → `explain_verdict` → `simulate_what_if`（在隔离分支上测试 `VexExempt` 豁免或协议替换，零污染父会话）。
+- **RBAC 权限审计（Access-control audits）**：`load_policy(preset="rbac_audit")` → `ingest_json` → `check_action` → `simulate_what_if`。
+- **仓库文件删改波及评估（Workspace safety checks）**：调用 `scan_workspace(workspace_dir=..., request=...)`，只读采集 `git` 与 `moon.mod` / `moon.pkg` 模块依赖图并评估波及半径。
+- **自定义 Datalog 策略（Custom `.dl` rules）**：调用 `load_policy(program="...")`；若规则编译失败（如语法错误或 `E006` 非单调性错误），直接展示带 `^~~~` 定位线的诊断信息与修复建议。
 
-## Invariants
+## 核心不变量 / Invariants
 
-- All evaluations and counterfactual `simulate_what_if` checks execute on isolated `Engine::fork()` copies; failing rules never contaminate parent sessions.
-- Prefer showing `explain_verdict` causal chains rather than guessing why a policy denied or allowed an action.
+- 所有 `check_action` 与 `simulate_what_if` 推演均在隔离的 `Engine::fork()` 副本上运行，即使规则异常或反事实回撤也绝不污染父会话。
+- 始终通过 `explain_verdict` 输出可核验的因果证明链，而不是凭空猜测策略放行或拦截原因。
+
