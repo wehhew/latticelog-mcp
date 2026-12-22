@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "latticelog-guard": {
+      "command": "moonx",
+      "args": ["wehhew/latticelog_mcp@0.2.0"]
+    }
+  }
+}

@@ -118,7 +118,7 @@ test "MCP dual protocol handshake, notifications, and JSON-RPC error codes" {
   }
   assert_eq(j_get_str(si, "name"), Some("latticelog_mcp"))
 
-  // Modern tools/list includes resultType=complete and all 6 tools
+  // Modern tools/list includes resultType=complete and all 8 tools
   let list_modern = call_rpc(
     pool,
     j_obj([
@@ -142,7 +142,7 @@ test "MCP dual protocol handshake, notifications, and JSON-RPC error codes" {
     abort("missing tools/list result")
   }
   assert_eq(j_get_str(lr, "resultType"), Some("complete"))
-  assert_eq(j_get_arr(lr, "tools").map(a => a.length()), Some(6))
+  assert_eq(j_get_arr(lr, "tools").map(a => a.length()), Some(8))
 
   // Legacy initialize versions echoed accurately + unknown falls back to 2025-11-25
   for ver in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
@@ -159,6 +159,10 @@ test "MCP dual protocol handshake, notifications, and JSON-RPC error codes" {
       abort("missing initialize result")
     }
     assert_eq(j_get_str(res, "protocolVersion"), Some(ver))
+    guard j_get_obj(res, "capabilities") is Some(caps) &&
+      caps.get("resources") is Some(Object(_)) else {
+      abort("missing resources capability in initialize")
+    }
   }
   let fallback = call_rpc(
     pool,
@@ -729,4 +733,196 @@ test "Scale-500 dense cyclic graph demand-driven TouchedPkgReach benchmark" {
     "SCALE500_DEMAND edges=\{deps.length()} decision=\{decision} eval_ms=\{elapsed_us / 1000.0} total_facts=\{facts} proof_nodes=\{pnodes}",
   )
   assert_true(pnodes < 50000)
+}
+
+///|
+test "SEP-1865 resources/list, resources/read, override HTML, and error handling" {
+  let pool = SessionPool::new()
+
+  // Legacy resources/list
+  let rl = call_rpc(
+    pool,
+    j_obj([
+      ("jsonrpc", j_str("2.0")),
+      ("id", j_int(10)),
+      ("method", j_str("resources/list")),
+      ("params", j_obj([])),
+    ]),
+  )
+  guard rl is Some(Object(rlm)) &&
+    j_get_obj(rlm, "result") is Some(rlr) &&
+    j_get_arr(rlr, "resources") is Some([Object(res0)]) else {
+    abort("expected 1 resource in resources/list")
+  }
+  assert_eq(j_get_str(res0, "uri"), Some("ui://latticelog/guard.html"))
+  assert_eq(j_get_str(res0, "mimeType"), Some("text/html;profile=mcp-app"))
+  guard j_get_obj(res0, "_meta") is Some(rmeta) &&
+    j_get_obj(rmeta, "ui") is Some(rui) else {
+    abort("missing _meta.ui on resource")
+  }
+  assert_eq(j_get_bool(rui, "prefersBorder"), Some(false))
+
+  // Modern 2026-07-28 resources/read returns resultType=complete and self-contained HTML
+  let rr = call_rpc(
+    pool,
+    j_obj([
+      ("jsonrpc", j_str("2.0")),
+      ("id", j_int(11)),
+      ("method", j_str("resources/read")),
+      (
+        "params",
+        j_obj([
+          ("uri", j_str("ui://latticelog/guard.html")),
+          (
+            "_meta",
+            j_obj([
+              ("io.modelcontextprotocol/protocolVersion", j_str("2026-07-28")),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  guard rr is Some(Object(rrm)) &&
+    j_get_obj(rrm, "result") is Some(rrr) &&
+    j_get_arr(rrr, "contents") is Some([Object(c0)]) else {
+    abort("expected 1 content entry in resources/read")
+  }
+  assert_eq(j_get_str(rrr, "resultType"), Some("complete"))
+  assert_eq(j_get_str(c0, "uri"), Some("ui://latticelog/guard.html"))
+  assert_eq(j_get_str(c0, "mimeType"), Some("text/html;profile=mcp-app"))
+  let html = j_get_str(c0, "text").unwrap_or("")
+  assert_true(html.has_prefix("<!doctype html>"))
+  assert_true(html.contains("</html>"))
+  assert_true(html.length() > 1000 && html.length() < MaxUiHtmlBytes)
+
+  // Hot-reload override path via handle_resources_read
+  let custom_params : Map[String, Json] = Map([])
+  custom_params["uri"] = j_str("ui://latticelog/guard.html")
+  let custom_resp = handle_resources_read(
+    j_int(12),
+    Some(custom_params),
+    Some("<!doctype html><html><body>HOT_OVERRIDE</body></html>"),
+    false,
+  )
+  guard custom_resp is Object(cm) &&
+    j_get_obj(cm, "result") is Some(cr) &&
+    j_get_arr(cr, "contents") is Some([Object(cc)]) else {
+    abort("expected custom html response")
+  }
+  assert_eq(
+    j_get_str(cc, "text"),
+    Some("<!doctype html><html><body>HOT_OVERRIDE</body></html>"),
+  )
+
+  // Unknown resource URI -> -32602
+  let bad = call_rpc(
+    pool,
+    j_obj([
+      ("jsonrpc", j_str("2.0")),
+      ("id", j_int(13)),
+      ("method", j_str("resources/read")),
+      ("params", j_obj([("uri", j_str("ui://latticelog/does-not-exist.html"))])),
+    ]),
+  )
+  guard bad is Some(Object(bm)) && j_get_obj(bm, "error") is Some(be) else {
+    abort("expected -32602 for unknown resource URI")
+  }
+  assert_eq(j_get_int32(be, "code"), Some(-32602))
+}
+
+///|
+test "SEP-1865 tool _meta, open_guard_panel({}) empty call, and app_state live snapshot" {
+  let pool = SessionPool::new()
+
+  // Inspect tools/list metadata
+  let list_resp = call_rpc(
+    pool,
+    j_obj([
+      ("jsonrpc", j_str("2.0")),
+      ("id", j_int(20)),
+      ("method", j_str("tools/list")),
+      ("params", j_obj([])),
+    ]),
+  )
+  guard list_resp is Some(Object(lm)) &&
+    j_get_obj(lm, "result") is Some(lr) &&
+    j_get_arr(lr, "tools") is Some(tools) else {
+    abort("missing tools list")
+  }
+  let mut ui_uri_count = 0
+  let mut saw_panel_entrypoints = false
+  let mut saw_app_only = false
+  for t in tools {
+    guard t is Object(tm) else { continue }
+    let tname = j_get_str(tm, "name").unwrap_or("")
+    if j_get_obj(tm, "_meta") is Some(meta) {
+      if j_get_obj(meta, "ui") is Some(ui) {
+        if j_get_str(ui, "resourceUri") == Some("ui://latticelog/guard.html") {
+          ui_uri_count += 1
+        }
+        if tname == "app_state" {
+          match j_get_arr(ui, "visibility") {
+            Some([String("app")]) => saw_app_only = true
+            _ => ()
+          }
+        }
+      }
+      if tname == "open_guard_panel" {
+        match j_get_obj(meta, "com.google.antigravity/ui") {
+          Some(ag) =>
+            if j_get_arr(ag, "entrypoints").map(a => a.length()) == Some(2) {
+              saw_panel_entrypoints = true
+            }
+          None => ()
+        }
+      }
+    }
+  }
+  assert_eq(ui_uri_count, 5) // check_action, explain_verdict, simulate_what_if, scan_workspace, open_guard_panel
+  assert_true(saw_panel_entrypoints)
+  assert_true(saw_app_only)
+
+  // open_guard_panel({}) with zero sessions -> clean ready state
+  let panel0 = call_tool_ok(pool, "open_guard_panel", j_obj([]), modern=true)
+  guard panel0 is Object(p0) else { abort("expected panel0 object") }
+  assert_eq(j_get_str(p0, "mode"), Some("panel"))
+  assert_eq(j_get_arr(p0, "available_presets").map(a => a.length()), Some(3))
+  assert_eq(j_get_arr(p0, "sessions").map(a => a.length()), Some(0))
+
+  // Load sbom_audit via open_guard_panel(preset=...) then check_action and verify app_state
+  let _ = call_tool_ok(
+    pool,
+    "open_guard_panel",
+    j_obj([("session", j_str("ui_sbom")), ("preset", j_str("sbom_audit"))]),
+  )
+  let _ = call_tool_ok(
+    pool,
+    "ingest_json",
+    j_obj([
+      ("session", j_str("ui_sbom")),
+      (
+        "rows",
+        j_obj([
+          ("RootPkg", j_arr([j_arr([j_str("app")])])),
+          ("RootLicense", j_arr([j_arr([j_str("MIT")])])),
+        ]),
+      ),
+    ]),
+  )
+  let _ = call_tool_ok(pool, "check_action", j_obj([("session", j_str("ui_sbom"))]))
+
+  let st = call_tool_ok(
+    pool,
+    "app_state",
+    j_obj([("session", j_str("ui_sbom"))]),
+    modern=true,
+  )
+  guard st is Object(stm) else { abort("expected app_state object") }
+  assert_eq(j_get_str(stm, "active_session"), Some("ui_sbom"))
+  assert_eq(j_get_arr(stm, "sessions").map(a => a.length()), Some(1))
+  guard j_get_obj(stm, "verdict") is Some(vm) else {
+    abort("expected verdict snapshot in app_state")
+  }
+  assert_eq(j_get_str(vm, "decision"), Some("allow"))
 }

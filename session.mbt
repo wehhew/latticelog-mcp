@@ -32,6 +32,7 @@ struct PolicySession {
   base_engine : @latticelog.Engine
   mut live_engine : @latticelog.Engine
   mut last_checked_engine : @latticelog.Engine?
+  mut last_verdict : Json?
   default_shred_spec : @latticelog.ShredSpec?
   mut last_used_seq : Int64
 }
@@ -62,6 +63,34 @@ fn SessionPool::get(self : SessionPool, name : String) -> PolicySession? {
     }
     None => None
   }
+}
+
+///|
+fn SessionPool::peek(self : SessionPool, name : String) -> PolicySession? {
+  self.sessions.get(name)
+}
+
+///|
+fn SessionPool::most_recent_name(self : SessionPool) -> String? {
+  let mut best_name : String? = None
+  let mut best_seq : Int64 = -1L
+  for k, v in self.sessions {
+    if v.last_used_seq > best_seq {
+      best_seq = v.last_used_seq
+      best_name = Some(k)
+    }
+  }
+  best_name
+}
+
+///|
+fn SessionPool::sorted_names(self : SessionPool) -> Array[String] {
+  let names : Array[String] = []
+  for k, _ in self.sessions {
+    names.push(k)
+  }
+  names.sort()
+  names
 }
 
 ///|

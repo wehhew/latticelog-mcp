@@ -10,7 +10,7 @@
 const ServerName = "latticelog_mcp"
 
 ///|
-const ServerVersion = "0.1.0"
+const ServerVersion = "0.2.0"
 
 ///|
 const ModernProtocolVersion = "2026-07-28"
@@ -19,7 +19,16 @@ const ModernProtocolVersion = "2026-07-28"
 const PreferredLegacyVersion = "2025-11-25"
 
 ///|
-const ServerInstructions = "Neuro-symbolic policy & guardrail server powered by wehhew/latticelog. Use load_policy -> ingest_json -> check_action / explain_verdict / simulate_what_if. Tools 1-5 are 100% pure in-memory and fork-isolated; scan_workspace performs read-only git + moon.pkg collection."
+const GuardUiResourceUri = "ui://latticelog/guard.html"
+
+///|
+const GuardUiMimeType = "text/html;profile=mcp-app"
+
+///|
+const MaxUiHtmlBytes : Int32 = 10 * 1024 * 1024
+
+///|
+const ServerInstructions = "Neuro-symbolic policy & guardrail server powered by wehhew/latticelog. Use load_policy -> ingest_json -> check_action / explain_verdict / simulate_what_if, or open_guard_panel for the interactive UI. Pure in-memory tools are 100% fork-isolated; scan_workspace performs read-only git + moon.pkg collection."
 
 ///|
 fn is_supported_legacy_version(v : String) -> Bool {
@@ -88,6 +97,23 @@ fn mcp_tool_ok(
     (
       "content",
       j_arr([j_obj([("type", j_str("text")), ("text", j_str(text))])]),
+    ),
+    ("structuredContent", structured),
+    ("isError", j_bool(false)),
+  ])
+  with_modern_complete(base, is_modern)
+}
+
+///|
+fn mcp_tool_ok_compact(
+  summary : String,
+  structured : Json,
+  is_modern : Bool,
+) -> Json {
+  let base = j_obj([
+    (
+      "content",
+      j_arr([j_obj([("type", j_str("text")), ("text", j_str(summary))])]),
     ),
     ("structuredContent", structured),
     ("isError", j_bool(false)),
@@ -204,6 +230,10 @@ fn build_tools_list() -> Json {
           ),
         ]),
       ),
+      (
+        "_meta",
+        j_obj([("ui", j_obj([("resourceUri", j_str(GuardUiResourceUri))]))]),
+      ),
     ]),
     j_obj([
       ("name", j_str("explain_verdict")),
@@ -228,6 +258,10 @@ fn build_tools_list() -> Json {
             ]),
           ),
         ]),
+      ),
+      (
+        "_meta",
+        j_obj([("ui", j_obj([("resourceUri", j_str(GuardUiResourceUri))]))]),
       ),
     ]),
     j_obj([
@@ -257,6 +291,10 @@ fn build_tools_list() -> Json {
           ),
         ]),
       ),
+      (
+        "_meta",
+        j_obj([("ui", j_obj([("resourceUri", j_str(GuardUiResourceUri))]))]),
+      ),
     ]),
     j_obj([
       ("name", j_str("scan_workspace")),
@@ -283,6 +321,90 @@ fn build_tools_list() -> Json {
             ]),
           ),
         ]),
+      ),
+      (
+        "_meta",
+        j_obj([("ui", j_obj([("resourceUri", j_str(GuardUiResourceUri))]))]),
+      ),
+    ]),
+    j_obj([
+      ("name", j_str("open_guard_panel")),
+      (
+        "description",
+        j_str(
+          "Open the interactive LatticeLog Guard UI panel showing live policy sessions, latest Verdict, Why-Provenance Proof DAG, and fork-isolated What-If simulator. All parameters are optional so side-pane and global entrypoints work with {}.",
+        ),
+      ),
+      (
+        "inputSchema",
+        j_obj([
+          ("type", j_str("object")),
+          (
+            "properties",
+            j_obj([
+              ("session", session_prop),
+              (
+                "preset",
+                j_obj([
+                  ("type", j_str("string")),
+                  (
+                    "enum",
+                    j_arr([
+                      j_str("workspace_guard"),
+                      j_str("sbom_audit"),
+                      j_str("rbac_audit"),
+                    ]),
+                  ),
+                ]),
+              ),
+            ]),
+          ),
+        ]),
+      ),
+      (
+        "_meta",
+        j_obj([
+          ("ui", j_obj([("resourceUri", j_str(GuardUiResourceUri))])),
+          (
+            "com.google.antigravity/ui",
+            j_obj([
+              (
+                "entrypoints",
+                j_arr([
+                  j_obj([
+                    ("type", j_str("aux_pane")),
+                    ("title", j_str("LatticeLog Guard")),
+                    ("hideFloatingComposer", j_bool(true)),
+                  ]),
+                  j_obj([
+                    ("type", j_str("global")),
+                    ("title", j_str("LatticeLog Guard")),
+                  ]),
+                ]),
+              ),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+    j_obj([
+      ("name", j_str("app_state")),
+      (
+        "description",
+        j_str(
+          "App-internal snapshot of active policy sessions and the latest verdict/proof state for the LatticeLog Guard UI.",
+        ),
+      ),
+      (
+        "inputSchema",
+        j_obj([
+          ("type", j_str("object")),
+          ("properties", j_obj([("session", session_prop)])),
+        ]),
+      ),
+      (
+        "_meta",
+        j_obj([("ui", j_obj([("visibility", j_arr([j_str("app")]))]))]),
       ),
     ]),
   ])
@@ -379,6 +501,7 @@ fn tool_load_policy(
     base_engine,
     live_engine,
     last_checked_engine: None,
+    last_verdict: None,
     default_shred_spec,
     last_used_seq: 0L,
   }
@@ -464,6 +587,7 @@ fn tool_ingest_json(
   // Commit atomically only after all ingestion succeeded
   sess.live_engine = staged
   sess.last_checked_engine = None
+  sess.last_verdict = None
   let structured = j_obj([
     ("session", j_str(sess.name)),
     ("clear_first", j_bool(clear_first)),
@@ -650,6 +774,7 @@ fn tool_check_action(
     Json::number(eval_us),
   )
   sess.last_checked_engine = Some(eng)
+  sess.last_verdict = Some(structured)
   if commit {
     sess.live_engine = eng.fork() catch {
       err => raise ToolError(format_datalog_error(err))
@@ -943,18 +1068,221 @@ fn tool_simulate_what_if(
 }
 
 ///|
-/// Dispatch one of the 5 pure in-memory tools (zero fs/process IO).
+fn build_session_summary_json(sess : PolicySession) -> Json {
+  let plan = sess.base_engine.explain_plan()
+  let rel_names : Array[Json] = []
+  for r in plan.relations {
+    rel_names.push(j_str(r.name))
+  }
+  let (has_verdict, decision, deny_reasons, escalate_reasons, eval_us, total_facts) = match
+    sess.last_verdict {
+    Some(Object(vm)) => {
+      let dec = j_get_str(vm, "decision").unwrap_or("unknown")
+      let dr = vm.get("deny_reasons").unwrap_or(j_arr([]))
+      let er = vm.get("escalate_reasons").unwrap_or(j_arr([]))
+      let eu = vm.get("eval_us").unwrap_or(Json::null())
+      let tf = match j_get_obj(vm, "stats") {
+        Some(st) => st.get("total_facts").unwrap_or(j_int(0))
+        None => j_int(0)
+      }
+      (true, dec, dr, er, eu, tf)
+    }
+    _ => (false, "ready", j_arr([]), j_arr([]), Json::null(), j_int(0))
+  }
+  j_obj([
+    ("name", j_str(sess.name)),
+    ("preset", j_str(sess.preset_name.unwrap_or("custom"))),
+    ("relation_count", j_int(plan.relations.length())),
+    ("relations", j_arr(rel_names)),
+    ("has_verdict", j_bool(has_verdict)),
+    ("decision", j_str(decision)),
+    ("deny_reasons", deny_reasons),
+    ("escalate_reasons", escalate_reasons),
+    ("total_facts", total_facts),
+    ("eval_us", eval_us),
+  ])
+}
+
+///|
+fn build_pool_state_snapshot(
+  pool : SessionPool,
+  requested_session : String?,
+  mode : String,
+) -> (String, Json) {
+  let names = pool.sorted_names()
+  let active_name_opt : String? = match requested_session {
+    Some(req) => {
+      let trimmed = req.trim().to_owned()
+      if !trimmed.is_empty() && pool.peek(trimmed) is Some(_) {
+        Some(trimmed)
+      } else {
+        pool.most_recent_name()
+      }
+    }
+    None => pool.most_recent_name()
+  }
+  let sessions_json : Array[Json] = []
+  for n in names {
+    if pool.peek(n) is Some(s) {
+      sessions_json.push(build_session_summary_json(s))
+    }
+  }
+  let verdict_json = match active_name_opt {
+    Some(an) =>
+      match pool.peek(an) {
+        Some(s) => s.last_verdict.unwrap_or(Json::null())
+        None => Json::null()
+      }
+    None => Json::null()
+  }
+  let active_name_json = match active_name_opt {
+    Some(an) => j_str(an)
+    None => Json::null()
+  }
+  let available_presets = j_arr([
+    j_str("sbom_audit"),
+    j_str("rbac_audit"),
+    j_str("workspace_guard"),
+  ])
+  let structured = j_obj([
+    ("mode", j_str(mode)),
+    ("active_session", active_name_json),
+    ("available_presets", available_presets),
+    ("sessions", j_arr(sessions_json)),
+    ("verdict", verdict_json),
+  ])
+  let summary = match active_name_opt {
+    Some(an) =>
+      "LatticeLog Guard \{mode}: \{names.length()} active session(s), focused='\{an}'."
+    None =>
+      "LatticeLog Guard \{mode}: ready (0 active sessions; presets: sbom_audit, rbac_audit, workspace_guard)."
+  }
+  (summary, structured)
+}
+
+///|
+fn tool_open_guard_panel(
+  pool : SessionPool,
+  args : Map[String, Json],
+) -> (String, Json) raise McpToolError {
+  let requested_session = j_get_str(args, "session")
+  match j_get_str(args, "preset") {
+    Some(p) => {
+      let target_sess = match requested_session {
+        Some(s) if !s.trim().is_empty() => s.trim().to_owned()
+        _ => "default"
+      }
+      if pool.peek(target_sess) is None {
+        let load_args : Map[String, Json] = Map([])
+        load_args["session"] = j_str(target_sess)
+        load_args["preset"] = j_str(p)
+        let _ = tool_load_policy(pool, load_args)
+      }
+      build_pool_state_snapshot(pool, Some(target_sess), "panel")
+    }
+    None => build_pool_state_snapshot(pool, requested_session, "panel")
+  }
+}
+
+///|
+fn tool_app_state(
+  pool : SessionPool,
+  args : Map[String, Json],
+) -> (String, Json) {
+  build_pool_state_snapshot(pool, j_get_str(args, "session"), "state")
+}
+
+///|
+fn build_resources_list() -> Json {
+  j_arr([
+    j_obj([
+      ("uri", j_str(GuardUiResourceUri)),
+      ("name", j_str("LatticeLog Guard UI")),
+      (
+        "description",
+        j_str(
+          "Interactive Verdict, Proof DAG, and What-If console for wehhew/latticelog_mcp",
+        ),
+      ),
+      ("mimeType", j_str(GuardUiMimeType)),
+      ("_meta", j_obj([("ui", j_obj([("prefersBorder", j_bool(false))]))])),
+    ]),
+  ])
+}
+
+///|
+fn handle_resources_read(
+  id : Json,
+  params_opt : Map[String, Json]?,
+  html_override : String?,
+  is_modern : Bool,
+) -> Json {
+  guard params_opt is Some(params) else {
+    return jsonrpc_error(id, -32602, "Invalid params: expected object")
+  }
+  guard j_get_str(params, "uri") is Some(uri) else {
+    return jsonrpc_error(id, -32602, "Invalid params: missing string 'uri'")
+  }
+  guard uri == GuardUiResourceUri else {
+    return jsonrpc_error(id, -32602, "Unknown resource URI: \{uri}")
+  }
+  let html = match html_override {
+    Some(custom) if !custom.is_empty() && custom.length() < MaxUiHtmlBytes =>
+      custom
+    _ => embedded_guard_app_html
+  }
+  let payload = j_obj([
+    (
+      "contents",
+      j_arr([
+        j_obj([
+          ("uri", j_str(GuardUiResourceUri)),
+          ("mimeType", j_str(GuardUiMimeType)),
+          ("text", j_str(html)),
+          ("_meta", j_obj([("ui", j_obj([("prefersBorder", j_bool(false))]))])),
+        ]),
+      ]),
+    ),
+  ])
+  jsonrpc_result(id, with_modern_complete(payload, is_modern))
+}
+
+///|
+/// Dispatch one of the pure in-memory tools (zero fs/process IO).
 fn dispatch_pure_tool(
   pool : SessionPool,
   name : String,
   args : Map[String, Json],
-) -> (String, Json) raise McpToolError {
+) -> (String, Json, Bool) raise McpToolError {
   match name {
-    "load_policy" => tool_load_policy(pool, args)
-    "ingest_json" => tool_ingest_json(pool, args)
-    "check_action" => tool_check_action(pool, args)
-    "explain_verdict" => tool_explain_verdict(pool, args)
-    "simulate_what_if" => tool_simulate_what_if(pool, args)
+    "load_policy" => {
+      let (s, j) = tool_load_policy(pool, args)
+      (s, j, false)
+    }
+    "ingest_json" => {
+      let (s, j) = tool_ingest_json(pool, args)
+      (s, j, false)
+    }
+    "check_action" => {
+      let (s, j) = tool_check_action(pool, args)
+      (s, j, false)
+    }
+    "explain_verdict" => {
+      let (s, j) = tool_explain_verdict(pool, args)
+      (s, j, false)
+    }
+    "simulate_what_if" => {
+      let (s, j) = tool_simulate_what_if(pool, args)
+      (s, j, false)
+    }
+    "open_guard_panel" => {
+      let (s, j) = tool_open_guard_panel(pool, args)
+      (s, j, true)
+    }
+    "app_state" => {
+      let (s, j) = tool_app_state(pool, args)
+      (s, j, true)
+    }
     _ => raise ToolError("Unknown tool '\{name}'")
   }
 }
@@ -979,7 +1307,10 @@ fn handle_pure_request(
           j_obj([
             ("resultType", j_str("complete")),
             ("supportedVersions", j_arr([j_str(ModernProtocolVersion)])),
-            ("capabilities", j_obj([("tools", j_obj([]))])),
+            (
+              "capabilities",
+              j_obj([("tools", j_obj([])), ("resources", j_obj([]))]),
+            ),
             ("instructions", j_str(ServerInstructions)),
             (
               "_meta",
@@ -1011,7 +1342,10 @@ fn handle_pure_request(
           id,
           j_obj([
             ("protocolVersion", j_str(ver)),
-            ("capabilities", j_obj([("tools", j_obj([]))])),
+            (
+              "capabilities",
+              j_obj([("tools", j_obj([])), ("resources", j_obj([]))]),
+            ),
             (
               "serverInfo",
               j_obj([
@@ -1032,6 +1366,18 @@ fn handle_pure_request(
           with_modern_complete(j_obj([("tools", build_tools_list())]), is_modern),
         ),
       )
+    "resources/list" =>
+      Some(
+        jsonrpc_result(
+          id,
+          with_modern_complete(
+            j_obj([("resources", build_resources_list())]),
+            is_modern,
+          ),
+        ),
+      )
+    "resources/read" =>
+      Some(handle_resources_read(id, j_get_obj(msg, "params"), None, is_modern))
     "tools/call" => {
       guard j_get_obj(msg, "params") is Some(params) else {
         return Some(jsonrpc_error(id, -32602, "Invalid params: expected object"))
@@ -1043,7 +1389,12 @@ fn handle_pure_request(
       let res = dispatch_pure_tool(pool, tool_name, args) catch {
         ToolError(err_msg) => return Some(jsonrpc_result(id, mcp_tool_err(err_msg, is_modern)))
       }
-      Some(jsonrpc_result(id, mcp_tool_ok(res.0, res.1, is_modern)))
+      let tool_res = if res.2 {
+        mcp_tool_ok_compact(res.0, res.1, is_modern)
+      } else {
+        mcp_tool_ok(res.0, res.1, is_modern)
+      }
+      Some(jsonrpc_result(id, tool_res))
     }
     _ => Some(jsonrpc_error(id, -32601, "Method not found: \{method_name}"))
   }

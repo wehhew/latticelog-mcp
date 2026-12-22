@@ -1,0 +1,17 @@
+{
+  "name": "latticelog-mcp-ui",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-contained zero-CDN MCP Apps (SEP-1865) UI bundle for wehhew/latticelog_mcp",
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "node build.mjs --check"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

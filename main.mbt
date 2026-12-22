@@ -91,6 +91,7 @@ async fn handle_scan_workspace_call(
   }
   sess.live_engine = staged
   sess.last_checked_engine = None
+  sess.last_verdict = None
 
   if !auto_check {
     let structured = j_obj([
@@ -134,6 +135,7 @@ async fn handle_scan_workspace_call(
     Json::number(eval_us),
   )
   sess.last_checked_engine = Some(eval_eng)
+  sess.last_verdict = Some(structured)
   jsonrpc_result(id, mcp_tool_ok(summary, structured, is_modern))
 }
 
@@ -219,6 +221,25 @@ async fn BoundedLineReader::next_line(self : BoundedLineReader) -> LineRead {
 }
 
 ///|
+async fn load_app_html_override() -> String? {
+  match @env.get_env_var("LATTICELOG_MCP_APP_HTML") {
+    Some(path) => {
+      let trimmed = path.trim().to_owned()
+      if trimmed.is_empty() {
+        return None
+      }
+      let txt = @fs.read_text(trimmed) catch { _ => return None }
+      if txt.is_empty() || txt.length() >= MaxUiHtmlBytes {
+        None
+      } else {
+        Some(txt)
+      }
+    }
+    None => None
+  }
+}
+
+///|
 async fn serve_stdio_loop() -> Unit {
   let pool = SessionPool::new()
   let reader = BoundedLineReader::new()
@@ -264,6 +285,11 @@ async fn serve_stdio_loop() -> Unit {
             let is_modern = request_is_modern(msg)
             let args = j_get_obj(params, "arguments").unwrap_or(Map([]))
             Some(handle_scan_workspace_call(pool, id, args, is_modern))
+          }
+          (Some(id), Some("resources/read"), params_opt) => {
+            let is_modern = request_is_modern(msg)
+            let html_override = load_app_html_override()
+            Some(handle_resources_read(id, params_opt, html_override, is_modern))
           }
           _ => handle_pure_request(pool, msg)
         }

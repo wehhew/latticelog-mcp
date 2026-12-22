@@ -81,14 +81,18 @@ def make_scale500_edges() -> list[list[str]]:
 
 
 class McpProc:
-    def __init__(self, cmd: list[str], label: str) -> None:
+    def __init__(self, cmd: list[str], label: str, extra_env: dict[str, str] | None = None) -> None:
         self.label = label
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=False,
+            env=env,
         )
         self.next_id = 1
         self.non_json_lines = 0
@@ -201,6 +205,8 @@ def run_suite(cmd: list[str], label: str, ws_dir: Path, scale_edges: list[list[s
         # 1. Legacy handshake + notification silence + ping
         r, dt = p.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
         assert r["result"]["protocolVersion"] == "2025-11-25"
+        assert "resources" in r["result"]["capabilities"]
+        assert r["result"]["serverInfo"]["version"] == "0.2.0"
         metrics["init_ms"] = round(dt, 2)
         transcript.append(("legacy.initialize", canonicalize_tool_resp(r)))
 
@@ -210,21 +216,68 @@ def run_suite(cmd: list[str], label: str, ws_dir: Path, scale_edges: list[list[s
         transcript.append(("legacy.ping", canonicalize_tool_resp(r)))
 
         r, _ = p.rpc("tools/list", {})
-        tool_names = [t["name"] for t in r["result"]["tools"]]
-        assert len(tool_names) == 6
+        tools_by_name = {t["name"]: t for t in r["result"]["tools"]}
+        assert len(tools_by_name) == 8
+        for ui_tool in ("check_action", "explain_verdict", "simulate_what_if", "scan_workspace", "open_guard_panel"):
+            assert tools_by_name[ui_tool]["_meta"]["ui"]["resourceUri"] == "ui://latticelog/guard.html"
+        assert tools_by_name["app_state"]["_meta"]["ui"]["visibility"] == ["app"]
+        entrypoints = tools_by_name["open_guard_panel"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]
+        assert len(entrypoints) == 2
         transcript.append(("legacy.tools/list", canonicalize_tool_resp(r)))
+
+        # 1b. SEP-1865 resources/list & resources/read (legacy + unknown URI)
+        r_rl, _ = p.rpc("resources/list", {})
+        res_list = r_rl["result"]["resources"]
+        assert len(res_list) == 1
+        assert res_list[0]["uri"] == "ui://latticelog/guard.html"
+        assert res_list[0]["mimeType"] == "text/html;profile=mcp-app"
+        assert res_list[0]["_meta"]["ui"]["prefersBorder"] is False
+        transcript.append(("legacy.resources/list", canonicalize_tool_resp(r_rl)))
+
+        r_rr, _ = p.rpc("resources/read", {"uri": "ui://latticelog/guard.html"})
+        c0 = r_rr["result"]["contents"][0]
+        html_text = c0["text"]
+        assert c0["mimeType"] == "text/html;profile=mcp-app"
+        assert c0["_meta"]["ui"]["prefersBorder"] is False
+        assert html_text.startswith("<!doctype html>")
+        assert 1024 < len(html_text.encode("utf-8")) < 10 * 1024 * 1024
+        assert "http://" not in html_text.split("<script>")[0] and "https://" not in html_text.split("<script>")[0]
+        metrics["ui_html_bytes"] = len(html_text.encode("utf-8"))
+        transcript.append(("legacy.resources/read", canonicalize_tool_resp(r_rr)))
+
+        r_rr_bad, _ = p.rpc("resources/read", {"uri": "ui://latticelog/unknown.html"})
+        assert r_rr_bad["error"]["code"] == -32602
+        transcript.append(("legacy.resources/read.bad", canonicalize_tool_resp(r_rr_bad)))
 
         # 2. Modern stateless protocol (2026-07-28)
         modern_meta = {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}
         r, dt = p.rpc("server/discover", modern_meta)
         assert r["result"]["resultType"] == "complete"
         assert r["result"]["supportedVersions"] == ["2026-07-28"]
+        assert "resources" in r["result"]["capabilities"]
+        assert r["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["version"] == "0.2.0"
         metrics["discover_ms"] = round(dt, 2)
         transcript.append(("modern.discover", canonicalize_tool_resp(r)))
 
         r, _ = p.rpc("tools/list", modern_meta)
         assert r["result"]["resultType"] == "complete"
         transcript.append(("modern.tools/list", canonicalize_tool_resp(r)))
+
+        r_mrl, _ = p.rpc("resources/list", modern_meta)
+        assert r_mrl["result"]["resultType"] == "complete"
+        transcript.append(("modern.resources/list", canonicalize_tool_resp(r_mrl)))
+
+        r_mrr, _ = p.rpc("resources/read", {"uri": "ui://latticelog/guard.html", **modern_meta})
+        assert r_mrr["result"]["resultType"] == "complete"
+        transcript.append(("modern.resources/read", canonicalize_tool_resp(r_mrr)))
+
+        # 2b. open_guard_panel({}) empty call before any session exists
+        r_panel, _ = p.tool_call("open_guard_panel", {}, modern=True)
+        assert r_panel["result"]["resultType"] == "complete"
+        assert r_panel["result"]["isError"] is False
+        assert r_panel["result"]["structuredContent"]["mode"] == "panel"
+        assert r_panel["result"]["structuredContent"]["sessions"] == []
+        transcript.append(("ui.open_guard_panel_empty", canonicalize_tool_resp(r_panel)))
 
         # 3. SBOM audit full flow (modern)
         r, _ = p.tool_call("load_policy", {"session": "sbom", "preset": "sbom_audit"}, modern=True)
@@ -274,6 +327,18 @@ def run_suite(cmd: list[str], label: str, ws_dir: Path, scale_edges: list[list[s
         metrics["sbom_check_ms"] = round(dt, 2)
         metrics["demo_check"] = r_chk["result"]["structuredContent"]
         transcript.append(("sbom.check_action", canonicalize_tool_resp(r_chk)))
+
+        r_st, _ = p.tool_call("app_state", {"session": "sbom"}, modern=True)
+        assert r_st["result"]["resultType"] == "complete"
+        assert r_st["result"]["isError"] is False
+        assert r_st["result"]["structuredContent"]["active_session"] == "sbom"
+        assert r_st["result"]["structuredContent"]["verdict"]["decision"] == "deny"
+        transcript.append(("ui.app_state_sbom", canonicalize_tool_resp(r_st)))
+
+        r_p1, _ = p.tool_call("open_guard_panel", {"session": "sbom"}, modern=True)
+        assert r_p1["result"]["isError"] is False
+        assert r_p1["result"]["structuredContent"]["verdict"]["decision"] == "deny"
+        transcript.append(("ui.open_guard_panel_sbom", canonicalize_tool_resp(r_p1)))
 
         r_exp, _ = p.tool_call("explain_verdict", {"session": "sbom", "max_nodes": 32}, modern=True)
         assert r_exp["result"]["structuredContent"]["count"] >= 1
@@ -441,6 +506,19 @@ def run_suite(cmd: list[str], label: str, ws_dir: Path, scale_edges: list[list[s
     return transcript, metrics
 
 
+def verify_html_env_override(cmd: list[str], label: str, override_file: Path) -> None:
+    expected = "<!doctype html><html><body>LATTICELOG_HOT_RELOAD_OK</body></html>\n"
+    override_file.write_text(expected, encoding="utf-8")
+    p = McpProc(cmd, f"{label}-override", extra_env={"LATTICELOG_MCP_APP_HTML": str(override_file)})
+    try:
+        r, _ = p.rpc("resources/read", {"uri": "ui://latticelog/guard.html"})
+        got = r["result"]["contents"][0]["text"]
+        assert got == expected, f"[{label}] LATTICELOG_MCP_APP_HTML override failed: got {got[:80]!r}"
+    finally:
+        rc, stderr_txt = p.close()
+    assert rc == 0, f"[{label}-override] exit={rc} stderr={stderr_txt!r}"
+
+
 def main() -> int:
     wasm_bin = find_binary("*.wasm")
     native_bin = find_binary("*.exe")
@@ -449,9 +527,16 @@ def main() -> int:
 
     scale_edges = make_scale500_edges()
     with tempfile.TemporaryDirectory(prefix="latticelog_mcp_e2e_") as td:
-        ws_dir = create_temp_git_workspace(Path(td))
+        td_path = Path(td)
+        ws_dir = create_temp_git_workspace(td_path)
         wasm_tx, wasm_m = run_suite(["moonrun", str(wasm_bin)], "wasm", ws_dir, scale_edges)
         native_tx, native_m = run_suite([str(native_bin)], "native", ws_dir, scale_edges)
+
+        # Verify LATTICELOG_MCP_APP_HTML hot-override on both Wasm and Native
+        override_file = td_path / "override.html"
+        verify_html_env_override(["moonrun", str(wasm_bin)], "wasm", override_file)
+        verify_html_env_override([str(native_bin)], "native", override_file)
+        print("LATTICELOG_MCP_APP_HTML override: PASS (wasm + native)")
 
     assert len(wasm_tx) == len(native_tx), "Transcript length mismatch"
     diffs = 0
