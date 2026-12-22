@@ -543,7 +543,7 @@ async function runPresetDemo(kind: "sbom" | "rbac" | "ws"): Promise<void> {
     });
     await refreshState("sbom-demo");
     prefillWhatIf(
-      JSON.stringify({ VexExempt: [["CVE-2026-4242", "pkg:legacy-codec@0.9.1"]] }, null, 2),
+      JSON.stringify({ VexExempt: [["CVE-2026-4242", "pkg:legacy-codec@0.9.1"]] }),
       ""
     );
     setStatus("SBOM Demo ready: critical CVE + GPL-3.0 conflict detected.");
@@ -560,7 +560,7 @@ async function runPresetDemo(kind: "sbom" | "rbac" | "ws"): Promise<void> {
     await refreshState("rbac-demo");
     prefillWhatIf(
       "",
-      JSON.stringify({ ExplicitDeny: [["oncall", "prod-db", "write"]] }, null, 2)
+      JSON.stringify({ ExplicitDeny: [["oncall", "prod-db", "write"]] })
     );
     setStatus("RBAC Demo ready: inherited eng grant blocked by ExplicitDeny.");
   } else {
@@ -579,7 +579,7 @@ async function runPresetDemo(kind: "sbom" | "rbac" | "ws"): Promise<void> {
     });
     await refreshState("ws-demo");
     prefillWhatIf(
-      JSON.stringify({ UserMentionedPath: [["release-app"], ["router"]] }, null, 2),
+      JSON.stringify({ UserMentionedPath: [["release-app"], ["router"]] }),
       ""
     );
     setStatus("Workspace Guard ready: transitive release blast radius detected.");
@@ -750,15 +750,43 @@ function render(): void {
 
   // Verdict & violations card
   const reasonEl = document.getElementById("verdict-reason");
+  const evidenceEl = document.getElementById("verdict-evidence");
   const violEl = document.getElementById("violations-list");
-  if (reasonEl && violEl) {
+  if (reasonEl && evidenceEl && violEl) {
     const v = state.verdict;
+    evidenceEl.replaceChildren();
     if (!v) {
       reasonEl.textContent =
         "No policy evaluated yet. Click a preset demo above or run load_policy -> ingest_json -> check_action.";
+      evidenceEl.classList.add("hidden");
       violEl.replaceChildren();
     } else {
       reasonEl.textContent = v.reason || `Decision: ${v.decision || "unknown"}`;
+      // Surface queried relation evidence (e.g., CVE IDs, conflicting licenses, prod depths)
+      const qEntries = v.queried ? Object.entries(v.queried) : [];
+      let chipCount = 0;
+      for (const [rel, rows] of qEntries) {
+        if (!Array.isArray(rows)) continue;
+        for (const row of rows.slice(0, 6)) {
+          const vals =
+            row && typeof row === "object"
+              ? Object.values(row as Record<string, unknown>)
+                  .map((x) => String(x))
+                  .join(" · ")
+              : String(row);
+          evidenceEl.append(
+            el("span", { class: "evidence-chip" }, [
+              el("strong", undefined, [`${rel}: `]),
+              vals,
+            ])
+          );
+          chipCount++;
+          if (chipCount >= 12) break;
+        }
+        if (chipCount >= 12) break;
+      }
+      evidenceEl.classList.toggle("hidden", chipCount === 0);
+
       violEl.replaceChildren();
       const denies = v.deny_reasons || [];
       const escs = v.escalate_reasons || [];
@@ -839,7 +867,7 @@ function render(): void {
       ]);
       b1.addEventListener("click", () => {
         const addObj = { VexExempt: [["CVE-2026-4242", "pkg:legacy-codec@0.9.1"]] };
-        prefillWhatIf(JSON.stringify(addObj, null, 2), "");
+        prefillWhatIf(JSON.stringify(addObj), "");
         void runWhatIfFromForm(addObj, undefined);
       });
       const b2 = el("button", { type: "button", class: "ghost", "data-rpc": "1" }, [
@@ -848,7 +876,7 @@ function render(): void {
       b2.addEventListener("click", () => {
         const addObj = { VexExempt: [["CVE-2026-4242", "pkg:legacy-codec@0.9.1"]] };
         const retObj = { PkgLicense: [["pkg:legacy-codec@0.9.1", "GPL-3.0-only"]] };
-        prefillWhatIf(JSON.stringify(addObj, null, 2), JSON.stringify(retObj, null, 2));
+        prefillWhatIf(JSON.stringify(addObj), JSON.stringify(retObj));
         void runWhatIfFromForm(addObj, retObj);
       });
       quickWifEl.append(b1, b2);
@@ -858,7 +886,7 @@ function render(): void {
       ]);
       b1.addEventListener("click", () => {
         const retObj = { ExplicitDeny: [["oncall", "prod-db", "write"]] };
-        prefillWhatIf("", JSON.stringify(retObj, null, 2));
+        prefillWhatIf("", JSON.stringify(retObj));
         void runWhatIfFromForm(undefined, retObj);
       });
       quickWifEl.append(b1);
@@ -904,15 +932,23 @@ function render(): void {
     }
   }
 
-  // Diagnostic output
+  // Diagnostic output: wrap prose lines (error/hint) while preserving exact caret alignment on source lines
   const diagEl = document.getElementById("policy-diag");
   if (diagEl) {
+    diagEl.replaceChildren();
     if (state.policyDiag) {
       diagEl.classList.remove("hidden");
-      diagEl.textContent = state.policyDiag;
+      for (const line of state.policyDiag.split("\n")) {
+        const isSpanLine =
+          /^\s*\d*\s*\|/.test(line) ||
+          /^\s*-->/.test(line) ||
+          /^\s*\^/.test(line);
+        diagEl.append(
+          el("div", { class: isSpanLine ? "diag-span" : "diag-prose" }, [line || " "])
+        );
+      }
     } else {
       diagEl.classList.add("hidden");
-      diagEl.textContent = "";
     }
   }
 
@@ -991,6 +1027,7 @@ function mountShell(): void {
       el("span", { class: "card-title" }, ["Verdict & Violations"]),
     ]),
     el("div", { id: "verdict-reason", class: "reason-box" }),
+    el("div", { id: "verdict-evidence", class: "evidence-list hidden" }),
     el("div", { id: "violations-list", class: "viol-list" }),
   ]);
 
@@ -1017,7 +1054,7 @@ function mountShell(): void {
       el("textarea", {
         id: "wif-add",
         class: "code",
-        placeholder: '{"VexExempt": [["CVE-2026-4242", "pkg:legacy-codec@0.9.1"]]}',
+        placeholder: '{"RelName": [["col1", "col2"]]}',
       }),
     ]),
     el("div", undefined, [
@@ -1025,7 +1062,7 @@ function mountShell(): void {
       el("textarea", {
         id: "wif-retract",
         class: "code",
-        placeholder: '{"PkgLicense": [["pkg:legacy-codec@0.9.1", "GPL-3.0-only"]]}',
+        placeholder: '{"RelName": [["key1", "key2"]]}',
       }),
     ]),
     el("div", { class: "controls" }, [runWifBtn]),
@@ -1044,10 +1081,10 @@ function mountShell(): void {
     placeholder: "session name",
   });
 
-  const dlEditor = el("textarea", { id: "dl-editor", class: "code", style: "min-height:110px" });
+  const dlEditor = el("textarea", { id: "dl-editor", class: "code", style: "min-height:175px" });
   dlEditor.value = DEFAULT_CUSTOM_DL;
 
-  const workbenchDetails = el("details", { class: "workbench" }, [
+  const workbenchDetails = el("details", { id: "dl-workbench", class: "workbench" }, [
     el("summary", undefined, ["Custom .dl Rule Workbench"]),
     el("div", { style: "display:flex;flex-direction:column;gap:8px;margin-top:8px" }, [
       el("div", { class: "controls" }, [
@@ -1064,7 +1101,7 @@ function mountShell(): void {
 
   const workbenchCard = el("section", { class: "card" }, [
     workbenchDetails,
-    el("pre", { id: "policy-diag", class: "diag hidden" }),
+    el("div", { id: "policy-diag", class: "diag-box hidden" }),
   ]);
 
   const grid = el("main", { class: "grid" }, [
@@ -1083,6 +1120,10 @@ async function boot(): Promise<void> {
     await app.connect();
     state.connected = true;
     applyHostContext(app.getHostContext());
+    const wb = document.getElementById("dl-workbench") as HTMLDetailsElement | null;
+    if (wb && window.innerWidth >= 760) {
+      wb.open = true;
+    }
     const caps = app.getHostCapabilities();
     state.canSendMessage = Boolean(caps?.message);
     state.canUpdateContext = Boolean(caps?.updateModelContext);

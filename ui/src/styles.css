@@ -293,6 +293,16 @@ button.ghost {
   font-size: 11.5px;
 }
 
+.viol-btn > span:first-child {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.viol-btn > span:last-child {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .viol-btn.deny {
   border-left: 3px solid var(--ll-danger-fg);
 }
@@ -377,9 +387,31 @@ button.ghost {
   margin-bottom: 3px;
 }
 
+.evidence-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.evidence-chip {
+  font-family: var(--ll-mono);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--ll-bg);
+  color: var(--ll-fg-2);
+  border: 1px solid var(--ll-border-2);
+  word-break: break-word;
+}
+
+.evidence-chip strong {
+  color: var(--ll-fg);
+  font-weight: 600;
+}
+
 textarea.code {
   width: 100%;
-  min-height: 62px;
+  min-height: 54px;
   padding: 7px 8px;
   font-family: var(--ll-mono);
   font-size: 11.5px;
@@ -421,7 +453,7 @@ textarea.code {
   color: var(--ll-danger-fg);
 }
 
-pre.diag {
+.diag-box {
   margin: 0;
   padding: 8px 10px;
   background: var(--ll-danger-bg);
@@ -430,8 +462,20 @@ pre.diag {
   border-radius: 6px;
   font-family: var(--ll-mono);
   font-size: 11.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   overflow-x: auto;
+}
+
+.diag-prose {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.diag-span {
   white-space: pre;
+  overflow-x: auto;
 }
 
 .status-bar {
