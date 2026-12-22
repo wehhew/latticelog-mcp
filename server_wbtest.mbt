@@ -1054,3 +1054,122 @@ async test "scan_workspace detects real multi-module moon.mod imports and denies
   }
   assert_true(found_edge)
 }
+
+///|
+test "rbac_audit demand-driven stays well under proof budget on 500x100x500 cyclic graph" {
+  let pool = SessionPool::new()
+  let _ = call_tool_ok(
+    pool,
+    "load_policy",
+    j_obj([("session", j_str("ent")), ("preset", j_str("rbac_audit"))]),
+  )
+  let user_roles : Array[Json] = []
+  for u = 0; u < 500; u = u + 1 {
+    let base_r = (u % 12) * 8
+    user_roles.push(j_arr([j_str("user_\{u}"), j_str("role_\{base_r}")]))
+  }
+  let inherits : Array[Json] = []
+  for r = 0; r < 99; r = r + 1 {
+    if (r + 1) % 8 != 0 {
+      inherits.push(j_arr([j_str("role_\{r}"), j_str("role_\{r + 1}")]))
+    }
+  }
+  for base = 0; base <= 92; base = base + 8 {
+    inherits.push(j_arr([j_str("role_\{base + 2}"), j_str("role_\{base}")]))
+    if base + 8 < 100 {
+      inherits.push(j_arr([j_str("role_\{base + 7}"), j_str("role_\{base + 8}")]))
+    }
+  }
+  let perms : Array[Json] = []
+  for res = 0; res < 500; res = res + 1 {
+    let r_idx = (res % 12) * 8 + 7
+    perms.push(j_arr([j_str("role_\{r_idx}"), j_str("res_\{res}"), j_str("read")]))
+  }
+  perms.push(j_arr([j_str("role_99"), j_str("res_0"), j_str("write")]))
+  let _ = call_tool_ok(
+    pool,
+    "ingest_json",
+    j_obj([
+      ("session", j_str("ent")),
+      (
+        "rows",
+        j_obj([
+          ("UserRole", j_arr(user_roles)),
+          ("RoleInherit", j_arr(inherits)),
+          ("RolePerm", j_arr(perms)),
+          (
+            "ExplicitDeny",
+            j_arr([j_arr([j_str("role_7"), j_str("res_0"), j_str("write")])]),
+          ),
+          (
+            "AccessRequest",
+            j_arr([j_arr([j_str("user_0"), j_str("res_0"), j_str("write")])]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  let chk = call_tool_ok(
+    pool,
+    "check_action",
+    j_obj([("session", j_str("ent"))]),
+  )
+  guard chk is Object(cm) else { abort("chk obj") }
+  assert_eq(j_get_str(cm, "decision"), Some("deny"))
+  let stats = j_get_obj(cm, "stats").unwrap()
+  let proof_nodes = j_get_int32(stats, "proof_nodes").unwrap_or(999999)
+  assert_true(proof_nodes < 10000)
+
+  let wif = call_tool_ok(
+    pool,
+    "simulate_what_if",
+    j_obj([
+      ("session", j_str("ent")),
+      (
+        "retract_keys",
+        j_obj([
+          (
+            "ExplicitDeny",
+            j_arr([j_arr([j_str("role_7"), j_str("res_0"), j_str("write")])]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  guard wif is Object(wm) else { abort("wif obj") }
+  assert_eq(j_get_str(wm, "before_decision"), Some("deny"))
+  assert_eq(j_get_str(wm, "after_decision"), Some("allow"))
+}
+
+///|
+test "parse_review_request classifies delete_file/remove_file/write_file/edit_file aliases" {
+  let del_req = parse_review_request(
+    j_obj([
+      ("tool_name", j_str("delete_file")),
+      ("detail", j_str("datalog/eval.mbt")),
+    ]),
+  )
+  assert_eq(del_req.op_kind, "delete")
+  let rm_req = parse_review_request(
+    j_obj([
+      ("tool_name", j_str("remove_file")),
+      ("detail", j_str("datalog/eval.mbt")),
+    ]),
+  )
+  assert_eq(rm_req.op_kind, "delete")
+  let wr_req = parse_review_request(
+    j_obj([
+      ("tool_name", j_str("write_file")),
+      ("detail", j_str("README.md")),
+    ]),
+  )
+  assert_eq(wr_req.op_kind, "write")
+  let ed_req = parse_review_request(
+    j_obj([
+      ("tool_name", j_str("edit_file")),
+      ("detail", j_str("README.md")),
+    ]),
+  )
+  assert_eq(ed_req.op_kind, "write")
+}
+

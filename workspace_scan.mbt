@@ -619,9 +619,18 @@ fn parse_review_request(req_json : Json) -> ParsedRequest {
       None => ()
     }
   } else {
-    if tool_l == "remove" || tool_l == "delete" || tool_l == "rm" {
+    if tool_l == "remove" ||
+      tool_l == "delete" ||
+      tool_l == "rm" ||
+      tool_l == "delete_file" ||
+      tool_l == "remove_file" ||
+      tool_l == "unlink" {
       op_kind = "delete"
-    } else if tool_l == "write" || tool_l == "edit" || tool_l == "multi_edit" {
+    } else if tool_l == "write" ||
+      tool_l == "edit" ||
+      tool_l == "multi_edit" ||
+      tool_l == "write_file" ||
+      tool_l == "edit_file" {
       op_kind = "write"
     }
     match body {
@@ -1051,11 +1060,20 @@ fn resolve_moon_pkg_deps(
 async fn scan_moon_tree(
   ws : String,
   rel_dir : String,
+  ignored_dirs : Array[String],
   modules : Array[(String, String)],
   pkg_entries : Array[(String, String)],
   existing_pkgs : Map[String, Bool],
   file_pkgs : Array[(String, String)],
 ) -> Unit {
+  if !rel_dir.is_empty() {
+    let dir_prefix = "\{rel_dir}/"
+    for ig in ignored_dirs {
+      if dir_prefix == ig || dir_prefix.has_prefix(ig) {
+        return
+      }
+    }
+  }
   let abs_dir = if rel_dir.is_empty() { ws } else { "\{ws}/\{rel_dir}" }
   let entries = @fs.readdir(abs_dir) catch { _ => return }
   entries.sort()
@@ -1075,6 +1093,17 @@ async fn scan_moon_tree(
       continue
     }
     let child_rel = if rel_dir.is_empty() { name } else { "\{rel_dir}/\{name}" }
+    let child_prefix = "\{child_rel}/"
+    let mut is_ignored_dir = false
+    for ig in ignored_dirs {
+      if child_prefix == ig {
+        is_ignored_dir = true
+        break
+      }
+    }
+    if is_ignored_dir {
+      continue
+    }
     let child_abs = "\{ws}/\{child_rel}"
     if name == "moon.mod" {
       has_moon_mod = true
@@ -1120,7 +1149,15 @@ async fn scan_moon_tree(
     }
   }
   for sub in subdirs {
-    scan_moon_tree(ws, sub, modules, pkg_entries, existing_pkgs, file_pkgs)
+    scan_moon_tree(
+      ws,
+      sub,
+      ignored_dirs,
+      modules,
+      pkg_entries,
+      existing_pkgs,
+      file_pkgs,
+    )
   }
 }
 
@@ -1128,13 +1165,22 @@ async fn scan_moon_tree(
 async fn walk_moon_pkgs(
   ws : String,
   rel_dir : String,
+  ignored_dirs : Array[String],
   pkg_deps : Array[(String, String)],
   file_pkgs : Array[(String, String)],
 ) -> Unit {
   let modules : Array[(String, String)] = []
   let pkg_entries : Array[(String, String)] = []
   let existing_pkgs : Map[String, Bool] = Map([])
-  scan_moon_tree(ws, rel_dir, modules, pkg_entries, existing_pkgs, file_pkgs)
+  scan_moon_tree(
+    ws,
+    rel_dir,
+    ignored_dirs,
+    modules,
+    pkg_entries,
+    existing_pkgs,
+    file_pkgs,
+  )
   for entry in pkg_entries {
     let pkg_name = entry.0
     let pkg_text = entry.1
@@ -1246,9 +1292,40 @@ async fn collect_workspace_payload_safe(
   let ws_real_norm = strip_trailing_slashes(norm_slash(ws_real))
 
   let (auto_clean_dirs, release_pkgs) = read_repo_policy(trimmed_ws)
+
+  let ls_res : Ref[(Int32, String)] = Ref((-1, ""))
+  let st_res : Ref[(Int32, String)] = Ref((-1, ""))
+  @async.with_task_group(group => {
+    let t_ls = group.spawn(() => run_git_ro(trimmed_ws, ["ls-files", "-s"]))
+    let t_st = group.spawn(() => {
+      run_git_ro(
+        trimmed_ws,
+        ["status", "--porcelain=v1", "--ignored=matching", "-uall"],
+      )
+    })
+    ls_res.val = t_ls.wait()
+    st_res.val = t_st.wait()
+  })
+
+  if ls_res.val.0 == -1 && st_res.val.0 == -1 {
+    return (
+      None,
+      round2(@bench.monotonic_clock_end(t0)),
+      Some(
+        "Unable to spawn read-only git in '\{trimmed_ws}' (sandbox restricted or git unavailable)",
+      ),
+    )
+  }
+
+  let (tracked, symlink_blobs, symlink_set) = parse_ls_files_s(ls_res.val.1)
+  let (dirty, untracked, ignored, ignored_dirs) = parse_status_porcelain(
+    st_res.val.1,
+    symlink_set,
+  )
+
   let pkg_deps : Array[(String, String)] = []
   let file_pkgs : Array[(String, String)] = []
-  walk_moon_pkgs(trimmed_ws, "", pkg_deps, file_pkgs)
+  walk_moon_pkgs(trimmed_ws, "", ignored_dirs, pkg_deps, file_pkgs)
 
   let file_in_any_pkg : Map[String, Bool] = Map([])
   for fp in file_pkgs {
@@ -1282,50 +1359,12 @@ async fn collect_workspace_payload_safe(
     }
   }
 
-  let ls_res : Ref[(Int32, String)] = Ref((-1, ""))
-  let st_res : Ref[(Int32, String)] = Ref((-1, ""))
-  let log_out : Ref[String] = Ref("")
-  @async.with_task_group(group => {
-    let t_ls = group.spawn(() => run_git_ro(trimmed_ws, ["ls-files", "-s"]))
-    let t_st = group.spawn(() => {
-      run_git_ro(
-        trimmed_ws,
-        ["status", "--porcelain=v1", "--ignored=matching", "-uall"],
-      )
-    })
-    let t_log = if need_log {
-      Some(
-        group.spawn(() => {
-          run_git_ro(trimmed_ws, ["log", "--format=", "--name-only", "-n", "20"])
-        }),
-      )
-    } else {
-      None
-    }
-    ls_res.val = t_ls.wait()
-    st_res.val = t_st.wait()
-    match t_log {
-      Some(t) => log_out.val = t.wait().1
-      None => ()
-    }
-  })
-
-  if ls_res.val.0 == -1 && st_res.val.0 == -1 {
-    return (
-      None,
-      round2(@bench.monotonic_clock_end(t0)),
-      Some(
-        "Unable to spawn read-only git in '\{trimmed_ws}' (sandbox restricted or git unavailable)",
-      ),
-    )
+  let log_out = if need_log {
+    run_git_ro(trimmed_ws, ["log", "--format=", "--name-only", "-n", "20"]).1
+  } else {
+    ""
   }
-
-  let (tracked, symlink_blobs, symlink_set) = parse_ls_files_s(ls_res.val.1)
-  let (dirty, untracked, ignored, ignored_dirs) = parse_status_porcelain(
-    st_res.val.1,
-    symlink_set,
-  )
-  let commit_counts = parse_commit_counts(log_out.val)
+  let commit_counts = parse_commit_counts(log_out)
 
   let symlink_edges : Array[(String, String)] = []
   if !symlink_blobs.is_empty() {

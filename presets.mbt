@@ -330,20 +330,27 @@ let rbac_audit_program : String =
   #|rel AccessRequest(user: Str, resource: Str, action: Str).
   #|rel SensitiveResource(resource: Str).
   #|
+  #|// Demand-driven reachability seeded only from AccessRequest subjects to avoid O(U*R*P) explosion
+  #|rel ReqUser(user: Str).
+  #|ReqUser(u) :- AccessRequest(u, _, _).
+  #|
+  #|rel ReqRole(role: Str).
+  #|ReqRole(r) :- ReqUser(u), UserRole(u, r).
+  #|
   #|rel RoleReach(child: Str, parent: Str).
-  #|RoleReach(c, p) :- RoleInherit(c, p).
+  #|RoleReach(c, p) :- ReqRole(c), RoleInherit(c, p).
   #|RoleReach(c, p) :- RoleReach(c, m), RoleInherit(m, p).
   #|
   #|rel EffectiveRole(user: Str, role: Str).
-  #|EffectiveRole(u, r) :- UserRole(u, r).
-  #|EffectiveRole(u, p) :- UserRole(u, c), RoleReach(c, p).
+  #|EffectiveRole(u, r) :- ReqUser(u), UserRole(u, r).
+  #|EffectiveRole(u, p) :- ReqUser(u), UserRole(u, c), RoleReach(c, p).
   #|
   #|rel GrantedByRole(user: Str, resource: Str, action: Str).
-  #|GrantedByRole(u, res, act) :- EffectiveRole(u, r), RolePerm(r, res, act).
+  #|GrantedByRole(u, res, act) :- AccessRequest(u, res, act), EffectiveRole(u, r), RolePerm(r, res, act).
   #|
   #|rel DeniedByPolicy(user: Str, resource: Str, action: Str).
-  #|DeniedByPolicy(u, res, act) :- ExplicitDeny(u, res, act).
-  #|DeniedByPolicy(u, res, act) :- EffectiveRole(u, r), ExplicitDeny(r, res, act).
+  #|DeniedByPolicy(u, res, act) :- AccessRequest(u, res, act), ExplicitDeny(u, res, act).
+  #|DeniedByPolicy(u, res, act) :- AccessRequest(u, res, act), EffectiveRole(u, r), ExplicitDeny(r, res, act).
   #|
   #|rel AllowedAccess(user: Str, resource: Str, action: Str).
   #|AllowedAccess(u, res, act) :-

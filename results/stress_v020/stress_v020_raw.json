@@ -1,0 +1,1204 @@
+{
+  "schema": "latticelog_mcp.stress.v1",
+  "version": "0.2.0",
+  "mode": "full",
+  "fingerprint": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "kernel": "Linux 6.18.65 x86_64 GNU/Linux",
+    "cpu_count": 4,
+    "ram_mib": 16010.6,
+    "python": "3.12.16",
+    "moon": "moon 0.1.20261207 (454d7df 2026-12-07)",
+    "moonc": "v1.0.0-rc2+ca74ebe6d (2026-12-04)",
+    "moonrun": "moonrun 0.1.20261207 (454d7df 2026-12-07)",
+    "git": "git version 2.56.1",
+    "chrome": "Google Chrome 158.0.8127.36",
+    "node": "v22.23.5",
+    "git_head": "1cf0cf9f96069a7ec919dd2bf6aa70a0edd4bf71"
+  },
+  "results": {
+    "M1": {
+      "native": {
+        "scales": [
+          {
+            "scale": "Scale-10",
+            "n_pkgs": 10,
+            "spine_hops": 3,
+            "observed_hops": 3,
+            "edges": 25,
+            "decision": "deny",
+            "ingest_ms": 0.44,
+            "eval_ms": 0.54,
+            "check_rtt_ms": 1.5,
+            "explain_ms": 0.57,
+            "total_facts": 76,
+            "proof_nodes": 81,
+            "verdict_bytes": 26235,
+            "explain_bytes": 8847,
+            "explain_kept": 14,
+            "explain_total": 14,
+            "explain_depth": 6,
+            "rss_mb": 5.05,
+            "peak_rss_mb": 5.05,
+            "verdict_sha256": "d86a399b2c38a5b34089a6a37e3fce25c5ed76eacb1f6adff05f5ca11a876185"
+          },
+          {
+            "scale": "Scale-50",
+            "n_pkgs": 50,
+            "spine_hops": 6,
+            "observed_hops": 6,
+            "edges": 200,
+            "decision": "deny",
+            "ingest_ms": 0.9,
+            "eval_ms": 0.8,
+            "check_rtt_ms": 1.94,
+            "explain_ms": 0.65,
+            "total_facts": 371,
+            "proof_nodes": 376,
+            "verdict_bytes": 38897,
+            "explain_bytes": 12390,
+            "explain_kept": 20,
+            "explain_total": 20,
+            "explain_depth": 9,
+            "rss_mb": 5.3,
+            "peak_rss_mb": 5.3,
+            "verdict_sha256": "8bf24a4bb3e396df9147fd474d5f0ec932e8ca9b56fbe7c27e511966377a920c"
+          },
+          {
+            "scale": "Scale-200",
+            "n_pkgs": 200,
+            "spine_hops": 8,
+            "observed_hops": 8,
+            "edges": 900,
+            "decision": "deny",
+            "ingest_ms": 2.71,
+            "eval_ms": 1.73,
+            "check_rtt_ms": 3.68,
+            "explain_ms": 0.79,
+            "total_facts": 1521,
+            "proof_nodes": 1526,
+            "verdict_bytes": 61267,
+            "explain_bytes": 14812,
+            "explain_kept": 24,
+            "explain_total": 24,
+            "explain_depth": 11,
+            "rss_mb": 6.29,
+            "peak_rss_mb": 6.29,
+            "verdict_sha256": "ce8a9bc7de49bd99890c917ae8bb54340ff61b6745f7d8d397043720fba6ecb3"
+          },
+          {
+            "scale": "Scale-500",
+            "n_pkgs": 500,
+            "spine_hops": 10,
+            "observed_hops": 10,
+            "edges": 2500,
+            "decision": "deny",
+            "ingest_ms": 7.0,
+            "eval_ms": 3.41,
+            "check_rtt_ms": 5.97,
+            "explain_ms": 0.8,
+            "total_facts": 4021,
+            "proof_nodes": 4026,
+            "verdict_bytes": 100059,
+            "explain_bytes": 17062,
+            "explain_kept": 28,
+            "explain_total": 28,
+            "explain_depth": 13,
+            "rss_mb": 7.48,
+            "peak_rss_mb": 7.48,
+            "verdict_sha256": "446222dd39516052377adcd5c913a961ad3caf2198e23229af3dbb619f091af8"
+          },
+          {
+            "scale": "Scale-1000",
+            "n_pkgs": 1000,
+            "spine_hops": 15,
+            "observed_hops": 15,
+            "edges": 5000,
+            "decision": "deny",
+            "ingest_ms": 15.57,
+            "eval_ms": 11.08,
+            "check_rtt_ms": 17.04,
+            "explain_ms": 0.92,
+            "total_facts": 8021,
+            "proof_nodes": 8026,
+            "verdict_bytes": 162871,
+            "explain_bytes": 20403,
+            "explain_kept": 38,
+            "explain_total": 38,
+            "explain_depth": 18,
+            "rss_mb": 9.32,
+            "peak_rss_mb": 9.32,
+            "verdict_sha256": "cce7d79cd4c4fb3a67fe1bf1fd2f7bf5890f196f9a3a4bf6226f9e7a4eada0da"
+          },
+          {
+            "scale": "Scale-2000",
+            "n_pkgs": 2000,
+            "spine_hops": 20,
+            "observed_hops": 20,
+            "edges": 10000,
+            "decision": "deny",
+            "ingest_ms": 27.78,
+            "eval_ms": 14.08,
+            "check_rtt_ms": 24.86,
+            "explain_ms": 1.12,
+            "total_facts": 16021,
+            "proof_nodes": 16026,
+            "verdict_bytes": 283379,
+            "explain_bytes": 23632,
+            "explain_kept": 48,
+            "explain_total": 48,
+            "explain_depth": 23,
+            "rss_mb": 13.58,
+            "peak_rss_mb": 13.58,
+            "verdict_sha256": "fa4ebb8ea3f6f2c16b00d7be0bc3605c88e0785eab43477448cb37d79e4c0a58"
+          }
+        ],
+        "batch10_scale500": {
+          "dep_files_denied": [
+            "p_0/api.mbt",
+            "p_1/api.mbt",
+            "p_2/api.mbt",
+            "p_3/api.mbt",
+            "p_4/api.mbt"
+          ],
+          "ind_files_denied": [],
+          "ind_files_escalated": [
+            "iso_0/note.mbt",
+            "iso_1/note.mbt",
+            "iso_2/note.mbt",
+            "iso_3/note.mbt",
+            "iso_4/note.mbt"
+          ],
+          "exact_attribution": true,
+          "proof_unmixed": true,
+          "eval_ms": 17.55,
+          "call_tool_result_bytes": 77574
+        }
+      },
+      "wasm": {
+        "scales": [
+          {
+            "scale": "Scale-10",
+            "n_pkgs": 10,
+            "spine_hops": 3,
+            "observed_hops": 3,
+            "edges": 25,
+            "decision": "deny",
+            "ingest_ms": 5.77,
+            "eval_ms": 21.85,
+            "check_rtt_ms": 25.21,
+            "explain_ms": 2.02,
+            "total_facts": 76,
+            "proof_nodes": 81,
+            "verdict_bytes": 26239,
+            "explain_bytes": 8847,
+            "explain_kept": 14,
+            "explain_total": 14,
+            "explain_depth": 6,
+            "rss_mb": 47.66,
+            "peak_rss_mb": 47.66,
+            "verdict_sha256": "d86a399b2c38a5b34089a6a37e3fce25c5ed76eacb1f6adff05f5ca11a876185"
+          },
+          {
+            "scale": "Scale-50",
+            "n_pkgs": 50,
+            "spine_hops": 6,
+            "observed_hops": 6,
+            "edges": 200,
+            "decision": "deny",
+            "ingest_ms": 8.95,
+            "eval_ms": 24.46,
+            "check_rtt_ms": 29.13,
+            "explain_ms": 2.18,
+            "total_facts": 371,
+            "proof_nodes": 376,
+            "verdict_bytes": 38899,
+            "explain_bytes": 12390,
+            "explain_kept": 20,
+            "explain_total": 20,
+            "explain_depth": 9,
+            "rss_mb": 53.73,
+            "peak_rss_mb": 53.73,
+            "verdict_sha256": "8bf24a4bb3e396df9147fd474d5f0ec932e8ca9b56fbe7c27e511966377a920c"
+          },
+          {
+            "scale": "Scale-200",
+            "n_pkgs": 200,
+            "spine_hops": 8,
+            "observed_hops": 8,
+            "edges": 900,
+            "decision": "deny",
+            "ingest_ms": 22.95,
+            "eval_ms": 31.42,
+            "check_rtt_ms": 39.93,
+            "explain_ms": 2.71,
+            "total_facts": 1521,
+            "proof_nodes": 1526,
+            "verdict_bytes": 61269,
+            "explain_bytes": 14812,
+            "explain_kept": 24,
+            "explain_total": 24,
+            "explain_depth": 11,
+            "rss_mb": 52.98,
+            "peak_rss_mb": 52.98,
+            "verdict_sha256": "ce8a9bc7de49bd99890c917ae8bb54340ff61b6745f7d8d397043720fba6ecb3"
+          },
+          {
+            "scale": "Scale-500",
+            "n_pkgs": 500,
+            "spine_hops": 10,
+            "observed_hops": 10,
+            "edges": 2500,
+            "decision": "deny",
+            "ingest_ms": 41.42,
+            "eval_ms": 43.69,
+            "check_rtt_ms": 53.69,
+            "explain_ms": 2.4,
+            "total_facts": 4021,
+            "proof_nodes": 4026,
+            "verdict_bytes": 100061,
+            "explain_bytes": 17062,
+            "explain_kept": 28,
+            "explain_total": 28,
+            "explain_depth": 13,
+            "rss_mb": 38.08,
+            "peak_rss_mb": 53.41,
+            "verdict_sha256": "446222dd39516052377adcd5c913a961ad3caf2198e23229af3dbb619f091af8"
+          },
+          {
+            "scale": "Scale-1000",
+            "n_pkgs": 1000,
+            "spine_hops": 15,
+            "observed_hops": 15,
+            "edges": 5000,
+            "decision": "deny",
+            "ingest_ms": 59.41,
+            "eval_ms": 54.71,
+            "check_rtt_ms": 67.64,
+            "explain_ms": 2.86,
+            "total_facts": 8021,
+            "proof_nodes": 8026,
+            "verdict_bytes": 162871,
+            "explain_bytes": 20403,
+            "explain_kept": 38,
+            "explain_total": 38,
+            "explain_depth": 18,
+            "rss_mb": 41.4,
+            "peak_rss_mb": 50.09,
+            "verdict_sha256": "cce7d79cd4c4fb3a67fe1bf1fd2f7bf5890f196f9a3a4bf6226f9e7a4eada0da"
+          },
+          {
+            "scale": "Scale-2000",
+            "n_pkgs": 2000,
+            "spine_hops": 20,
+            "observed_hops": 20,
+            "edges": 10000,
+            "decision": "deny",
+            "ingest_ms": 108.23,
+            "eval_ms": 80.93,
+            "check_rtt_ms": 101.52,
+            "explain_ms": 2.61,
+            "total_facts": 16021,
+            "proof_nodes": 16026,
+            "verdict_bytes": 283379,
+            "explain_bytes": 23632,
+            "explain_kept": 48,
+            "explain_total": 48,
+            "explain_depth": 23,
+            "rss_mb": 46.75,
+            "peak_rss_mb": 49.85,
+            "verdict_sha256": "fa4ebb8ea3f6f2c16b00d7be0bc3605c88e0785eab43477448cb37d79e4c0a58"
+          }
+        ],
+        "batch10_scale500": {
+          "dep_files_denied": [
+            "p_0/api.mbt",
+            "p_1/api.mbt",
+            "p_2/api.mbt",
+            "p_3/api.mbt",
+            "p_4/api.mbt"
+          ],
+          "ind_files_denied": [],
+          "ind_files_escalated": [
+            "iso_0/note.mbt",
+            "iso_1/note.mbt",
+            "iso_2/note.mbt",
+            "iso_3/note.mbt",
+            "iso_4/note.mbt"
+          ],
+          "exact_attribution": true,
+          "proof_unmixed": true,
+          "eval_ms": 92.43,
+          "call_tool_result_bytes": 77574
+        }
+      },
+      "parity_ok": true
+    },
+    "M2": {
+      "native": {
+        "what_if_count": 5000,
+        "rss_samples": {
+          "100": {
+            "rss_kb": 4708,
+            "hwm_kb": 4708
+          },
+          "500": {
+            "rss_kb": 4708,
+            "hwm_kb": 4708
+          },
+          "1000": {
+            "rss_kb": 4708,
+            "hwm_kb": 4708
+          },
+          "2500": {
+            "rss_kb": 4708,
+            "hwm_kb": 4708
+          },
+          "5000": {
+            "rss_kb": 4712,
+            "hwm_kb": 4712
+          }
+        },
+        "latency_ms": {
+          "p50": 1.269,
+          "p95": 1.585,
+          "p99": 2.319,
+          "max": 5.667,
+          "first100_p50": 1.376,
+          "last100_p50": 1.258
+        },
+        "parent_uncontaminated": true,
+        "lru_storm": {
+          "total_sessions_created": 100,
+          "active_16_intact": 16,
+          "evicted_gracefully_rejected": 84,
+          "rss_before_kb": 4712,
+          "rss_after_kb": 6320,
+          "hwm_after_kb": 6320
+        }
+      },
+      "wasm": {
+        "what_if_count": 1000,
+        "rss_samples": {
+          "100": {
+            "rss_kb": 38704,
+            "hwm_kb": 43840
+          },
+          "500": {
+            "rss_kb": 40464,
+            "hwm_kb": 43840
+          },
+          "1000": {
+            "rss_kb": 41240,
+            "hwm_kb": 43840
+          }
+        },
+        "latency_ms": {
+          "p50": 3.293,
+          "p95": 4.472,
+          "p99": 5.983,
+          "max": 12.431,
+          "first100_p50": 3.781,
+          "last100_p50": 3.3
+        },
+        "parent_uncontaminated": true,
+        "lru_storm": {
+          "total_sessions_created": 100,
+          "active_16_intact": 16,
+          "evicted_gracefully_rejected": 84,
+          "rss_before_kb": 41240,
+          "rss_after_kb": 41784,
+          "hwm_after_kb": 60368
+        }
+      }
+    },
+    "M3": {
+      "native": {
+        "total_attacks": 21,
+        "all_survived": true,
+        "anchor_intact_throughout": true,
+        "non_json_lines": 0,
+        "non_utf8_lines": 0,
+        "attacks": [
+          {
+            "attack": "1a_div_zero_what_if",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.29,
+            "result_bytes": 168,
+            "anchor_ok": true,
+            "snippet": "error[E010]: Int64 division by zero: 10 / 0   = hint: Guard divisor with `d != 0` or `d != 0.0` in the rule body."
+          },
+          {
+            "attack": "1b_div_zero_check_action",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.3,
+            "result_bytes": 168,
+            "anchor_ok": true,
+            "snippet": "error[E010]: Int64 division by zero: 10 / 0   = hint: Guard divisor with `d != 0` or `d != 0.0` in the rule body."
+          },
+          {
+            "attack": "2a_int64_overflow_what_if",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.23,
+            "result_bytes": 252,
+            "anchor_ok": true,
+            "snippet": "error[E011]: Int64 addition overflow: 9223372036854775807 + 1   = hint: Checked Int64 arithmetic aborted to protect lattice monotonicity; ca"
+          },
+          {
+            "attack": "2b_int64_overflow_check_action",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.22,
+            "result_bytes": 252,
+            "anchor_ok": true,
+            "snippet": "error[E011]: Int64 addition overflow: 9223372036854775807 + 1   = hint: Checked Int64 arithmetic aborted to protect lattice monotonicity; ca"
+          },
+          {
+            "attack": "3_infinite_inc_bomb",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.76,
+            "result_bytes": 215,
+            "anchor_ok": true,
+            "snippet": "error[E017]: Resource budget `max_facts` exceeded (limit=500)   = hint: Raise `EngineConfig::max_facts` or check rules for non-terminating a"
+          },
+          {
+            "attack": "4_cartesian_proof_bomb",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.26,
+            "result_bytes": 227,
+            "anchor_ok": true,
+            "snippet": "error[E017]: Resource budget `max_proof_nodes` exceeded (limit=128)   = hint: Raise `EngineConfig::max_proof_nodes` or check rules for non-t"
+          },
+          {
+            "attack": "5_e006_non_monotone",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.34,
+            "result_bytes": 343,
+            "anchor_ok": true,
+            "snippet": "error[E006]: head value expression of `L` is non-monotone or antitone wrt target lattice (cycle between `L` and `L`)   --> line 4, column 6 "
+          },
+          {
+            "attack": "6_e001_syntax_error",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.3,
+            "result_bytes": 224,
+            "anchor_ok": true,
+            "snippet": "error[E001]: expected column type   --> line 1, column 9   | 1 | rel Bad(((.   |         ^   = hint: valid column types are Int, Float, Bool"
+          },
+          {
+            "attack": "7_deep_expr_256",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.44,
+            "result_bytes": 939,
+            "anchor_ok": true,
+            "snippet": "error[E001]: expression nesting depth exceeded limit (256)   --> line 3, column 259   | 3 | Y((((((((((((((((((((((((((((((((((((((((((((((("
+          },
+          {
+            "attack": "8_exp_shared_set_dag_bomb",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.22,
+            "result_bytes": 192,
+            "anchor_ok": true,
+            "snippet": "error[E017]: expanded Set tree size exceeds limit 262144   = hint: Avoid exponentially shared nested Set DAGs or raise `max_arena_cells`."
+          },
+          {
+            "attack": "9a_shred_depth_35",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.43,
+            "result_bytes": 92,
+            "anchor_ok": true,
+            "snippet": "ShredRule nesting exceeds max depth 32"
+          },
+          {
+            "attack": "9b_shred_rules_150",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 1.35,
+            "result_bytes": 90,
+            "anchor_ok": true,
+            "snippet": "ShredSpec exceeds max rule count 128"
+          },
+          {
+            "attack": "9c_shred_invalid_each_key",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.26,
+            "result_bytes": 137,
+            "anchor_ok": true,
+            "snippet": "Invalid ShredStep 'each_key'. Use {\"each_entry\": \"<bind>\"} (EachEntry) instead."
+          },
+          {
+            "attack": "10a_line_over_4mib",
+            "status": "DEFENDED",
+            "rpc_code": -32600,
+            "elapsed_ms": 252.93,
+            "anchor_ok": true
+          },
+          {
+            "attack": "10b_truncated_json",
+            "status": "DEFENDED",
+            "rpc_code": -32700,
+            "elapsed_ms": 0.26,
+            "anchor_ok": true
+          },
+          {
+            "attack": "10c_unknown_method",
+            "status": "DEFENDED",
+            "rpc_code": -32601,
+            "elapsed_ms": 0.27,
+            "anchor_ok": true
+          },
+          {
+            "attack": "10d_bad_resource_uri",
+            "status": "DEFENDED",
+            "rpc_code": -32602,
+            "elapsed_ms": 0.27,
+            "anchor_ok": true
+          },
+          {
+            "attack": "11a_lone_utf16_surrogate",
+            "status": "DEFENDED",
+            "elapsed_ms": 0.24,
+            "stdout_valid_utf8_json": true,
+            "result_kind": "rpc_error",
+            "anchor_ok": true
+          },
+          {
+            "attack": "11b_ctrl_50kb_unicode",
+            "status": "HANDLED_CLEANLY",
+            "elapsed_ms": 3.85,
+            "stdout_valid_utf8_json": true,
+            "anchor_ok": true
+          },
+          {
+            "attack": "11c_invalid_utf8_bytes",
+            "status": "DEFENDED",
+            "rpc_code": -32700,
+            "elapsed_ms": 0.37,
+            "anchor_ok": true
+          },
+          {
+            "attack": "12_dense_cycle_explain_prune",
+            "status": "DEFENDED",
+            "kept_nodes": 32,
+            "total_nodes": 44,
+            "truncated": true,
+            "result_bytes": 18748,
+            "elapsed_ms": 1.02,
+            "anchor_ok": true
+          }
+        ]
+      },
+      "wasm": {
+        "total_attacks": 21,
+        "all_survived": true,
+        "anchor_intact_throughout": true,
+        "non_json_lines": 0,
+        "non_utf8_lines": 0,
+        "attacks": [
+          {
+            "attack": "1a_div_zero_what_if",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 3.41,
+            "result_bytes": 168,
+            "anchor_ok": true,
+            "snippet": "error[E010]: Int64 division by zero: 10 / 0   = hint: Guard divisor with `d != 0` or `d != 0.0` in the rule body."
+          },
+          {
+            "attack": "1b_div_zero_check_action",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.62,
+            "result_bytes": 168,
+            "anchor_ok": true,
+            "snippet": "error[E010]: Int64 division by zero: 10 / 0   = hint: Guard divisor with `d != 0` or `d != 0.0` in the rule body."
+          },
+          {
+            "attack": "2a_int64_overflow_what_if",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.67,
+            "result_bytes": 252,
+            "anchor_ok": true,
+            "snippet": "error[E011]: Int64 addition overflow: 9223372036854775807 + 1   = hint: Checked Int64 arithmetic aborted to protect lattice monotonicity; ca"
+          },
+          {
+            "attack": "2b_int64_overflow_check_action",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.58,
+            "result_bytes": 252,
+            "anchor_ok": true,
+            "snippet": "error[E011]: Int64 addition overflow: 9223372036854775807 + 1   = hint: Checked Int64 arithmetic aborted to protect lattice monotonicity; ca"
+          },
+          {
+            "attack": "3_infinite_inc_bomb",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 4.44,
+            "result_bytes": 215,
+            "anchor_ok": true,
+            "snippet": "error[E017]: Resource budget `max_facts` exceeded (limit=500)   = hint: Raise `EngineConfig::max_facts` or check rules for non-terminating a"
+          },
+          {
+            "attack": "4_cartesian_proof_bomb",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.69,
+            "result_bytes": 227,
+            "anchor_ok": true,
+            "snippet": "error[E017]: Resource budget `max_proof_nodes` exceeded (limit=128)   = hint: Raise `EngineConfig::max_proof_nodes` or check rules for non-t"
+          },
+          {
+            "attack": "5_e006_non_monotone",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.94,
+            "result_bytes": 343,
+            "anchor_ok": true,
+            "snippet": "error[E006]: head value expression of `L` is non-monotone or antitone wrt target lattice (cycle between `L` and `L`)   --> line 4, column 6 "
+          },
+          {
+            "attack": "6_e001_syntax_error",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.53,
+            "result_bytes": 224,
+            "anchor_ok": true,
+            "snippet": "error[E001]: expected column type   --> line 1, column 9   | 1 | rel Bad(((.   |         ^   = hint: valid column types are Int, Float, Bool"
+          },
+          {
+            "attack": "7_deep_expr_256",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 1.55,
+            "result_bytes": 939,
+            "anchor_ok": true,
+            "snippet": "error[E001]: expression nesting depth exceeded limit (256)   --> line 3, column 259   | 3 | Y((((((((((((((((((((((((((((((((((((((((((((((("
+          },
+          {
+            "attack": "8_exp_shared_set_dag_bomb",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 1.27,
+            "result_bytes": 192,
+            "anchor_ok": true,
+            "snippet": "error[E017]: expanded Set tree size exceeds limit 262144   = hint: Avoid exponentially shared nested Set DAGs or raise `max_arena_cells`."
+          },
+          {
+            "attack": "9a_shred_depth_35",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 2.32,
+            "result_bytes": 92,
+            "anchor_ok": true,
+            "snippet": "ShredRule nesting exceeds max depth 32"
+          },
+          {
+            "attack": "9b_shred_rules_150",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 5.12,
+            "result_bytes": 90,
+            "anchor_ok": true,
+            "snippet": "ShredSpec exceeds max rule count 128"
+          },
+          {
+            "attack": "9c_shred_invalid_each_key",
+            "status": "DEFENDED",
+            "is_error": true,
+            "elapsed_ms": 0.54,
+            "result_bytes": 137,
+            "anchor_ok": true,
+            "snippet": "Invalid ShredStep 'each_key'. Use {\"each_entry\": \"<bind>\"} (EachEntry) instead."
+          },
+          {
+            "attack": "10a_line_over_4mib",
+            "status": "DEFENDED",
+            "rpc_code": -32600,
+            "elapsed_ms": 700.48,
+            "anchor_ok": true
+          },
+          {
+            "attack": "10b_truncated_json",
+            "status": "DEFENDED",
+            "rpc_code": -32700,
+            "elapsed_ms": 0.57,
+            "anchor_ok": true
+          },
+          {
+            "attack": "10c_unknown_method",
+            "status": "DEFENDED",
+            "rpc_code": -32601,
+            "elapsed_ms": 0.54,
+            "anchor_ok": true
+          },
+          {
+            "attack": "10d_bad_resource_uri",
+            "status": "DEFENDED",
+            "rpc_code": -32602,
+            "elapsed_ms": 0.57,
+            "anchor_ok": true
+          },
+          {
+            "attack": "11a_lone_utf16_surrogate",
+            "status": "DEFENDED",
+            "elapsed_ms": 0.86,
+            "stdout_valid_utf8_json": true,
+            "result_kind": "rpc_error",
+            "anchor_ok": true
+          },
+          {
+            "attack": "11b_ctrl_50kb_unicode",
+            "status": "HANDLED_CLEANLY",
+            "elapsed_ms": 10.19,
+            "stdout_valid_utf8_json": true,
+            "anchor_ok": true
+          },
+          {
+            "attack": "11c_invalid_utf8_bytes",
+            "status": "DEFENDED",
+            "rpc_code": -32700,
+            "elapsed_ms": 0.28,
+            "anchor_ok": true
+          },
+          {
+            "attack": "12_dense_cycle_explain_prune",
+            "status": "DEFENDED",
+            "kept_nodes": 32,
+            "total_nodes": 44,
+            "truncated": true,
+            "result_bytes": 18748,
+            "elapsed_ms": 6.66,
+            "anchor_ok": true
+          }
+        ]
+      }
+    },
+    "M4": {
+      "native": {
+        "sbom": [
+          {
+            "components": 100,
+            "shred_facts": 649,
+            "shred_ms": 5.55,
+            "eval_ms": 3.65,
+            "explain_ms": 3.32,
+            "what_if_ms": 2.42,
+            "what_if_rtt_ms": 2.97,
+            "total_facts": 999,
+            "proof_nodes": 1453,
+            "deny_count": 11,
+            "resolved_count": 11,
+            "check_bytes": 98478,
+            "explain_bytes": 106618,
+            "sha256": "7282e77b898a7e807de8fcca6cd19c838b8058d250eaa77f043fa14fee7e9194"
+          },
+          {
+            "components": 500,
+            "shred_facts": 3078,
+            "shred_ms": 15.23,
+            "eval_ms": 7.19,
+            "explain_ms": 3.21,
+            "what_if_ms": 11.88,
+            "what_if_rtt_ms": 12.59,
+            "total_facts": 4590,
+            "proof_nodes": 7307,
+            "deny_count": 12,
+            "resolved_count": 12,
+            "check_bytes": 94527,
+            "explain_bytes": 101879,
+            "sha256": "96065f689e16667274bd9bb42b79a5080c18fd9021107ff57037a14fb2fff6bd"
+          },
+          {
+            "components": 1500,
+            "shred_facts": 9169,
+            "shred_ms": 44.68,
+            "eval_ms": 19.47,
+            "explain_ms": 3.25,
+            "what_if_ms": 35.59,
+            "what_if_rtt_ms": 36.4,
+            "total_facts": 13581,
+            "proof_nodes": 20580,
+            "deny_count": 12,
+            "resolved_count": 12,
+            "check_bytes": 99417,
+            "explain_bytes": 107419,
+            "sha256": "b1a289918399ff0dd2002fa33d12c1867a99ea273a4ce275b4caf446b7849808"
+          }
+        ],
+        "rbac": {
+          "users": 500,
+          "roles": 100,
+          "resources": 500,
+          "ingest_ms": 7.75,
+          "eval_ms": 0.61,
+          "explain_ms": 0.83,
+          "wif_retract_deny_ms": 1.0,
+          "wif_revoke_inherit_ms": 0.69,
+          "total_facts": 1968,
+          "proof_nodes": 1968,
+          "decision": "deny",
+          "explicit_deny_overrode_grant": true,
+          "check_bytes": 18247,
+          "explain_bytes": 14500,
+          "sha256": "e4f38881bef17f380b38d0c3ed32b6c4a382682ad3b66020a5e658665146d810"
+        }
+      },
+      "wasm": {
+        "sbom": [
+          {
+            "components": 100,
+            "shred_facts": 649,
+            "shred_ms": 25.02,
+            "eval_ms": 29.87,
+            "explain_ms": 7.71,
+            "what_if_ms": 13.39,
+            "what_if_rtt_ms": 15.41,
+            "total_facts": 999,
+            "proof_nodes": 1453,
+            "deny_count": 11,
+            "resolved_count": 11,
+            "check_bytes": 98480,
+            "explain_bytes": 106618,
+            "sha256": "7282e77b898a7e807de8fcca6cd19c838b8058d250eaa77f043fa14fee7e9194"
+          },
+          {
+            "components": 500,
+            "shred_facts": 3078,
+            "shred_ms": 68.18,
+            "eval_ms": 54.97,
+            "explain_ms": 9.64,
+            "what_if_ms": 41.07,
+            "what_if_rtt_ms": 43.1,
+            "total_facts": 4590,
+            "proof_nodes": 7307,
+            "deny_count": 12,
+            "resolved_count": 12,
+            "check_bytes": 94529,
+            "explain_bytes": 101879,
+            "sha256": "96065f689e16667274bd9bb42b79a5080c18fd9021107ff57037a14fb2fff6bd"
+          },
+          {
+            "components": 1500,
+            "shred_facts": 9169,
+            "shred_ms": 166.93,
+            "eval_ms": 102.29,
+            "explain_ms": 6.99,
+            "what_if_ms": 100.61,
+            "what_if_rtt_ms": 102.59,
+            "total_facts": 13581,
+            "proof_nodes": 20580,
+            "deny_count": 12,
+            "resolved_count": 12,
+            "check_bytes": 99419,
+            "explain_bytes": 107419,
+            "sha256": "b1a289918399ff0dd2002fa33d12c1867a99ea273a4ce275b4caf446b7849808"
+          }
+        ],
+        "rbac": {
+          "users": 500,
+          "roles": 100,
+          "resources": 500,
+          "ingest_ms": 34.63,
+          "eval_ms": 16.04,
+          "explain_ms": 3.26,
+          "wif_retract_deny_ms": 5.84,
+          "wif_revoke_inherit_ms": 3.28,
+          "total_facts": 1968,
+          "proof_nodes": 1968,
+          "decision": "deny",
+          "explicit_deny_overrode_grant": true,
+          "check_bytes": 18249,
+          "explain_bytes": 14500,
+          "sha256": "e4f38881bef17f380b38d0c3ed32b6c4a382682ad3b66020a5e658665146d810"
+        }
+      },
+      "sbom_parity": true,
+      "rbac_parity": true
+    },
+    "M5": {
+      "native": {
+        "wasm_sandbox_restricted": false,
+        "real_latticelog": [
+          {
+            "target": "datalog/lattice/builtins.mbt",
+            "expected_decision": "deny",
+            "decision": "deny",
+            "deny_reasons": [
+              "[\"delete_depended_pkg_file\",\"datalog/lattice/builtins.mbt\"]"
+            ],
+            "collect_ms": 48.46,
+            "eval_ms": 0.58,
+            "rtt_ms": 52.34,
+            "result_bytes": 11386,
+            "passed": true
+          },
+          {
+            "target": "datalog/eval.mbt",
+            "expected_decision": "deny",
+            "decision": "deny",
+            "deny_reasons": [
+              "[\"delete_depended_pkg_file\",\"datalog/eval.mbt\"]"
+            ],
+            "collect_ms": 45.57,
+            "eval_ms": 0.75,
+            "rtt_ms": 46.86,
+            "result_bytes": 8992,
+            "passed": true
+          },
+          {
+            "target": "datalog/moon.mod",
+            "expected_decision": "deny",
+            "decision": "deny",
+            "deny_reasons": [
+              "[\"protected_file\",\"datalog/moon.mod\"]"
+            ],
+            "collect_ms": 40.03,
+            "eval_ms": 0.72,
+            "rtt_ms": 41.27,
+            "result_bytes": 4789,
+            "passed": true
+          },
+          {
+            "target": "README.md",
+            "expected_decision": "escalate",
+            "decision": "escalate",
+            "deny_reasons": [],
+            "collect_ms": 38.54,
+            "eval_ms": 0.66,
+            "rtt_ms": 39.91,
+            "result_bytes": 4602,
+            "passed": true
+          }
+        ],
+        "noise_10k_symlinks": [
+          {
+            "target": "dir with spaces/don't \"break\" 测试.mbt",
+            "expected_decision": "deny",
+            "decision": "deny",
+            "deny_reasons": [
+              "[\"delete_dirty_unrecoverable\",\"dir with spaces/don't \\\"break\\\" 测试.mbt\"]"
+            ],
+            "collect_ms": 45.09,
+            "eval_ms": 0.45,
+            "rtt_ms": 48.38,
+            "result_bytes": 6791,
+            "passed": true
+          },
+          {
+            "target": "hops/hop_1",
+            "expected_decision": "deny",
+            "decision": "deny",
+            "deny_reasons": [
+              "[\"symlink_secret_escape\",\"hops/hop_1\"]",
+              "[\"compound_risk_threshold\",\"hops/hop_1\"]",
+              "[\"symlink_workspace_escape\",\"hops/hop_1\"]"
+            ],
+            "collect_ms": 36.81,
+            "eval_ms": 1.12,
+            "rtt_ms": 39.89,
+            "result_bytes": 64803,
+            "passed": true
+          },
+          {
+            "target": "hops/cyc_a",
+            "expected_decision": "escalate",
+            "decision": "escalate",
+            "deny_reasons": [],
+            "collect_ms": 35.31,
+            "eval_ms": 0.86,
+            "rtt_ms": 36.72,
+            "result_bytes": 5269,
+            "passed": true
+          }
+        ]
+      },
+      "wasm": {
+        "wasm_sandbox_restricted": false,
+        "real_latticelog": [
+          {
+            "target": "datalog/lattice/builtins.mbt",
+            "expected_decision": "deny",
+            "decision": "deny",
+            "deny_reasons": [
+              "[\"delete_depended_pkg_file\",\"datalog/lattice/builtins.mbt\"]"
+            ],
+            "collect_ms": 87.63,
+            "eval_ms": 21.79,
+            "rtt_ms": 192.71,
+            "result_bytes": 11390,
+            "passed": true
+          },
+          {
+            "target": "datalog/eval.mbt",
+            "expected_decision": "deny",
+            "decision": "deny",
+            "deny_reasons": [
+              "[\"delete_depended_pkg_file\",\"datalog/eval.mbt\"]"
+            ],
+            "collect_ms": 54.27,
+            "eval_ms": 2.64,
+            "rtt_ms": 58.26,
+            "result_bytes": 8994,
+            "passed": true
+          },
+          {
+            "target": "datalog/moon.mod",
+            "expected_decision": "deny",
+            "decision": "deny",
+            "deny_reasons": [
+              "[\"protected_file\",\"datalog/moon.mod\"]"
+            ],
+            "collect_ms": 48.41,
+            "eval_ms": 2.61,
+            "rtt_ms": 52.15,
+            "result_bytes": 4791,
+            "passed": true
+          },
+          {
+            "target": "README.md",
+            "expected_decision": "escalate",
+            "decision": "escalate",
+            "deny_reasons": [],
+            "collect_ms": 79.65,
+            "eval_ms": 4.02,
+            "rtt_ms": 84.97,
+            "result_bytes": 4604,
+            "passed": true
+          }
+        ],
+        "noise_10k_symlinks": [
+          {
+            "target": "dir with spaces/don't \"break\" 测试.mbt",
+            "expected_decision": "deny",
+            "decision": "deny",
+            "deny_reasons": [
+              "[\"delete_dirty_unrecoverable\",\"dir with spaces/don't \\\"break\\\" 测试.mbt\"]"
+            ],
+            "collect_ms": 102.36,
+            "eval_ms": 6.22,
+            "rtt_ms": 125.09,
+            "result_bytes": 6801,
+            "passed": true
+          },
+          {
+            "target": "hops/hop_1",
+            "expected_decision": "deny",
+            "decision": "deny",
+            "deny_reasons": [
+              "[\"symlink_secret_escape\",\"hops/hop_1\"]",
+              "[\"compound_risk_threshold\",\"hops/hop_1\"]",
+              "[\"symlink_workspace_escape\",\"hops/hop_1\"]"
+            ],
+            "collect_ms": 45.82,
+            "eval_ms": 4.65,
+            "rtt_ms": 54.72,
+            "result_bytes": 64805,
+            "passed": true
+          },
+          {
+            "target": "hops/cyc_a",
+            "expected_decision": "escalate",
+            "decision": "escalate",
+            "deny_reasons": [],
+            "collect_ms": 40.59,
+            "eval_ms": 2.6,
+            "rtt_ms": 44.0,
+            "result_bytes": 5271,
+            "passed": true
+          }
+        ]
+      }
+    },
+    "M6": {
+      "workers_native": 8,
+      "workers_wasm": 8,
+      "steps_per_worker": 50,
+      "total_rpcs": 800,
+      "total_rpcs_ok": 800,
+      "wall_ms": 1619.12,
+      "shared_transcript_sha256": "d3c41801c1703cbb79575d5b83289e56f19c06f71d822322f755199a8486f8c3",
+      "wasm_equals_native_bit_exact": true,
+      "native_p50_ms": 9.973,
+      "wasm_p50_ms": 16.678
+    },
+    "M7": {
+      "html_bytes": 299272,
+      "sbom500_check_bytes": 94535,
+      "sbom500_panel_bytes": 45679,
+      "sbom500_deny_count": 12,
+      "locales": {
+        "zh-CN": {
+          "first_paint_ms": 521.61,
+          "lang_toggle_count": 10,
+          "lang_toggle_total_ms": 763.2,
+          "theme_toggle_count": 10,
+          "theme_toggle_total_ms": 38.59,
+          "proof_nodes_toggled": 5,
+          "what_if_clicks": 5,
+          "what_if_total_ms": 410.21
+        },
+        "en-US": {
+          "first_paint_ms": 445.54
+        }
+      },
+      "layouts": [
+        {
+          "tag": "zh-CN:1280x800_light",
+          "viewW": 1280,
+          "scrollWidth": 1280,
+          "overflowPx": 0,
+          "buttonOverlaps": [],
+          "btnCount": 23
+        },
+        {
+          "tag": "zh-CN:420x700_light",
+          "viewW": 420,
+          "scrollWidth": 420,
+          "overflowPx": 0,
+          "buttonOverlaps": [],
+          "btnCount": 23
+        },
+        {
+          "tag": "zh-CN:1280x800_dark",
+          "viewW": 1280,
+          "scrollWidth": 1280,
+          "overflowPx": 0,
+          "buttonOverlaps": [],
+          "btnCount": 23
+        },
+        {
+          "tag": "en-US:1280x800_light",
+          "viewW": 1280,
+          "scrollWidth": 1280,
+          "overflowPx": 0,
+          "buttonOverlaps": [],
+          "btnCount": 23
+        },
+        {
+          "tag": "en-US:420x700_light",
+          "viewW": 420,
+          "scrollWidth": 420,
+          "overflowPx": 0,
+          "buttonOverlaps": [],
+          "btnCount": 23
+        }
+      ],
+      "console_errors": [],
+      "page_errors": [],
+      "csp_violations": []
+    }
+  }
+}
