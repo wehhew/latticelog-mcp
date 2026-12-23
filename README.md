@@ -1,21 +1,94 @@
 # `wehhew/latticelog_mcp` (`v0.2.0`)
 
+**English** | [简体中文](README.zh-CN.md)
+
 Zero-dependency Wasm/Native MCP neuro-symbolic guardrail server & interactive **MCP Apps (SEP-1865)** UI powered by [`wehhew/latticelog@0.2.2`](https://mooncakes.io/docs/wehhew/latticelog).
 
-Designed for zero-install execution via `moonx wehhew/latticelog_mcp` (~**103 ms** warm start, 0 stray `stdout` bytes) over NDJSON stdio (newline-delimited single-line JSON-RPC 2.0, **never** `Content-Length` headers).
+[![Live Playground](https://img.shields.io/badge/Playground-Agent_Workspace_Guard-0D9488)](https://wehhew.github.io/latticelog/playground/?preset=guard&lang=en)
+[![mooncakes.io](https://img.shields.io/badge/mooncakes.io-wehhew%2Flatticelog__mcp%400.2.0-7B61FF)](https://mooncakes.io/docs/wehhew/latticelog_mcp)
+[![Core Engine](https://img.shields.io/badge/Core_Engine-wehhew%2Flatticelog-2563EB)](https://github.com/wehhew/latticelog)
+[![OpenSeek Benchmark](https://img.shields.io/badge/Benchmark-openseek--guard--bench-0EA5E9)](https://github.com/wehhew/openseek-guard-bench)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+- **Try in browser (5 sec, zero install)**: [Live Browser Playground (EN)](https://wehhew.github.io/latticelog/playground/?lang=en) · [Agent Workspace Guard Preset](https://wehhew.github.io/latticelog/playground/?preset=guard&lang=en) (100% offline Lattice Datalog + SVG Proof DAG)
+- **Package registry**: [`wehhew/latticelog_mcp@0.2.0` on mooncakes.io](https://mooncakes.io/docs/wehhew/latticelog_mcp) (`moonx wehhew/latticelog_mcp@0.2.0`, ~**103 ms** warm start, 0 stray `stdout` bytes)
+- **Ecosystem**: Core engine [`wehhew/latticelog`](https://github.com/wehhew/latticelog) · Host pre-hook benchmark [`wehhew/openseek-guard-bench`](https://github.com/wehhew/openseek-guard-bench)
+
+![LatticeLog Guard MCP App demo: SBOM DENY -> Why-Provenance Proof DAG -> fork() What-If DENY to ALLOW with parent_isolated=true](docs/assets/guard-demo.gif)
+
+*Captured from the compiled `latticelog_mcp` native binary serving `ui://latticelog/guard.html` under strict CSP (`default-src 'none'`, zero external requests): **`DENY`** (`CVE-2026-4242` + `GPL-3.0-only`) → expand **Why-Provenance Proof DAG** → `fork()` counterfactual **What-If `DENY → ALLOW`** while the parent session verdict remains **`DENY`** (`parent_isolated=true`). Static snapshot: [`docs/assets/guard-whatif-diff.png`](docs/assets/guard-whatif-diff.png).*
+
+> **Trust boundary**: `latticelog_mcp` exposes deterministic Lattice Datalog policy evaluation and an interactive SEP-1865 UI over MCP, operating by default as a **model/UI-invoked advisory audit and What-If layer** (it does not enforce non-bypassable tool interception unless invoked by a host policy gate). For **host-enforced `PreToolUse` approval hooks** embedding the `wehhew/latticelog` engine directly, see [`wehhew/openseek-guard-bench`](https://github.com/wehhew/openseek-guard-bench) and [OpenSeek RFC `#3394`](https://github.com/moonbitlang/openseek/issues/3394). Static prefix rules, OS sandboxes, and human/LLM intent review remain necessary complementary layers; `latticelog` supplies the deterministic relational multi-hop reasoning layer in between.
+
+---
+
+## 1-Minute Client Setup (4 Clients)
+
+> **Prerequisite & Client Capability Scope**: Zero-install `moonx` configurations require the [MoonBit CLI](https://www.moonbitlang.com/) with `moonx` on `PATH` (on Windows where GUI apps do not inherit user `PATH`, set `"command"` to `%USERPROFILE%\.moon\bin\moonx.exe` or a locally compiled `latticelog_mcp.exe`). Communicates strictly over NDJSON stdio (single-line JSON-RPC 2.0, **never** `Content-Length` headers). **The interactive SEP-1865 UI panel (`ui://latticelog/guard.html`) currently targets the Antigravity plugin (`examples/antigravity-plugin/`); OpenSeek (`2026-07-28`), Claude Desktop, and Cursor consume the MCP tools over standard NDJSON stdio.**
+
+### 1. Claude Desktop (Standard NDJSON Stdio MCP Tools)
+
+Add to `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "latticelog-guard": {
+      "command": "moonx",
+      "args": ["wehhew/latticelog_mcp@0.2.0"]
+    }
+  }
+}
+```
+
+### 2. Cursor (Standard NDJSON Stdio MCP Tools)
+
+Add to project `.cursor/mcp.json` or global `~/.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "latticelog-guard": {
+      "command": "moonx",
+      "args": ["wehhew/latticelog_mcp@0.2.0"]
+    }
+  }
+}
+```
+
+### 3. Antigravity (Full Interactive SEP-1865 UI Panel + MCP Tools)
+
+Copy [`examples/antigravity-plugin/latticelog-guard/`](examples/antigravity-plugin/latticelog-guard/) into your plugins directory to enable the left global navigation panel, side-pane `+` menu, and inline chat Verdict/Proof cards:
+
+```bash
+mkdir -p ~/.gemini/config/plugins
+cp -R examples/antigravity-plugin/latticelog-guard ~/.gemini/config/plugins/latticelog-guard
+```
+
+*(Windows: copy to `%USERPROFILE%\.gemini\config\plugins\latticelog-guard\`; see the [plugin README](examples/antigravity-plugin/latticelog-guard/README.md) for local binary & hot-reload setup.)*
+
+### 4. OpenSeek (Stateless MCP `2026-07-28` Stdio Tools, Zero Downgrade)
+
+Copy [`examples/openseek-skill/latticelog-guard/`](examples/openseek-skill/latticelog-guard/) into `~/.openseek/skills/`:
+
+```bash
+mkdir -p ~/.openseek/skills
+cp -R examples/openseek-skill/latticelog-guard ~/.openseek/skills/latticelog-guard
+```
+
+---
 
 ## What's New in `v0.2.0`
 
-- **Interactive MCP Apps (SEP-1865) UI (`ui://latticelog/guard.html`)**:
-  - Self-contained, zero-CDN single-file HTML embedded directly inside the Wasm/Native binary via `ui_html_generated.mbt`, built with the official `@modelcontextprotocol/ext-apps` SDK.
-  - Strict Antigravity CSP compliance (`default-src 'none'`, zero external scripts/styles/fonts, zero `localStorage`/`IndexedDB`), native host light/dark theme variables, and dynamic capability-gated buttons (`sendMessage`, `updateModelContext`).
-  - Interactive **Verdict badge**, **clickable Violations -> Why-Provenance Proof DAG tree**, **1-click Preset Demos** (SBOM / RBAC / Workspace Guard), **fork-isolated Counterfactual What-If Simulator**, and **Custom `.dl` Rule Workbench** with `^~~~` diagnostics.
+- **Interactive MCP Apps (SEP-1865) UI (`ui://latticelog/guard.html`, Antigravity Plugin)**:
+  - Self-contained, zero-CDN single-file HTML (`299.3 KB` raw) embedded directly inside the Wasm/Native binary via `ui_html_generated.mbt` (full unstripped `moon build --target wasm --release` binary under `moonc v1.0.0-rc3`: **`1,587.7 KB` raw / `475.7 KB` gzip**; compare bare `wehhew/latticelog` engine under `wasm-gc --release --strip` at **`473.9 KB` raw / `182.2 KB` gzip**), built with `@modelcontextprotocol/ext-apps`.
+  - Strict Antigravity CSP compliance (`default-src 'none'`, zero external scripts/styles/fonts, zero `localStorage`/`IndexedDB`), native host light/dark theme variables, bilingual `中 / EN` auto-detection, and capability-gated buttons (`sendMessage`, `updateModelContext`).
+  - Interactive **Verdict badge**, **clickable Violations → Why-Provenance Proof DAG tree**, **1-click Preset Demos** (SBOM / RBAC / Workspace Guard), **fork-isolated Counterfactual What-If Simulator**, and **Custom `.dl` Rule Workbench** with `^~~~` diagnostics.
   - Optional hot-reload override via `LATTICELOG_MCP_APP_HTML=/path/to/guard.html`.
 - **MCP Resources & Antigravity Entrypoints**:
   - Declares `"capabilities": { "tools": {}, "resources": {} }`, serving `resources/list` and `resources/read` (`mimeType: "text/html;profile=mcp-app"`).
   - Attaches `_meta.ui.resourceUri` to `check_action`, `explain_verdict`, `simulate_what_if`, and `scan_workspace`.
   - Adds **`open_guard_panel`** (zero-arg `{}` entrypoint for Antigravity `aux_pane` & `global` navigation) and **`app_state`** (`visibility: ["app"]`, zero prompt bloat).
-- **Antigravity Plugin Template**: drop-in bundle under [`examples/antigravity-plugin/latticelog-guard/`](examples/antigravity-plugin/latticelog-guard/).
 
 ## Core Guarantees
 
@@ -24,13 +97,13 @@ Designed for zero-install execution via `moonx wehhew/latticelog_mcp` (~**103 ms
   - Modern stateless MCP `2026-07-28` (`server/discover` + `resultType: "complete"`, compatible with OpenSeek with zero downgrade).
   - Standard legacy MCP (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`).
 - **Strict `stdout` purity**: single-line JSON-RPC 2.0 only; notifications stay silent; lines over `4 MiB` return `-32600`; invalid UTF-8 / JSON return `-32700`; diagnostics never leak to `stdout`.
-- **Pure in-memory core decoupled from local scanning**: all pure tools perform zero filesystem or subprocess IO so they run identically inside zero-permission Wasm sandboxes.
+- **Pure in-memory core decoupled from local scanning**: Datalog kernel evaluation performs zero filesystem or subprocess IO (native `M4` RBAC `0.61 ms`, `M2` 5,000× What-If P50 `1.27 ms` in [`STRESS_REPORT_v020.md`](results/stress_v020/STRESS_REPORT_v020.md)); optional read-only `scan_workspace` git/fs fact collection (`M5` Linux real-repo native `38.5–48.5 ms`) degrades gracefully inside zero-permission Wasm sandboxes.
 - **Fork-isolated safety**: all checks, ingest transactions, and counterfactual `simulate_what_if` evaluations run on `Engine::fork()` copies so syntax errors, `E006` violations, `DivisionByZero`, or resource limits never contaminate parent sessions.
 
-## Quick Start
+## Quick Start (CLI & Local Build)
 
 ```bash
-# Run zero-install via moonx (once published to mooncakes.io)
+# Zero-install execution directly from mooncakes.io
 moonx wehhew/latticelog_mcp@0.2.0
 
 # Local build (Wasm & Native)
@@ -56,16 +129,11 @@ _build/native/release/build/latticelog_mcp.exe --version
 | `app_state` | **app only** | Yes | Internal live session & verdict snapshot fetched by the UI (hidden from model prompt). |
 | `ui://latticelog/guard.html` | MCP resource | Yes | Self-contained `text/html;profile=mcp-app` UI bundle (`LATTICELOG_MCP_APP_HTML` hot-reload override supported). |
 
-## Antigravity Plugin & OpenSeek Integration
-
-- **Antigravity UI Plugin** (side-pane + global nav + inline Verdict/Proof cards): copy [`examples/antigravity-plugin/latticelog-guard/`](examples/antigravity-plugin/latticelog-guard/) into `~/.gemini/config/plugins/latticelog-guard/` (see its [README](examples/antigravity-plugin/latticelog-guard/README.md) for Windows & local binary testing).
-- **OpenSeek Skill**: copy [`examples/openseek-skill/latticelog-guard/`](examples/openseek-skill/latticelog-guard/) into `~/.openseek/skills/`.
-
 ## Rebuilding the Embedded UI & Verification
 
 ```bash
 # Rebuild ui_html_generated.mbt from ui/src/
-(cd ui && npm install && npm run build && npm run check)
+(cd ui && npm ci && npm run build && npm run check)
 
 # Dual-target checks, unit tests, release builds, E2E parity, and packaging
 moon check --target wasm --deny-warn
@@ -77,6 +145,8 @@ moon build --target native --release
 python3 tests/test_mcp_e2e.py
 moon package --list
 ```
+
+Archival stress report (`M1`–`M7`): [`results/stress_v020/STRESS_REPORT_v020.md`](results/stress_v020/STRESS_REPORT_v020.md).
 
 ## License
 
