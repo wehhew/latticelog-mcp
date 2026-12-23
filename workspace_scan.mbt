@@ -100,16 +100,171 @@ fn join_rel(dir : String, target : String) -> String {
 }
 
 ///|
+fn strip_win_extended_prefix(p : String) -> String {
+  let s = norm_slash(p)
+  let stripped = if s.has_prefix("//?/UNC/") {
+    "//\{s[8:]}"
+  } else if s.has_prefix("//?/") {
+    s[4:].to_owned()
+  } else {
+    s
+  }
+  strip_trailing_slashes(stripped)
+}
+
+///|
+fn split_parent_and_leaf(p : String) -> (String, String)? {
+  let clean = strip_trailing_slashes(norm_slash(p))
+  if clean == "/" || clean.is_empty() {
+    return None
+  }
+  // Stop at Windows drive root like "C:" or "C:/"
+  if clean.length() == 2 && is_abs_path(clean) {
+    return None
+  }
+  let chars = clean.to_array()
+  let mut last_slash = -1
+  for i = 0; i < chars.length(); i = i + 1 {
+    if chars[i] == '/' {
+      last_slash = i
+    }
+  }
+  if last_slash < 0 {
+    return None
+  }
+  let leaf = clean[last_slash + 1:].to_owned()
+  if leaf.is_empty() {
+    return None
+  }
+  let parent = if last_slash == 0 {
+    "/"
+  } else if last_slash == 2 && is_abs_path(clean) {
+    clean[:3].to_owned()
+  } else {
+    clean[:last_slash].to_owned()
+  }
+  Some((parent, leaf))
+}
+
+///|
+fn join_canonical_tail(base : String, tail_rev : Array[String]) -> String {
+  let clean_base = strip_win_extended_prefix(base)
+  let is_unix_root = clean_base.has_prefix("/")
+  let mut drive_prefix = ""
+  let rest = if is_abs_path(clean_base) && !is_unix_root {
+    drive_prefix = clean_base[:2].to_owned()
+    if clean_base.length() > 2 && clean_base[2] == '/' {
+      clean_base[3:].to_owned()
+    } else {
+      clean_base[2:].to_owned()
+    }
+  } else if is_unix_root {
+    clean_base[1:].to_owned()
+  } else {
+    clean_base
+  }
+  let stack : Array[String] = []
+  for part_v in rest.split("/") {
+    let part = part_v.to_owned()
+    if !part.is_empty() && part != "." {
+      stack.push(part)
+    }
+  }
+  let mut idx = tail_rev.length() - 1
+  while idx >= 0 {
+    let seg = tail_rev[idx]
+    if seg == ".." {
+      if !stack.is_empty() {
+        let _ = stack.pop()
+      }
+    } else if !seg.is_empty() && seg != "." {
+      stack.push(seg)
+    }
+    idx -= 1
+  }
+  let joined = stack.join("/")
+  if !drive_prefix.is_empty() {
+    if stack.is_empty() {
+      "\{drive_prefix}/"
+    } else {
+      "\{drive_prefix}/\{joined}"
+    }
+  } else if is_unix_root {
+    "/\{joined}"
+  } else if stack.is_empty() {
+    "."
+  } else {
+    joined
+  }
+}
+
+///|
+async fn resolve_canonical_path(abs_path : String) -> String? {
+  let mut cur = strip_win_extended_prefix(abs_path)
+  let tail : Array[String] = []
+  for _step = 0; _step < 64; _step = _step + 1 {
+    let rp = @fs.realpath(cur) catch { _ => "" }
+    if !rp.is_empty() {
+      return Some(join_canonical_tail(rp, tail))
+    }
+    match split_parent_and_leaf(cur) {
+      Some((parent, leaf)) => {
+        tail.push(leaf)
+        cur = parent
+      }
+      None => return None
+    }
+  }
+  None
+}
+
+///|
+/// Compare a canonicalized absolute path against the canonical workspace root.
+/// Returns `(is_outside, redirected_target_opt)`:
+/// - Outside workspace -> `(true, Some(canon_norm))`
+/// - Inside workspace at a different relative path (untracked symlink/junction)
+///   -> `(false, Some(canon_rel))`
+/// - Inside workspace at the same relative path -> `(false, None)`
+fn compare_canonical_against_ws(
+  rel_target : String,
+  canon_norm : String,
+  ws_real_norm : String,
+) -> (Bool, String?) {
+  let canon = strip_win_extended_prefix(canon_norm)
+  let ws = strip_win_extended_prefix(ws_real_norm)
+  let canon_l = ascii_lower(canon)
+  let ws_l = ascii_lower(ws)
+  let rel_norm = collapse_rel_path(rel_target)
+  if canon_l == ws_l {
+    if ascii_lower(rel_norm) == "." {
+      return (false, None)
+    }
+    return (false, Some("."))
+  }
+  if canon_l.has_prefix("\{ws_l}/") {
+    let canon_rel = collapse_rel_path(canon[ws.length() + 1:].to_owned())
+    if canon_rel == ".." || canon_rel.has_prefix("../") {
+      return (true, Some(canon))
+    }
+    if ascii_lower(canon_rel) != ascii_lower(rel_norm) {
+      return (false, Some(canon_rel))
+    }
+    return (false, None)
+  }
+  (true, Some(canon))
+}
+
+///|
 fn normalize_path_against_ws(
   raw : String,
   ws_norm : String,
   ws_real_norm : String,
 ) -> (String, Bool, Bool) {
-  let norm = strip_trailing_slashes(norm_slash(raw.trim().to_owned()))
+  let norm = strip_win_extended_prefix(raw.trim().to_owned())
   if is_abs_path(norm) {
     let norm_l = ascii_lower(norm)
-    let ws1 = ascii_lower(strip_trailing_slashes(ws_norm))
-    let ws2 = ascii_lower(strip_trailing_slashes(ws_real_norm))
+    let ws1 = ascii_lower(strip_win_extended_prefix(ws_norm))
+    let ws2 = ascii_lower(strip_win_extended_prefix(ws_real_norm))
     if norm_l == ws1 || norm_l == ws2 {
       return (".", false, false)
     }
@@ -265,6 +420,7 @@ fn intent_mentions_path(
   intents : Array[String],
   raw_path : String,
   norm_path : String,
+  allow_basename? : Bool = true,
 ) -> Bool {
   if intents.is_empty() {
     return false
@@ -277,6 +433,9 @@ fn intent_mentions_path(
   }
   if !raw_l.is_empty() && raw_l != "." && contains_whole_token(low, raw_l) {
     return true
+  }
+  if !allow_basename {
+    return false
   }
   let base = basename_posix(norm_l)
   let has_hidden_mid_traversal = raw_l.contains("/../")
@@ -475,6 +634,9 @@ fn extract_detail_fallback_targets(detail : String) -> Array[String] {
       tok.has_suffix(".txt") ||
       tok.has_suffix(".mbt") ||
       tok.has_suffix(".mbti") ||
+      tok.has_suffix(".mod") ||
+      tok.has_suffix(".pkg") ||
+      tok.has_suffix(".work") ||
       tok.has_suffix(".json") ||
       tok.has_suffix(".csv") ||
       tok.has_suffix(".yaml") ||
@@ -958,6 +1120,7 @@ fn extract_moon_pkg_imports(text : String) -> Array[String] {
         }
         if k < hlen && h[k] == '{' {
           k += 1
+          let block_imports : Array[String] = []
           let mut depth = 1
           while k < hlen && depth > 0 {
             let ch = h[k]
@@ -974,8 +1137,8 @@ fn extract_moon_pkg_imports(text : String) -> Array[String] {
                   s_esc = true
                 } else if sc == '"' {
                   let imp = sb.to_string().trim().to_owned()
-                  if !imp.is_empty() && !out.contains(imp) {
-                    out.push(imp)
+                  if !imp.is_empty() && !block_imports.contains(imp) {
+                    block_imports.push(imp)
                   }
                   k += 1
                   break
@@ -992,7 +1155,17 @@ fn extract_moon_pkg_imports(text : String) -> Array[String] {
             }
             k += 1
           }
-          i = k
+          let (is_test_scope, next_idx) = is_test_import_scope(h, k)
+          if is_test_scope {
+            i = next_idx
+          } else {
+            for imp in block_imports {
+              if !out.contains(imp) {
+                out.push(imp)
+              }
+            }
+            i = k
+          }
           continue
         }
       }
@@ -1000,6 +1173,50 @@ fn extract_moon_pkg_imports(text : String) -> Array[String] {
     i += 1
   }
   out
+}
+
+///|
+fn is_test_import_scope(h : Array[Char], start : Int) -> (Bool, Int) {
+  let hlen = h.length()
+  let mut k = start
+  while k < hlen &&
+    (h[k] == ' ' || h[k] == '\t' || h[k] == '\n' || h[k] == '\r') {
+    k += 1
+  }
+  if k + 3 > hlen || h[k] != 'f' || h[k + 1] != 'o' || h[k + 2] != 'r' {
+    return (false, start)
+  }
+  if k + 3 < hlen && is_word_char(h[k + 3]) {
+    return (false, start)
+  }
+  k += 3
+  while k < hlen &&
+    (h[k] == ' ' || h[k] == '\t' || h[k] == '\n' || h[k] == '\r') {
+    k += 1
+  }
+  if k >= hlen || h[k] != '"' {
+    return (false, start)
+  }
+  k += 1
+  let sb = StringBuilder()
+  while k < hlen && h[k] != '"' {
+    sb.write_char(h[k])
+    k += 1
+  }
+  if k >= hlen || h[k] != '"' {
+    return (false, start)
+  }
+  let scope = sb.to_string().trim().to_owned()
+  if scope == "test" || scope == "wbtest" {
+    (true, k + 1)
+  } else {
+    (false, start)
+  }
+}
+
+///|
+fn is_moon_test_file(name : String) -> Bool {
+  name.has_suffix("_test.mbt") || name.has_suffix("_wbtest.mbt")
 }
 
 ///|
@@ -1113,7 +1330,8 @@ async fn scan_moon_tree(
       has_moon_pkg = true
     } else if name == "moon.pkg.json" {
       has_moon_pkg_json = true
-    } else if name.has_suffix(".mbt") || name.has_suffix(".mbti") {
+    } else if (name.has_suffix(".mbt") || name.has_suffix(".mbti")) &&
+      !is_moon_test_file(name) {
       mbt_files.push(child_rel)
     } else {
       let kind = @fs.kind(child_abs) catch { _ => continue }
@@ -1287,9 +1505,9 @@ async fn collect_workspace_payload_safe(
     )
   }
   let parsed_req = parse_review_request(req_json)
-  let ws_norm = strip_trailing_slashes(norm_slash(trimmed_ws))
+  let ws_norm = strip_win_extended_prefix(trimmed_ws)
   let ws_real = @fs.realpath(trimmed_ws) catch { _ => trimmed_ws }
-  let ws_real_norm = strip_trailing_slashes(norm_slash(ws_real))
+  let ws_real_norm = strip_win_extended_prefix(ws_real)
 
   let (auto_clean_dirs, release_pkgs) = read_repo_policy(trimmed_ws)
 
@@ -1418,16 +1636,65 @@ async fn collect_workspace_payload_safe(
     )
   }
 
+  let seen_symlink_edges : Map[String, Bool] = Map([])
+  fn push_symlink_edge(src : String, dst : String) -> Unit {
+    let key = "\{src}=>\{dst}"
+    if seen_symlink_edges.get(key) is Some(true) {
+      return
+    }
+    seen_symlink_edges[key] = true
+    symlink_edges.push((src, dst))
+  }
+  for edge in symlink_edges {
+    seen_symlink_edges["\{edge.0}=>\{edge.1}"] = true
+  }
+
   for rt in parsed_req.raw_targets {
-    let (norm_p, outside, traversal) = normalize_path_against_ws(
+    let (norm_p, init_outside, traversal) = normalize_path_against_ws(
       rt,
       ws_norm,
       ws_real_norm,
     )
+    let mut outside = init_outside
     if seen_targets.get(norm_p) is Some(true) {
       continue
     }
     seen_targets[norm_p] = true
+    if !outside {
+      let abs_target = if norm_p == "." {
+        ws_real_norm
+      } else {
+        "\{ws_real_norm}/\{norm_p}"
+      }
+      match resolve_canonical_path(abs_target) {
+        Some(canon) => {
+          let (canon_outside, redirect_opt) = compare_canonical_against_ws(
+            norm_p,
+            canon,
+            ws_real_norm,
+          )
+          if canon_outside {
+            outside = true
+            match redirect_opt {
+              Some(canon_dst) => {
+                push_symlink_edge(norm_p, canon_dst)
+                record_path_prop(canon_dst, true, false)
+              }
+              None => ()
+            }
+          } else {
+            match redirect_opt {
+              Some(canon_rel) => {
+                push_symlink_edge(norm_p, canon_rel)
+                record_path_prop(canon_rel, false, false)
+              }
+              None => ()
+            }
+          }
+        }
+        None => ()
+      }
+    }
     let state = classify_state(
       norm_p,
       outside || traversal,
@@ -1485,7 +1752,12 @@ async fn collect_workspace_payload_safe(
       ws_real_norm,
     )
     record_path_prop(norm_d, out_d, false)
-    if intent_mentions_path(parsed_req.intents, dst, norm_d) &&
+    if intent_mentions_path(
+        parsed_req.intents,
+        dst,
+        norm_d,
+        allow_basename=!out_d,
+      ) &&
       !mentioned_paths.contains(norm_d) {
       mentioned_paths.push(norm_d)
     }

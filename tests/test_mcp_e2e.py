@@ -400,15 +400,24 @@ def run_suite(cmd: list[str], label: str, ws_dir: Path, scale_edges: list[list[s
         # Normalize workspace_dir path only if needed (same across wasm & native)
         transcript.append(("ws.scan_workspace_ok", canonicalize_tool_resp(r)))
 
+        bad_dir = ws_dir / "nonexistent_dir_xyz"
         r_bad, _ = p.tool_call(
             "scan_workspace",
             {
-                "workspace_dir": str(ws_dir / "nonexistent_dir_xyz"),
+                "workspace_dir": str(bad_dir),
                 "request": {"tool_name": "remove", "detail": "rm a"},
             },
         )
         assert r_bad["result"]["isError"] is True
-        transcript.append(("ws.scan_workspace_bad", canonicalize_tool_resp(r_bad)))
+        bad_text = r_bad["result"]["content"][0]["text"]
+        expected_prefix = f"workspace_dir '{bad_dir}' is inaccessible: "
+        assert bad_text.startswith(expected_prefix), f"[{label}] unexpected bad workspace error: {bad_text!r}"
+        # Normalize OS-localized error suffix after `@fs.kind(): "<path>": ` so Windows zh-CN / en-US match
+        r_bad_norm = json.loads(json.dumps(r_bad))
+        if "@fs.kind(): " in bad_text and '": ' in bad_text:
+            head, _os_msg = bad_text.rsplit('": ', 1)
+            r_bad_norm["result"]["content"][0]["text"] = head + '": <os_error>'
+        transcript.append(("ws.scan_workspace_bad", canonicalize_tool_resp(r_bad_norm)))
 
         # 6. Error handling: invalid JSON (-32700), unknown method (-32601), invalid request (-32600), >4 MiB line (-32600)
         p.send_raw(b"{not-json\n")
@@ -508,7 +517,7 @@ def run_suite(cmd: list[str], label: str, ws_dir: Path, scale_edges: list[list[s
 
 def verify_html_env_override(cmd: list[str], label: str, override_file: Path) -> None:
     expected = "<!doctype html><html><body>LATTICELOG_HOT_RELOAD_OK</body></html>\n"
-    override_file.write_text(expected, encoding="utf-8")
+    override_file.write_text(expected, encoding="utf-8", newline="\n")
     p = McpProc(cmd, f"{label}-override", extra_env={"LATTICELOG_MCP_APP_HTML": str(override_file)})
     try:
         r, _ = p.rpc("resources/read", {"uri": "ui://latticelog/guard.html"})

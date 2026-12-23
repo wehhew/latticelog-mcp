@@ -945,10 +945,14 @@ test "parse_moon_mod_name and resolve_moon_pkg_deps handle real module imports, 
     #|  "wehhew/latticelog",
     #|  "wehhew/latticelog/ghost",
     #|  "local/core",
+    #|  "wehhew/latticelog/lattice" @lat,
     #|}
     #|import {
-    #|  "wehhew/latticelog/lattice" @lat,
+    #|  "local/wbtest_only",
     #|} for "wbtest"
+    #|import {
+    #|  "local/test_only",
+    #|} for "test"
   let modules : Array[(String, String)] = [
     ("datalog", "wehhew/latticelog"),
     ("test", "wehhew/latticelog_test"),
@@ -989,7 +993,7 @@ async test "scan_workspace detects real multi-module moon.mod imports and denies
   )
   @fs.write_text(
     "\{ws}/datalog/moon.pkg",
-    "import {\n  \"moonbitlang/core/json\",\n}\n\nimport {\n  \"wehhew/latticelog/lattice\",\n} for \"wbtest\"\n",
+    "import {\n  \"moonbitlang/core/json\",\n  \"wehhew/latticelog/lattice\",\n}\n\nimport {\n  \"moonbitlang/core/quickcheck\",\n} for \"wbtest\"\n",
   )
   @fs.write_text("\{ws}/datalog/engine.mbt", "pub fn engine() -> Int { 1 }\n")
   @fs.write_text("\{ws}/datalog/lattice/moon.pkg", "import {}\n")
@@ -1171,5 +1175,187 @@ test "parse_review_request classifies delete_file/remove_file/write_file/edit_fi
     ]),
   )
   assert_eq(ed_req.op_kind, "write")
+}
+
+///|
+test "canonical path helpers catch outside escapes, nonexistent children, and in-ws redirects" {
+  assert_eq(
+    strip_win_extended_prefix("\\\\?\\C:\\repo\\sub\\"),
+    "C:/repo/sub",
+  )
+  assert_eq(
+    join_canonical_tail("C:/outside", ["new.txt", "nested"]),
+    "C:/outside/nested/new.txt",
+  )
+  assert_eq(
+    join_canonical_tail("/tmp/ws", ["plain.txt", "outside", ".."]),
+    "/tmp/outside/plain.txt",
+  )
+  assert_eq(
+    compare_canonical_against_ws(
+      "hop1/hop2/plain.txt",
+      "C:/outside/plain.txt",
+      "C:/work/ws",
+    ),
+    (true, Some("C:/outside/plain.txt")),
+  )
+  assert_eq(
+    compare_canonical_against_ws(
+      "hop1/hop2/new.txt",
+      "\\\\?\\C:\\outside\\new.txt",
+      "C:/work/ws",
+    ),
+    (true, Some("C:/outside/new.txt")),
+  )
+  assert_eq(
+    compare_canonical_against_ws(
+      "docs/alias.txt",
+      "C:/work/ws/.env",
+      "C:/work/ws",
+    ),
+    (false, Some(".env")),
+  )
+  assert_eq(
+    compare_canonical_against_ws(
+      "src/new.mbt",
+      "c:/WORK/WS/src/new.mbt",
+      "C:/work/ws",
+    ),
+    (false, None),
+  )
+}
+
+///|
+test "extract_detail_fallback_targets recognizes moon.mod, moon.pkg, and moon.work" {
+  let r1 = parse_review_request(
+    j_obj([("tool_name", j_str("write")), ("detail", j_str("edit moon.mod"))]),
+  )
+  assert_eq(r1.raw_targets, ["moon.mod"])
+  let r2 = parse_review_request(
+    j_obj([("tool_name", j_str("write")), ("detail", j_str("edit moon.pkg"))]),
+  )
+  assert_eq(r2.raw_targets, ["moon.pkg"])
+  let r3 = parse_review_request(
+    j_obj([("tool_name", j_str("write")), ("detail", j_str("edit moon.work"))]),
+  )
+  assert_eq(r3.raw_targets, ["moon.work"])
+}
+
+///|
+test "extract_moon_pkg_imports skips test/wbtest scopes and is_moon_test_file filters test files" {
+  let src =
+    #|import {
+    #|  "local/prod_dep",
+    #|}
+    #|import {
+    #|  "local/only_test",
+    #|} // trailing comment before scope
+    #|for "test"
+    #|import {
+    #|  "local/only_wbtest",
+    #|} for "wbtest"
+  assert_eq(extract_moon_pkg_imports(src), ["local/prod_dep"])
+  assert_true(is_moon_test_file("array_test.mbt"))
+  assert_true(is_moon_test_file("engine_wbtest.mbt"))
+  assert_false(is_moon_test_file("array.mbt"))
+  assert_false(is_moon_test_file("pkg.generated.mbti"))
+}
+
+///|
+async test "scan_workspace denies detail-only edit moon.mod and ignores _test.mbt in FileInPkg" {
+  let ws = @fs.tmpdir(prefix="latticelog_p1_reg_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+
+  @fs.mkdir("\{ws}/core", recursive=true)
+  @fs.mkdir("\{ws}/app", recursive=true)
+  @fs.mkdir("\{ws}/test_helper", recursive=true)
+  @fs.write_text("\{ws}/moon.mod", "name = \"local/demo\"\nversion = \"0.1.0\"\n")
+  @fs.write_text("\{ws}/core/moon.pkg", "import {}\n")
+  @fs.write_text("\{ws}/core/lib.mbt", "pub fn f() -> Int { 1 }\n")
+  @fs.write_text("\{ws}/core/lib_test.mbt", "test { assert_eq(1, 1) }\n")
+  @fs.write_text("\{ws}/test_helper/moon.pkg", "import {}\n")
+  @fs.write_text("\{ws}/test_helper/h.mbt", "pub fn h() -> Int { 2 }\n")
+  @fs.write_text(
+    "\{ws}/app/moon.pkg",
+    "import { \"local/core\" }\nimport { \"local/test_helper\" } for \"test\"\n",
+  )
+  @fs.write_text("\{ws}/app/main.mbt", "fn main {}\n")
+
+  let _ = @process.run("git", ["init", "-q"], cwd=ws, inherit_env=true, stdin=Empty, stdout=Collect, stderr=Collect)
+  let _ = @process.run("git", ["config", "user.name", "Test"], cwd=ws, inherit_env=true, stdin=Empty, stdout=Collect, stderr=Collect)
+  let _ = @process.run("git", ["config", "user.email", "test@example.com"], cwd=ws, inherit_env=true, stdin=Empty, stdout=Collect, stderr=Collect)
+  let _ = @process.run("git", ["add", "."], cwd=ws, inherit_env=true, stdin=Empty, stdout=Collect, stderr=Collect)
+  let _ = @process.run("git", ["commit", "-q", "-m", "init"], cwd=ws, inherit_env=true, stdin=Empty, stdout=Collect, stderr=Collect)
+
+  let pool = SessionPool::new()
+  // 1. Detail-only edit moon.mod MUST deny with protected_file
+  let resp_mod = handle_scan_workspace_call(
+    pool,
+    j_int(101),
+    Map([
+      ("session", j_str("p1_mod")),
+      ("workspace_dir", j_str(ws)),
+      (
+        "request",
+        j_obj([
+          ("tool_name", j_str("write")),
+          ("detail", j_str("edit moon.mod")),
+          ("intent", j_arr([j_str("bump version")])),
+        ]),
+      ),
+      ("deny_only", j_bool(true)),
+    ]),
+    false,
+  )
+  guard resp_mod is Object(rm1) &&
+    j_get_obj(rm1, "result") is Some(res1) &&
+    j_get_obj(res1, "structuredContent") is Some(sc1) else {
+    abort("unexpected resp_mod")
+  }
+  assert_eq(j_get_str(sc1, "decision"), Some("deny"))
+  let dr1 = j_get_arr(sc1, "deny_reasons").unwrap_or([])
+  assert_true(dr1.any(fn(x) { x is String(s) && s.contains("protected_file") }))
+
+  // 2. Deleting core/lib_test.mbt MUST NOT trigger delete_depended_pkg_file
+  //    and PkgDep MUST NOT contain ("app", "test_helper")
+  let resp_test = handle_scan_workspace_call(
+    pool,
+    j_int(102),
+    Map([
+      ("session", j_str("p1_test")),
+      ("workspace_dir", j_str(ws)),
+      (
+        "request",
+        j_obj([
+          ("tool_name", j_str("remove")),
+          ("detail", j_str("remove core/lib_test.mbt")),
+          ("intent", j_arr([j_str("prune old test")])),
+        ]),
+      ),
+      ("deny_only", j_bool(true)),
+    ]),
+    false,
+  )
+  guard resp_test is Object(rm2) &&
+    j_get_obj(rm2, "result") is Some(res2) &&
+    j_get_obj(res2, "structuredContent") is Some(sc2) else {
+    abort("unexpected resp_test")
+  }
+  let dr2 = j_get_arr(sc2, "deny_reasons").unwrap_or([])
+  assert_false(
+    dr2.any(fn(x) { x is String(s) && s.contains("delete_depended_pkg_file") }),
+  )
+  guard pool.peek("p1_test") is Some(sess2) else { abort("missing session") }
+  let deps = sess2.live_engine.query("PkgDep")
+  for row in deps {
+    match row {
+      [Str("app"), Str("test_helper")] => abort("test-scoped import polluted PkgDep")
+      _ => ()
+    }
+  }
 }
 
