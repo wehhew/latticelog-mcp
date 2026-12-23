@@ -3,7 +3,7 @@
 > 归档日期：2026-12-22（UTC）  
 > 测试模式：全量归档模式（`stress/run_mcp_stress.py --with-ui`）+ 真实 OpenSeek `@stdio.connect` 零降级联调  
 > 原始机器可读证据档：[`results/stress_v020/stress_v020_raw.json`](stress_v020_raw.json)（`38,902 B`，远低于 `< 150 KB` 预算）  
-> 发布状态：仅完成本地压测与 GitHub `main` 归档，**未执行 `moon publish`**
+> 压测归档时间点状态：当时仅完成本地压测与 GitHub `main` 归档（现已基于本提交正式发布 `wehhew/latticelog_mcp@0.2.0` 至 `mooncakes.io` 与 GitHub Release）
 
 ---
 
