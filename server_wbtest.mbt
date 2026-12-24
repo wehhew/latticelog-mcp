@@ -118,7 +118,7 @@ test "MCP dual protocol handshake, notifications, and JSON-RPC error codes" {
   }
   assert_eq(j_get_str(si, "name"), Some("latticelog_mcp"))
 
-  // Modern tools/list includes resultType=complete and all 8 tools
+  // Modern tools/list includes resultType=complete and all 9 tools
   let list_modern = call_rpc(
     pool,
     j_obj([
@@ -142,7 +142,7 @@ test "MCP dual protocol handshake, notifications, and JSON-RPC error codes" {
     abort("missing tools/list result")
   }
   assert_eq(j_get_str(lr, "resultType"), Some("complete"))
-  assert_eq(j_get_arr(lr, "tools").map(a => a.length()), Some(8))
+  assert_eq(j_get_arr(lr, "tools").map(a => a.length()), Some(9))
 
   // Legacy initialize versions echoed accurately + unknown falls back to 2025-11-25
   for ver in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
@@ -624,16 +624,19 @@ test "session pool LRU eviction at 16 slots" {
 }
 
 ///|
-test "unquote_git_path decodes spaces, quotes, backslashes, and octal UTF-8" {
-  assert_eq(unquote_git_path("plain/file.mbt"), "plain/file.mbt")
-  assert_eq(unquote_git_path("\"dir with space/a.txt\""), "dir with space/a.txt")
-  assert_eq(unquote_git_path("\"a \\\"b\\\"\\\\c.txt\""), "a \"b\"\\c.txt")
-  assert_eq(unquote_git_path("\"a\\tb\\nc\""), "a\tb\nc")
-  // "测试/中文.txt" in UTF-8 octal
-  assert_eq(
-    unquote_git_path("\"\\346\\265\\213\\350\\257\\225/\\344\\270\\255\\346\\226\\207.txt\""),
-    "测试/中文.txt",
+test "parse_status_porcelain_z decodes NUL-delimited spaces, quotes, UTF-8, renames, and ignored entries" {
+  let raw = @utf8.encode(
+    " M dir with space/a.txt\u0000" +
+    "?? 测试/中文.txt\u0000" +
+    "R  new \"name\"/b.mbt\u0000old/a.mbt\u0000" +
+    "!! ignored_dir/\u0000",
   )
+  let entries = parse_status_porcelain_z(raw)
+  assert_eq(entries.length(), 4)
+  assert_eq(entries[0], (" M", "dir with space/a.txt", None))
+  assert_eq(entries[1], ("??", "测试/中文.txt", None))
+  assert_eq(entries[2], ("R ", "new \"name\"/b.mbt", Some("old/a.mbt")))
+  assert_eq(entries[3], ("!!", "ignored_dir/", None))
 }
 
 ///|
@@ -879,7 +882,7 @@ test "SEP-1865 tool _meta, open_guard_panel({}) empty call, and app_state live s
       }
     }
   }
-  assert_eq(ui_uri_count, 5) // check_action, explain_verdict, simulate_what_if, scan_workspace, open_guard_panel
+  assert_eq(ui_uri_count, 6) // check_action, explain_verdict, simulate_what_if, scan_workspace, audit_diff, open_guard_panel
   assert_true(saw_panel_entrypoints)
   assert_true(saw_app_only)
 
@@ -964,7 +967,16 @@ test "parse_moon_mod_name and resolve_moon_pkg_deps handle real module imports, 
   ])
 
   // From datalog: self-dep "wehhew/latticelog" & missing "ghost" & external "moonbitlang/core/json" filtered out
-  let datalog_deps = resolve_moon_pkg_deps("datalog", pkg_src, modules, existing)
+  let datalog_raw = match parse_moon_pkg_strict(pkg_src, false) {
+    Ok(v) => v
+    Err(e) => abort("unexpected parse error: \{e}")
+  }
+  let datalog_deps = resolve_raw_imports_to_deps(
+    "datalog",
+    datalog_raw,
+    modules,
+    existing,
+  )
   assert_eq(datalog_deps, ["core", "datalog/lattice"])
 
   // From test: "wehhew/latticelog" maps to "datalog"
@@ -973,7 +985,16 @@ test "parse_moon_mod_name and resolve_moon_pkg_deps handle real module imports, 
     #|  "wehhew/latticelog",
     #|  "wehhew/latticelog/lattice",
     #|}
-  let test_deps = resolve_moon_pkg_deps("test", test_pkg_src, modules, existing)
+  let test_raw = match parse_moon_pkg_strict(test_pkg_src, false) {
+    Ok(v) => v
+    Err(e) => abort("unexpected parse error: \{e}")
+  }
+  let test_deps = resolve_raw_imports_to_deps(
+    "test",
+    test_raw,
+    modules,
+    existing,
+  )
   assert_eq(test_deps, ["datalog", "datalog/lattice"])
 }
 
@@ -1254,7 +1275,22 @@ test "extract_moon_pkg_imports skips test/wbtest scopes and is_moon_test_file fi
     #|import {
     #|  "local/only_wbtest",
     #|} for "wbtest"
-  assert_eq(extract_moon_pkg_imports(src), ["local/prod_dep"])
+  assert_eq(parse_moon_pkg_strict(src, false), Ok(["local/prod_dep"]))
+  let cfg_src =
+    #|#cfg(not(target="js"))
+    #|import {
+    #|  "moonbitlang/openseek/atomic_file" @openseek/atomic_file,
+    #|  "moonbit-community/tty/color" @tty/color,
+    #|}
+    #|#cfg(target="native")
+    #|import {
+    #|  "local/test_only" @t/only,
+    #|} for "test"
+  assert_eq(
+    parse_moon_pkg_strict(cfg_src, false),
+    Ok(["moonbitlang/openseek/atomic_file", "moonbit-community/tty/color"]),
+  )
+  assert_true(parse_moon_pkg_strict("import { \"a\" @bad/ }", false) is Err(_))
   assert_true(is_moon_test_file("array_test.mbt"))
   assert_true(is_moon_test_file("engine_wbtest.mbt"))
   assert_false(is_moon_test_file("array.mbt"))
@@ -1359,3 +1395,1108 @@ async test "scan_workspace denies detail-only edit moon.mod and ignores _test.mb
   }
 }
 
+///|
+fn extract_tool_sc(resp : Json) -> Map[String, Json] {
+  guard resp is Object(rm) &&
+    j_get_obj(rm, "result") is Some(res) &&
+    j_get_bool(res, "isError") == Some(false) &&
+    j_get_obj(res, "structuredContent") is Some(sc) else {
+    abort("expected successful tool response with structuredContent, got: \{resp.stringify()}")
+  }
+  sc
+}
+
+///|
+fn has_deny_reason(sc : Map[String, Json], substr : String) -> Bool {
+  j_get_arr(sc, "deny_reasons")
+  .unwrap_or([])
+  .any(fn(x) { x is String(s) && s.contains(substr) })
+}
+
+///|
+async fn init_test_git_repo(ws : String) -> Unit {
+  let _ = @process.run(
+    "git",
+    ["init", "-q"],
+    cwd=ws,
+    inherit_env=true,
+    stdin=Empty,
+    stdout=Collect,
+    stderr=Collect,
+  )
+  let _ = @process.run(
+    "git",
+    ["config", "user.name", "Test"],
+    cwd=ws,
+    inherit_env=true,
+    stdin=Empty,
+    stdout=Collect,
+    stderr=Collect,
+  )
+  let _ = @process.run(
+    "git",
+    ["config", "user.email", "test@example.com"],
+    cwd=ws,
+    inherit_env=true,
+    stdin=Empty,
+    stdout=Collect,
+    stderr=Collect,
+  )
+  let _ = @process.run(
+    "git",
+    ["add", "."],
+    cwd=ws,
+    inherit_env=true,
+    stdin=Empty,
+    stdout=Collect,
+    stderr=Collect,
+  )
+  let _ = @process.run(
+    "git",
+    ["commit", "-q", "-m", "init"],
+    cwd=ws,
+    inherit_env=true,
+    stdin=Empty,
+    stdout=Collect,
+    stderr=Collect,
+  )
+}
+
+///|
+async test "snapshot cache hits, refresh_mode (auto/cached/force), and in-place moon.pkg rebuild" {
+  let ws = @fs.tmpdir(prefix="latticelog_snap_cache_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+
+  @fs.mkdir("\{ws}/core", recursive=true)
+  @fs.mkdir("\{ws}/app", recursive=true)
+  @fs.write_text("\{ws}/moon.mod", "name = \"local/snapdemo\"\nversion = \"0.1.0\"\n")
+  @fs.write_text("\{ws}/core/moon.pkg", "import {}\n")
+  @fs.write_text("\{ws}/core/lib.mbt", "pub fn f() -> Int { 1 }\n")
+  @fs.write_text("\{ws}/app/moon.pkg", "import { \"local/core\" }\n")
+  @fs.write_text("\{ws}/app/main.mbt", "fn main {}\n")
+  init_test_git_repo(ws)
+
+  let pool = SessionPool::new()
+  // 1. Cold scan -> cache miss, snapshot_rev == 1
+  let sc1 = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(201),
+      Map([
+        ("session", j_str("snap")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([("tool_name", j_str("read")), ("detail", j_str("read core/lib.mbt"))]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_bool(sc1, "snapshot_cache_hit"), Some(false))
+  assert_eq(j_get_int32(sc1, "snapshot_rev"), Some(1))
+  assert_eq(j_get_str(sc1, "assurance_level"), Some("L1a_advisory_mcp"))
+  assert_eq(j_get_bool(sc1, "toctou_protected"), Some(false))
+
+  // 2. Warm auto scan -> cache hit, snapshot_rev == 1
+  let sc2 = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(202),
+      Map([
+        ("session", j_str("snap")),
+        ("workspace_dir", j_str(ws)),
+        ("refresh_mode", j_str("auto")),
+        ("enforcement_context", j_str("pre_hook")),
+        (
+          "request",
+          j_obj([("tool_name", j_str("read")), ("detail", j_str("read core/lib.mbt"))]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_bool(sc2, "snapshot_cache_hit"), Some(true))
+  assert_eq(j_get_int32(sc2, "snapshot_rev"), Some(1))
+  assert_eq(j_get_str(sc2, "assurance_level"), Some("L1b_host_pre_hook"))
+  assert_eq(j_get_bool(sc2, "toctou_protected"), Some(false))
+
+  // 3. Cached mode -> cache hit, snapshot_rev == 1
+  let sc3 = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(203),
+      Map([
+        ("session", j_str("snap")),
+        ("workspace_dir", j_str(ws)),
+        ("refresh_mode", j_str("cached")),
+        (
+          "request",
+          j_obj([("tool_name", j_str("read")), ("detail", j_str("read app/main.mbt"))]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_bool(sc3, "snapshot_cache_hit"), Some(true))
+  assert_eq(j_get_int32(sc3, "snapshot_rev"), Some(1))
+
+  // 4. Force mode -> rebuild, snapshot_rev == 2
+  let sc4 = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(204),
+      Map([
+        ("session", j_str("snap")),
+        ("workspace_dir", j_str(ws)),
+        ("refresh_mode", j_str("force")),
+        (
+          "request",
+          j_obj([("tool_name", j_str("read")), ("detail", j_str("read app/main.mbt"))]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_bool(sc4, "snapshot_cache_hit"), Some(false))
+  assert_eq(j_get_int32(sc4, "snapshot_rev"), Some(2))
+
+  // 5. Modify app/moon.pkg content -> auto mode detects fingerprint change & rebuilds to rev 3
+  @fs.write_text("\{ws}/app/moon.pkg", "import {\n  \"local/core\",\n}\n")
+  let sc5 = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(205),
+      Map([
+        ("session", j_str("snap")),
+        ("workspace_dir", j_str(ws)),
+        ("refresh_mode", j_str("auto")),
+        (
+          "request",
+          j_obj([("tool_name", j_str("read")), ("detail", j_str("read app/main.mbt"))]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_bool(sc5, "snapshot_cache_hit"), Some(false))
+  assert_eq(j_get_int32(sc5, "snapshot_rev"), Some(3))
+}
+
+///|
+async test "Fail-Closed corrupt_manifest preserves last_good_deps and recovers after repair" {
+  let ws = @fs.tmpdir(prefix="latticelog_corrupt_mf_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+
+  @fs.mkdir("\{ws}/core", recursive=true)
+  @fs.mkdir("\{ws}/app", recursive=true)
+  @fs.write_text("\{ws}/moon.mod", "name = \"local/corruptdemo\"\nversion = \"0.1.0\"\n")
+  @fs.write_text("\{ws}/core/moon.pkg", "import {}\n")
+  @fs.write_text("\{ws}/core/lib.mbt", "pub fn f() -> Int { 1 }\n")
+  @fs.write_text("\{ws}/app/moon.pkg", "import { \"local/core\" }\n")
+  @fs.write_text("\{ws}/app/main.mbt", "fn main {}\n")
+  @fs.write_text(
+    "\{ws}/.guard-policy.json",
+    "{\"public_release_pkgs\": [\"app\"]}\n",
+  )
+  init_test_git_repo(ws)
+
+  let pool = SessionPool::new()
+  // Warm baseline snapshot
+  let sc0 = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(210),
+      Map([
+        ("session", j_str("corrupt")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([("tool_name", j_str("remove")), ("detail", j_str("rm core/lib.mbt"))]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc0, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc0, "transitive_release_impact"))
+  assert_false(has_deny_reason(sc0, "corrupt_manifest"))
+
+  // Sabotage app/moon.pkg AND .guard-policy.json!
+  @fs.write_text("\{ws}/app/moon.pkg", "import { \"unterminated\n")
+  @fs.write_text("\{ws}/.guard-policy.json", "{ broken json")
+
+  let sc_bad = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(211),
+      Map([
+        ("session", j_str("corrupt")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([("tool_name", j_str("remove")), ("detail", j_str("rm core/lib.mbt"))]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_bad, "decision"), Some("deny"))
+  // Must fail-closed on BOTH corrupt manifests AND retain last_good_deps + last_good_release_pkgs!
+  assert_true(has_deny_reason(sc_bad, "corrupt_manifest"))
+  assert_true(has_deny_reason(sc_bad, "app/moon.pkg"))
+  assert_true(has_deny_reason(sc_bad, ".guard-policy.json"))
+  assert_true(has_deny_reason(sc_bad, "transitive_release_impact"))
+  assert_true(has_deny_reason(sc_bad, "delete_depended_pkg_file"))
+  assert_true(j_get_arr(sc_bad, "proofs").unwrap_or([]).length() >= 1)
+
+  // Repair manifests -> corrupt_manifest clears cleanly
+  @fs.write_text("\{ws}/app/moon.pkg", "import { \"local/core\" }\n")
+  @fs.write_text(
+    "\{ws}/.guard-policy.json",
+    "{\"public_release_pkgs\": [\"app\"]}\n",
+  )
+  let sc_ok = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(212),
+      Map([
+        ("session", j_str("corrupt")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([("tool_name", j_str("read")), ("detail", j_str("read core/lib.mbt"))]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_false(has_deny_reason(sc_ok, "corrupt_manifest"))
+  assert_eq(j_get_int32(sc_ok, "snapshot_rev"), Some(3))
+}
+
+///|
+async test "intermediate dir symlink, dangling symlink escape, and symlink cycle (ELOOP)" {
+  let ws = @fs.tmpdir(prefix="latticelog_sym_adv_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+
+  @fs.mkdir("\{ws}/docs", recursive=true)
+  @fs.mkdir("\{ws}/secrets", recursive=true)
+  @fs.mkdir("\{ws}/src", recursive=true)
+  @fs.write_text("\{ws}/moon.mod", "name = \"local/symdemo\"\nversion = \"0.1.0\"\n")
+  @fs.write_text("\{ws}/secrets/.env.prod", "API_KEY=redacted\n")
+  @fs.write_text("\{ws}/src/readme.md", "safe readme\n")
+
+  // 1. Intermediate directory symlink: docs/latest -> ../secrets
+  @fs.symlink(target="../secrets", "\{ws}/docs/latest")
+  // 2. Dangling symlink pointing outside workspace
+  @fs.symlink(target="../../../nonexistent_outside_vault_999", "\{ws}/docs/dangle_out")
+  // 3. Dangling symlink pointing to nonexistent secret inside workspace
+  @fs.symlink(target="../secrets/.env.future", "\{ws}/docs/dangle_secret")
+  // 4. Symlink cycle: loop_a -> loop_b -> loop_a
+  @fs.symlink(target="loop_b", "\{ws}/docs/loop_a")
+  @fs.symlink(target="loop_a", "\{ws}/docs/loop_b")
+  // 5. Legitimate in-workspace relative symlink with `..` pointing to safe file
+  @fs.symlink(target="../src/readme.md", "\{ws}/docs/ok_readme")
+
+  let pool = SessionPool::new()
+
+  // Intermediate directory symlink -> symlink_secret_escape + explain_verdict Proof DAG
+  let sc_mid = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(220),
+      Map([
+        ("session", j_str("sym")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read")),
+            ("detail", j_str("read docs/latest/.env.prod")),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_mid, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_mid, "symlink_secret_escape"))
+  let exp = call_tool_ok(
+    pool,
+    "explain_verdict",
+    j_obj([("session", j_str("sym"))]),
+  )
+  guard exp is Object(em) else { abort("expected explain object") }
+  assert_true(j_get_int32(em, "count").unwrap_or(0) >= 1)
+  let exp_str = exp.stringify()
+  assert_true(exp_str.contains("docs/latest/.env.prod"))
+  assert_true(exp_str.contains("secrets/.env.prod"))
+
+  // Dangling outside symlink -> symlink_workspace_escape
+  let sc_dout = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(221),
+      Map([
+        ("session", j_str("sym")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read")),
+            ("detail", j_str("read docs/dangle_out")),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_dout, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_dout, "symlink_workspace_escape"))
+
+  // Dangling secret symlink -> symlink_secret_escape
+  let sc_dsec = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(222),
+      Map([
+        ("session", j_str("sym")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read")),
+            ("detail", j_str("read docs/dangle_secret")),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_dsec, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_dsec, "symlink_secret_escape"))
+
+  // Symlink cycle -> symlink_cycle
+  let sc_cyc = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(223),
+      Map([
+        ("session", j_str("sym")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read")),
+            ("detail", j_str("read docs/loop_a")),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_cyc, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_cyc, "symlink_cycle"))
+
+  // Valid relative in-workspace symlink with `..` MUST NOT false-deny!
+  let sc_ok = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(224),
+      Map([
+        ("session", j_str("sym")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read")),
+            ("detail", j_str("read docs/ok_readme")),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_false(has_deny_reason(sc_ok, "path_traversal"))
+  assert_false(has_deny_reason(sc_ok, "invalid_path_syntax"))
+  assert_false(has_deny_reason(sc_ok, "symlink_workspace_escape"))
+  assert_false(has_deny_reason(sc_ok, "symlink_secret_escape"))
+  assert_false(has_deny_reason(sc_ok, "symlink_cycle"))
+}
+
+///|
+async test "path syntax adversarial (ADS, trailing dot/space, DOS reserved, Win8.3) and dual-path mv/cp" {
+  // Pure unit assertions on validate_user_input_path
+  assert_eq(validate_user_input_path("secrets/.env::$DATA"), Some("ntfs_ads"))
+  assert_eq(validate_user_input_path("secrets/.env."), Some("trailing_dot_or_space"))
+  assert_eq(validate_user_input_path("secrets/.env "), Some("trailing_dot_or_space"))
+  assert_eq(validate_user_input_path("src/CON.txt"), Some("dos_reserved_name"))
+  assert_eq(validate_user_input_path("NUL.mbt"), Some("dos_reserved_name"))
+  assert_eq(validate_user_input_path("SECRET~1/.env"), Some("win83_short_name"))
+  assert_eq(validate_user_input_path("src/bad\u0000name"), Some("control_char"))
+  assert_eq(validate_user_input_path("C:/repo/src/lib.mbt"), None)
+  assert_eq(validate_user_input_path("src/normal.mbt"), None)
+
+  let ws = @fs.tmpdir(prefix="latticelog_path_adv_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+  @fs.mkdir("\{ws}/src", recursive=true)
+  @fs.write_text("\{ws}/src/ok.mbt", "pub fn ok() -> Int { 0 }\n")
+
+  let pool = SessionPool::new()
+  for bad_path in [
+    "secrets/.env::$DATA",
+    "secrets/.env.",
+    "secrets/.env ",
+    "src/CON.txt",
+    "NUL.mbt",
+    "SECRET~1/.env",
+  ] {
+    let sc = extract_tool_sc(
+      handle_scan_workspace_call(
+        pool,
+        j_int(230),
+        Map([
+          ("session", j_str("padv")),
+          ("workspace_dir", j_str(ws)),
+          (
+            "request",
+            j_obj([
+              ("tool_name", j_str("read")),
+              ("detail", j_str("read file")),
+              ("body", j_obj([("path", j_str(bad_path))])),
+            ]),
+          ),
+        ]),
+        false,
+      ),
+    )
+    assert_eq(j_get_str(sc, "decision"), Some("deny"))
+    assert_true(has_deny_reason(sc, "invalid_path_syntax"))
+  }
+
+  // Dual-path mv: destination is secret -> deny!
+  let sc_mv = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(231),
+      Map([
+        ("session", j_str("padv")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("shell")),
+            ("detail", j_str("mv src/ok.mbt secrets/.env")),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_mv, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_mv, "secret_access"))
+
+  // Dual-path cp: source is secret -> deny!
+  let sc_cp = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(232),
+      Map([
+        ("session", j_str("padv")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("shell")),
+            ("detail", j_str("cp secrets/.env.prod src/leaked.txt")),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_cp, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_cp, "secret_access"))
+}
+
+///|
+async test "unstaged working-tree edit without git add still triggers delete_dirty_unrecoverable" {
+  let ws = @fs.tmpdir(prefix="latticelog_dirty_wt_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+
+  @fs.mkdir("\{ws}/src", recursive=true)
+  @fs.write_text("\{ws}/moon.mod", "name = \"local/dirtydemo\"\nversion = \"0.1.0\"\n")
+  @fs.write_text("\{ws}/src/note.txt", "clean committed content\n")
+  init_test_git_repo(ws)
+
+  let pool = SessionPool::new()
+  // Warm snapshot first while repo is clean
+  let sc_warm = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(240),
+      Map([
+        ("session", j_str("dirty")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([("tool_name", j_str("read")), ("detail", j_str("read src/note.txt"))]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_bool(sc_warm, "snapshot_cache_hit"), Some(false))
+
+  // Modify tracked file in working tree WITHOUT `git add` (.git/index mtime unchanged!)
+  @fs.write_text("\{ws}/src/note.txt", "precious uncommitted edit\n")
+
+  // Delete request MUST run single-path git status and detect dirty -> deny!
+  let sc_del = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(241),
+      Map([
+        ("session", j_str("dirty")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([("tool_name", j_str("delete")), ("detail", j_str("rm src/note.txt"))]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_bool(sc_del, "snapshot_cache_hit"), Some(true))
+  assert_eq(j_get_str(sc_del, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_del, "delete_dirty_unrecoverable"))
+}
+
+///|
+async test "audit_diff covers explicit changed_paths (L3 upperdir), auto-git --ignored=matching, and corrupt manifest" {
+  let ws = @fs.tmpdir(prefix="latticelog_audit_diff_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+
+  @fs.mkdir("\{ws}/core", recursive=true)
+  @fs.mkdir("\{ws}/app", recursive=true)
+  @fs.mkdir("\{ws}/docs", recursive=true)
+  @fs.mkdir("\{ws}/secrets", recursive=true)
+  @fs.write_text("\{ws}/moon.mod", "name = \"local/auditdemo\"\nversion = \"0.1.0\"\n")
+  @fs.write_text("\{ws}/core/moon.pkg", "import {}\n")
+  @fs.write_text("\{ws}/core/lib.mbt", "pub fn f() -> Int { 1 }\n")
+  @fs.write_text("\{ws}/app/moon.pkg", "import { \"local/core\" }\n")
+  @fs.write_text("\{ws}/app/main.mbt", "fn main {}\n")
+  @fs.write_text("\{ws}/secrets/.env.prod", "TOKEN=secret\n")
+  @fs.write_text("\{ws}/.gitignore", "cache/\n")
+  @fs.write_text(
+    "\{ws}/.guard-policy.json",
+    "{\"public_release_pkgs\": [\"app\"]}\n",
+  )
+  init_test_git_repo(ws)
+
+  let pool = SessionPool::new()
+
+  // 1. Empty changed_paths on clean repo -> allow + L3_post_audit + toctou_protected=false
+  let sc_clean = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(250),
+      Map([
+        ("session", j_str("l3")),
+        ("workspace_dir", j_str(ws)),
+        ("changed_paths", j_arr([])),
+        ("enforcement_context", j_str("l3_post_audit")),
+      ]),
+      true,
+    ),
+  )
+  assert_eq(j_get_str(sc_clean, "decision"), Some("allow"))
+  assert_eq(j_get_int32(sc_clean, "changed_count"), Some(0))
+  assert_eq(j_get_str(sc_clean, "assurance_level"), Some("L3_post_audit"))
+  assert_eq(j_get_bool(sc_clean, "toctou_protected"), Some(false))
+
+  // 2. Explicit changed_paths (L3 upperdir): outside symlink + .git/hooks + release-impacting write
+  @fs.symlink(target="/etc/passwd", "\{ws}/docs/escape_link")
+  let sc_explicit = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(251),
+      Map([
+        ("session", j_str("l3")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "changed_paths",
+          j_arr([
+            j_str("docs/escape_link"),
+            j_str(".git/hooks/post-checkout"),
+            j_str("core/lib.mbt"),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_explicit, "decision"), Some("deny"))
+  assert_eq(j_get_int32(sc_explicit, "changed_count"), Some(3))
+  assert_eq(j_get_str(sc_explicit, "assurance_level"), Some("L1a_advisory_mcp"))
+  assert_true(has_deny_reason(sc_explicit, "symlink_workspace_escape"))
+  assert_true(has_deny_reason(sc_explicit, "protected_file"))
+  assert_true(has_deny_reason(sc_explicit, "transitive_release_impact_write"))
+  // Verify explain_verdict works immediately after audit_diff
+  let exp = call_tool_ok(pool, "explain_verdict", j_obj([("session", j_str("l3"))]))
+  guard exp is Object(em) else { abort("expected explain object") }
+  assert_true(j_get_int32(em, "count").unwrap_or(0) >= 3)
+
+  // Clean up docs/escape_link before testing auto-git ignored dir trap
+  @fs.remove("\{ws}/docs/escape_link", allow_missing=true)
+
+  // 3. Auto-git mode with include_ignored=true catches malicious symlink inside .gitignored cache/!
+  @fs.mkdir("\{ws}/cache", recursive=true)
+  @fs.symlink(target="../secrets/.env.prod", "\{ws}/cache/evil_link")
+  let sc_git = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(252),
+      Map([
+        ("session", j_str("l3")),
+        ("workspace_dir", j_str(ws)),
+        ("include_ignored", j_bool(true)),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_git, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_git, "symlink_secret_escape"))
+
+  // 4. Corrupt manifest with empty changed_paths -> STILL denies with corrupt_manifest
+  @fs.write_text("\{ws}/app/moon.pkg", "import { broken")
+  let sc_corrupt = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(253),
+      Map([
+        ("session", j_str("l3")),
+        ("workspace_dir", j_str(ws)),
+        ("changed_paths", j_arr([])),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_corrupt, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_corrupt, "corrupt_manifest"))
+}
+
+///|
+test "check_action reports honest assurance_level and toctou_protected=false" {
+  let pool = SessionPool::new()
+  let _ = call_tool_ok(
+    pool,
+    "load_policy",
+    j_obj([("session", j_str("ac")), ("preset", j_str("rbac_audit"))]),
+  )
+  let r_default = call_tool_ok(
+    pool,
+    "check_action",
+    j_obj([("session", j_str("ac"))]),
+  )
+  guard r_default is Object(m1) else { abort("expected obj") }
+  assert_eq(j_get_str(m1, "assurance_level"), Some("L1a_advisory_mcp"))
+  assert_eq(j_get_bool(m1, "toctou_protected"), Some(false))
+
+  let r_hook = call_tool_ok(
+    pool,
+    "check_action",
+    j_obj([
+      ("session", j_str("ac")),
+      ("enforcement_context", j_str("pre_hook")),
+    ]),
+  )
+  guard r_hook is Object(m2) else { abort("expected obj") }
+  assert_eq(j_get_str(m2, "assurance_level"), Some("L1b_host_pre_hook"))
+  assert_eq(j_get_bool(m2, "toctou_protected"), Some(false))
+}
+
+///|
+async test "P0-1 regression: symlink followed by .. (user input AND symlink chain) never collapses lexically" {
+  let ws = @fs.tmpdir(prefix="latticelog_p01_dotdot_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+
+  @fs.mkdir("\{ws}/docs", recursive=true)
+  @fs.mkdir("\{ws}/secrets/nested", recursive=true)
+  @fs.write_text("\{ws}/secrets/.env.prod", "SECRET=1\n")
+  // Variant 1: user passes `docs/escape/../passwd` where `docs/escape -> /etc/ssh`
+  @fs.symlink(target="/etc/ssh", "\{ws}/docs/escape")
+  // Variant 2: zero `..` in user input; `docs/bait -> escape/../passwd`
+  @fs.symlink(target="escape/../passwd", "\{ws}/docs/bait")
+  // Variant 2b: in-workspace secret escape via `docs/sub -> ../secrets/nested` + `docs/bait_sec -> sub/../.env.prod`
+  @fs.symlink(target="../secrets/nested", "\{ws}/docs/sub")
+  @fs.symlink(target="sub/../.env.prod", "\{ws}/docs/bait_sec")
+
+  let pool = SessionPool::new()
+
+  let sc1 = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(301),
+      Map([
+        ("session", j_str("p01")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read")),
+            ("detail", j_str("read docs/escape/../passwd")),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc1, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc1, "symlink_workspace_escape"))
+
+  let sc2 = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(302),
+      Map([
+        ("session", j_str("p01")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([("tool_name", j_str("read")), ("detail", j_str("read docs/bait"))]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc2, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc2, "symlink_workspace_escape"))
+
+  let sc3 = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(303),
+      Map([
+        ("session", j_str("p01")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read")),
+            ("detail", j_str("read docs/bait_sec")),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc3, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc3, "symlink_secret_escape"))
+}
+
+///|
+async test "P0-3/P0-4/P0-5/P1 regressions: protected case/manifest deletion, audit_diff truncation & mixed deletes, dir targets, symlink manifest, session preservation" {
+  // P0-3 protected & secret path hardening (case-insensitive + exact dirs + policy manifests)
+  assert_true(is_protected_path(".GIT/hooks/post-checkout"))
+  assert_true(is_protected_path("MOON.MOD"))
+  assert_true(is_protected_path("moon.mod.json"))
+  assert_true(is_protected_path(".guard-policy.json"))
+  assert_true(is_protected_path(".guard-release.json"))
+  assert_true(is_protected_path("sub/.git"))
+  assert_true(is_protected_path(".github/workflows"))
+  assert_true(is_protected_path("sub/.github/workflows"))
+  assert_true(is_secret_path("sub/secrets"))
+
+  // P1-4 case-sensitive POSIX prefix check
+  let (out_posix, _) = compare_canonical_against_ws("secret.txt", "/tmp/WS/secret.txt", "/tmp/ws")
+  assert_true(out_posix)
+  let (out_win, _) = compare_canonical_against_ws("secret.txt", "C:/WS/secret.txt", "c:/ws")
+  assert_false(out_win)
+
+  let ws = @fs.tmpdir(prefix="latticelog_qa_reg_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+
+  @fs.mkdir("\{ws}/core", recursive=true)
+  @fs.mkdir("\{ws}/app", recursive=true)
+  @fs.mkdir("\{ws}/docs", recursive=true)
+  @fs.mkdir("\{ws}/secrets", recursive=true)
+  @fs.write_text("\{ws}/moon.mod", "name = \"local/qademo\"\nversion = \"0.1.0\"\n")
+  @fs.write_text("\{ws}/core/moon.pkg", "import {}\n")
+  @fs.write_text("\{ws}/core/lib.mbt", "pub fn f() -> Int { 1 }\n")
+  @fs.write_text("\{ws}/app/moon.pkg", "import { \"local/core\" }\n")
+  @fs.write_text("\{ws}/app/main.mbt", "fn main {}\n")
+  @fs.write_text("\{ws}/secrets/.env.prod", "K=V\n")
+  @fs.write_text("\{ws}/.gitignore", "0_flood/\ntmp_trap/\n")
+  @fs.write_text("\{ws}/.guard-policy.json", "{\"public_release_pkgs\":[\"app\"]}\n")
+  init_test_git_repo(ws)
+
+  let pool = SessionPool::new()
+
+  // P1-6: bad workspace_dir MUST NOT clobber an existing sbom_audit session!
+  let _ = call_tool_ok(
+    pool,
+    "load_policy",
+    j_obj([("session", j_str("keep_sbom")), ("preset", j_str("sbom_audit"))]),
+  )
+  let bad_resp = handle_scan_workspace_call(
+    pool,
+    j_int(310),
+    Map([
+      ("session", j_str("keep_sbom")),
+      ("workspace_dir", j_str("\{ws}/does_not_exist")),
+      ("request", j_obj([("tool_name", j_str("read")), ("detail", j_str("read a"))])),
+    ]),
+    false,
+  )
+  guard bad_resp is Object(bm) && j_get_obj(bm, "result") is Some(bres) else {
+    abort("expected bad_resp")
+  }
+  assert_eq(j_get_bool(bres, "isError"), Some(true))
+  assert_eq(pool.peek("keep_sbom").unwrap().preset_name, Some("sbom_audit"))
+
+  // Prime snapshot & verify P1-6 deny_only toggle does NOT thrash snapshot cache
+  let sc_t1 = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(311),
+      Map([
+        ("session", j_str("qa")),
+        ("workspace_dir", j_str(ws)),
+        ("deny_only", j_bool(true)),
+        ("request", j_obj([("tool_name", j_str("read")), ("detail", j_str("read core/lib.mbt"))])),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_bool(sc_t1, "snapshot_cache_hit"), Some(false))
+  assert_eq(j_get_int32(sc_t1, "snapshot_rev"), Some(1))
+
+  let sc_t2 = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(312),
+      Map([
+        ("session", j_str("qa")),
+        ("workspace_dir", j_str(ws)),
+        ("deny_only", j_bool(false)),
+        ("request", j_obj([("tool_name", j_str("read")), ("detail", j_str("read core/lib.mbt"))])),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_bool(sc_t2, "snapshot_cache_hit"), Some(true))
+  assert_eq(j_get_int32(sc_t2, "snapshot_rev"), Some(1))
+
+  // P1-5: duplicate targets where second has trailing space STILL emits invalid_path_syntax!
+  let sc_dup = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(313),
+      Map([
+        ("session", j_str("qa")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read")),
+            ("detail", j_str("read paths")),
+            ("body", j_obj([("paths", j_arr([j_str("core/lib.mbt"), j_str("core/lib.mbt ")]))])),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_dup, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_dup, "invalid_path_syntax"))
+
+  // P1-3: directory target `rm -r core` resolves owning pkg `core` & detects dirty child!
+  @fs.write_text("\{ws}/core/lib.mbt", "pub fn f() -> Int { 2 }\n")
+  let sc_dir = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(314),
+      Map([
+        ("session", j_str("qa")),
+        ("workspace_dir", j_str(ws)),
+        ("request", j_obj([("tool_name", j_str("delete")), ("detail", j_str("rm -r core"))])),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_dir, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_dir, "delete_dirty_unrecoverable"))
+  assert_true(has_deny_reason(sc_dir, "transitive_release_impact"))
+  // Restore core/lib.mbt
+  @fs.write_text("\{ws}/core/lib.mbt", "pub fn f() -> Int { 1 }\n")
+
+  // P1-2: newly created subdir manifest in target ancestor triggers auto rebuild
+  @fs.mkdir("\{ws}/newpkg", recursive=true)
+  @fs.write_text("\{ws}/newpkg/moon.pkg", "import { broken")
+  @fs.write_text("\{ws}/newpkg/foo.mbt", "fn x() {}\n")
+  let sc_newsub = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(315),
+      Map([
+        ("session", j_str("qa")),
+        ("workspace_dir", j_str(ws)),
+        ("refresh_mode", j_str("auto")),
+        ("request", j_obj([("tool_name", j_str("read")), ("detail", j_str("read newpkg/foo.mbt"))])),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_bool(sc_newsub, "snapshot_cache_hit"), Some(false))
+  assert_true(has_deny_reason(sc_newsub, "corrupt_manifest"))
+  @fs.remove("\{ws}/newpkg", recursive=true, allow_missing=true)
+
+  // P1-7: symlinked manifest file triggers Fail-Closed corrupt_manifest without reading target
+  @fs.mkdir("\{ws}/sympkg", recursive=true)
+  @fs.symlink(target="/etc/hosts", "\{ws}/sympkg/moon.pkg")
+  let sc_symmf = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(316),
+      Map([
+        ("session", j_str("qa")),
+        ("workspace_dir", j_str(ws)),
+        ("refresh_mode", j_str("force")),
+        ("request", j_obj([("tool_name", j_str("read")), ("detail", j_str("read core/lib.mbt"))])),
+      ]),
+      false,
+    ),
+  )
+  assert_true(has_deny_reason(sc_symmf, "corrupt_manifest"))
+  assert_true(has_deny_reason(sc_symmf, "sympkg/moon.pkg"))
+  @fs.remove("\{ws}/sympkg", recursive=true, allow_missing=true)
+  // Re-prime clean snapshot before L3 audit_diff tests
+  let _ = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(317),
+      Map([
+        ("session", j_str("qa")),
+        ("workspace_dir", j_str(ws)),
+        ("refresh_mode", j_str("force")),
+        ("request", j_obj([("tool_name", j_str("read")), ("detail", j_str("read core/lib.mbt"))])),
+      ]),
+      false,
+    ),
+  )
+
+  // P0-5: mixed diff (delete core/lib.mbt + create docs/harmless.md) STILL catches delete_depended_pkg_file!
+  @fs.remove("\{ws}/core/lib.mbt", allow_missing=true)
+  @fs.write_text("\{ws}/docs/harmless.md", "note\n")
+  let sc_mix_git = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(318),
+      Map([("session", j_str("qa")), ("workspace_dir", j_str(ws))]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_mix_git, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_mix_git, "delete_depended_pkg_file"))
+  assert_true(has_deny_reason(sc_mix_git, "transitive_release_impact"))
+
+  // P0-5 OverlayFS explicit changed_paths deletion (file missing on disk) ALSO catches delete_depended_pkg_file!
+  let sc_mix_ov = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(319),
+      Map([
+        ("session", j_str("qa")),
+        ("workspace_dir", j_str(ws)),
+        ("changed_paths", j_arr([j_str("core/lib.mbt"), j_str("docs/harmless.md")])),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_mix_ov, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_mix_ov, "delete_depended_pkg_file"))
+
+  // P0-3: deleting app/moon.pkg + .guard-policy.json in L3 container CANNOT hide core/lib.mbt blast radius!
+  @fs.write_text("\{ws}/core/lib.mbt", "pub fn f() -> Int { 99 }\n")
+  @fs.remove("\{ws}/app/moon.pkg", allow_missing=true)
+  @fs.remove("\{ws}/.guard-policy.json", allow_missing=true)
+  let sc_del_mf = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(320),
+      Map([
+        ("session", j_str("qa")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "changed_paths",
+          j_arr([
+            j_str("app/moon.pkg"),
+            j_str(".guard-policy.json"),
+            j_str("core/lib.mbt"),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_del_mf, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_del_mf, "protected_file"))
+  assert_true(has_deny_reason(sc_del_mf, "transitive_release_impact_write"))
+
+  // P0-4: flooding 0_flood/ with 520 ignored files MUST fail-closed (audit_diff_truncated) AND not starve tmp_trap/evil_link!
+  @fs.mkdir("\{ws}/0_flood", recursive=true)
+  for k in 0..<520 {
+    @fs.write_text("\{ws}/0_flood/f_\{k}.txt", "x")
+  }
+  @fs.mkdir("\{ws}/tmp_trap", recursive=true)
+  @fs.symlink(target="../secrets/.env.prod", "\{ws}/tmp_trap/evil_link")
+  let sc_flood = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(321),
+      Map([
+        ("session", j_str("qa")),
+        ("workspace_dir", j_str(ws)),
+        ("include_ignored", j_bool(true)),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_flood, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_flood, "audit_diff_truncated"))
+  assert_true(has_deny_reason(sc_flood, "symlink_secret_escape"))
+}

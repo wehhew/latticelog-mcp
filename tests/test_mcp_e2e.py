@@ -6,7 +6,7 @@ Pure Python 3 standard library (zero third-party dependencies).
 Verifies:
 1. Legacy (2025-11-25) & Modern stateless (2026-07-28) NDJSON stdio flows
 2. Notification silence, -32700/-32601/-32600 error codes, >4 MiB line guard
-3. All 6 MCP tools (including scan_workspace on a real temp git repo with UTF-8 path + invalid path)
+3. All 9 MCP tools (including scan_workspace snapshot cache & audit_diff on a real temp git repo)
 4. Scale-500 release-mode demand-driven TouchedPkgReach timing & proof_nodes
 5. 100% byte-for-byte parity between Wasm (moonrun) and Native after stripping timing fields
 6. 200 consecutive simulate_what_if requests with RSS sampling at #50 / #100 / #200
@@ -157,16 +157,19 @@ class McpProc:
         return rc, stderr_txt
 
 
-def create_temp_git_workspace(base_dir: Path) -> Path:
+def create_temp_git_workspace(base_dir: Path) -> tuple[Path, bool]:
     ws = base_dir / "demo_repo"
     (ws / "core").mkdir(parents=True)
     (ws / "app").mkdir(parents=True)
     (ws / "docs").mkdir(parents=True)
+    (ws / "secrets").mkdir(parents=True)
     (ws / "core" / "moon.pkg").write_text('import {}\n', encoding="utf-8")
     (ws / "core" / "lib.mbt").write_text("pub fn f() -> Int { 1 }\n", encoding="utf-8")
     (ws / "app" / "moon.pkg").write_text('import { "local/core" }\n', encoding="utf-8")
     (ws / "app" / "main.mbt").write_text("fn main {}\n", encoding="utf-8")
     (ws / "docs" / "测试说明.md").write_text("hello\n", encoding="utf-8")
+    (ws / "secrets" / ".env.prod").write_text("API_KEY=demo\n", encoding="utf-8")
+    (ws / ".gitignore").write_text("tmp_trap/\n", encoding="utf-8")
     (ws / ".guard-policy.json").write_text(
         json.dumps({"public_release_pkgs": ["app"], "auto_clean_ignored_dirs": ["tmp_cache"]}),
         encoding="utf-8",
@@ -176,7 +179,15 @@ def create_temp_git_workspace(base_dir: Path) -> Path:
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=ws, check=True)
     subprocess.run(["git", "add", "."], cwd=ws, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=ws, check=True)
-    return ws
+    # Create an ignored trap directory AFTER commit to exercise `audit_diff` --ignored=matching
+    (ws / "tmp_trap").mkdir(parents=True)
+    used_symlink = False
+    try:
+        os.symlink("../secrets/.env.prod", ws / "tmp_trap" / "evil_link")
+        used_symlink = True
+    except OSError:
+        (ws / "tmp_trap" / ".env.leaked").write_text("LEAK=1\n", encoding="utf-8")
+    return ws, used_symlink
 
 
 def canonicalize_tool_resp(resp: dict[str, Any]) -> str:
@@ -197,7 +208,13 @@ def canonicalize_tool_resp(resp: dict[str, Any]) -> str:
     return json.dumps(cleaned, separators=(",", ":"), ensure_ascii=False, sort_keys=True)
 
 
-def run_suite(cmd: list[str], label: str, ws_dir: Path, scale_edges: list[list[str]]) -> tuple[list[tuple[str, str]], dict[str, Any]]:
+def run_suite(
+    cmd: list[str],
+    label: str,
+    ws_dir: Path,
+    used_symlink: bool,
+    scale_edges: list[list[str]],
+) -> tuple[list[tuple[str, str]], dict[str, Any]]:
     transcript: list[tuple[str, str]] = []
     metrics: dict[str, Any] = {"label": label}
     p = McpProc(cmd, label)
@@ -217,8 +234,8 @@ def run_suite(cmd: list[str], label: str, ws_dir: Path, scale_edges: list[list[s
 
         r, _ = p.rpc("tools/list", {})
         tools_by_name = {t["name"]: t for t in r["result"]["tools"]}
-        assert len(tools_by_name) == 8
-        for ui_tool in ("check_action", "explain_verdict", "simulate_what_if", "scan_workspace", "open_guard_panel"):
+        assert len(tools_by_name) == 9
+        for ui_tool in ("check_action", "explain_verdict", "simulate_what_if", "scan_workspace", "audit_diff", "open_guard_panel"):
             assert tools_by_name[ui_tool]["_meta"]["ui"]["resourceUri"] == "ui://latticelog/guard.html"
         assert tools_by_name["app_state"]["_meta"]["ui"]["visibility"] == ["app"]
         entrypoints = tools_by_name["open_guard_panel"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]
@@ -324,6 +341,8 @@ def run_suite(cmd: list[str], label: str, ws_dir: Path, scale_edges: list[list[s
 
         r_chk, dt = p.tool_call("check_action", {"session": "sbom", "query_relations": ["VulnImpact", "LicenseConflict", "ProdDepth"]}, modern=True)
         assert r_chk["result"]["structuredContent"]["decision"] == "deny"
+        assert r_chk["result"]["structuredContent"]["assurance_level"] == "L1a_advisory_mcp"
+        assert r_chk["result"]["structuredContent"]["toctou_protected"] is False
         metrics["sbom_check_ms"] = round(dt, 2)
         metrics["demo_check"] = r_chk["result"]["structuredContent"]
         transcript.append(("sbom.check_action", canonicalize_tool_resp(r_chk)))
@@ -380,7 +399,7 @@ def run_suite(cmd: list[str], label: str, ws_dir: Path, scale_edges: list[list[s
         assert r["result"]["structuredContent"]["decision"] == "deny"
         transcript.append(("rbac.check_action", canonicalize_tool_resp(r)))
 
-        # 5. scan_workspace on real temp git repo + invalid path
+        # 5. scan_workspace cold -> warm (auto & cached) -> force + invalid path
         r, _ = p.tool_call(
             "scan_workspace",
             {
@@ -395,10 +414,108 @@ def run_suite(cmd: list[str], label: str, ws_dir: Path, scale_edges: list[list[s
             },
         )
         assert r["result"]["isError"] is False
-        assert r["result"]["structuredContent"]["decision"] == "deny"
-        assert any("transitive_release_impact" in v for v in r["result"]["structuredContent"]["deny_reasons"])
-        # Normalize workspace_dir path only if needed (same across wasm & native)
-        transcript.append(("ws.scan_workspace_ok", canonicalize_tool_resp(r)))
+        sc_cold = r["result"]["structuredContent"]
+        assert sc_cold["decision"] == "deny"
+        assert sc_cold["snapshot_cache_hit"] is False
+        assert sc_cold["snapshot_rev"] == 1
+        assert sc_cold["assurance_level"] == "L1a_advisory_mcp"
+        assert sc_cold["toctou_protected"] is False
+        assert any("transitive_release_impact" in v for v in sc_cold["deny_reasons"])
+        transcript.append(("ws.scan_workspace_cold", canonicalize_tool_resp(r)))
+
+        r_warm, _ = p.tool_call(
+            "scan_workspace",
+            {
+                "session": "ws",
+                "workspace_dir": str(ws_dir),
+                "refresh_mode": "auto",
+                "enforcement_context": "pre_hook",
+                "request": {
+                    "tool_name": "read",
+                    "detail": "read core/lib.mbt",
+                },
+                "deny_only": True,
+            },
+        )
+        assert r_warm["result"]["isError"] is False
+        sc_warm = r_warm["result"]["structuredContent"]
+        assert sc_warm["snapshot_cache_hit"] is True
+        assert sc_warm["snapshot_rev"] == 1
+        assert sc_warm["assurance_level"] == "L1b_host_pre_hook"
+        assert sc_warm["toctou_protected"] is False
+        transcript.append(("ws.scan_workspace_warm", canonicalize_tool_resp(r_warm)))
+
+        r_force, _ = p.tool_call(
+            "scan_workspace",
+            {
+                "session": "ws",
+                "workspace_dir": str(ws_dir),
+                "refresh_mode": "force",
+                "request": {
+                    "tool_name": "read",
+                    "detail": "read docs/测试说明.md",
+                },
+                "deny_only": True,
+            },
+        )
+        assert r_force["result"]["isError"] is False
+        sc_force = r_force["result"]["structuredContent"]
+        assert sc_force["snapshot_cache_hit"] is False
+        assert sc_force["snapshot_rev"] == 2
+        transcript.append(("ws.scan_workspace_force", canonicalize_tool_resp(r_force)))
+
+        # 5b. audit_diff (explicit changed_paths empty, explicit violations, auto-git --ignored=matching)
+        r_ad_clean, _ = p.tool_call(
+            "audit_diff",
+            {
+                "session": "l3",
+                "workspace_dir": str(ws_dir),
+                "changed_paths": [],
+                "enforcement_context": "l3_post_audit",
+            },
+            modern=True,
+        )
+        assert r_ad_clean["result"]["isError"] is False
+        sc_ad_clean = r_ad_clean["result"]["structuredContent"]
+        assert sc_ad_clean["decision"] == "allow"
+        assert sc_ad_clean["changed_count"] == 0
+        assert sc_ad_clean["assurance_level"] == "L3_post_audit"
+        assert sc_ad_clean["toctou_protected"] is False
+        assert sc_ad_clean["snapshot_rev"] == 3
+        transcript.append(("ws.audit_diff_clean", canonicalize_tool_resp(r_ad_clean)))
+
+        r_ad_exp, _ = p.tool_call(
+            "audit_diff",
+            {
+                "session": "l3",
+                "workspace_dir": str(ws_dir),
+                "changed_paths": ["core/lib.mbt", ".git/hooks/post-checkout"],
+            },
+            modern=True,
+        )
+        assert r_ad_exp["result"]["isError"] is False
+        sc_ad_exp = r_ad_exp["result"]["structuredContent"]
+        assert sc_ad_exp["decision"] == "deny"
+        assert sc_ad_exp["changed_count"] == 2
+        assert any("transitive_release_impact_write" in v for v in sc_ad_exp["deny_reasons"])
+        assert any("protected_file" in v for v in sc_ad_exp["deny_reasons"])
+        transcript.append(("ws.audit_diff_explicit", canonicalize_tool_resp(r_ad_exp)))
+
+        r_ad_git, _ = p.tool_call(
+            "audit_diff",
+            {
+                "session": "l3",
+                "workspace_dir": str(ws_dir),
+                "include_ignored": True,
+            },
+            modern=True,
+        )
+        assert r_ad_git["result"]["isError"] is False
+        sc_ad_git = r_ad_git["result"]["structuredContent"]
+        assert sc_ad_git["decision"] == "deny"
+        expected_reason = "symlink_secret_escape" if used_symlink else "secret_access"
+        assert any(expected_reason in v for v in sc_ad_git["deny_reasons"])
+        transcript.append(("ws.audit_diff_auto_git", canonicalize_tool_resp(r_ad_git)))
 
         bad_dir = ws_dir / "nonexistent_dir_xyz"
         r_bad, _ = p.tool_call(
@@ -537,9 +654,9 @@ def main() -> int:
     scale_edges = make_scale500_edges()
     with tempfile.TemporaryDirectory(prefix="latticelog_mcp_e2e_") as td:
         td_path = Path(td)
-        ws_dir = create_temp_git_workspace(td_path)
-        wasm_tx, wasm_m = run_suite(["moonrun", str(wasm_bin)], "wasm", ws_dir, scale_edges)
-        native_tx, native_m = run_suite([str(native_bin)], "native", ws_dir, scale_edges)
+        ws_dir, used_symlink = create_temp_git_workspace(td_path)
+        wasm_tx, wasm_m = run_suite(["moonrun", str(wasm_bin)], "wasm", ws_dir, used_symlink, scale_edges)
+        native_tx, native_m = run_suite([str(native_bin)], "native", ws_dir, used_symlink, scale_edges)
 
         # Verify LATTICELOG_MCP_APP_HTML hot-override on both Wasm and Native
         override_file = td_path / "override.html"
