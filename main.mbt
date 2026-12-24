@@ -7,6 +7,41 @@
 const MaxLineBytes : Int32 = 4 * 1024 * 1024
 
 ///|
+const MaxAuditPathsInOutput : Int32 = 200
+
+///|
+fn ensure_workspace_guard_session(
+  pool : SessionPool,
+  sess_name : String,
+  deny_only : Bool,
+  auto_load_preset : Bool,
+) -> Result[PolicySession, String] {
+  match pool.get(sess_name) {
+    Some(s) if s.preset_name == Some("workspace_guard") => {
+      s.deny_only = deny_only
+      Ok(s)
+    }
+    _ if auto_load_preset => {
+      let load_args : Map[String, Json] = Map([])
+      load_args["session"] = j_str(sess_name)
+      load_args["preset"] = j_str("workspace_guard")
+      load_args["deny_only"] = j_bool(deny_only)
+      let _ = tool_load_policy(pool, load_args) catch {
+        ToolError(m) => return Err(m)
+      }
+      match pool.get(sess_name) {
+        Some(s) => Ok(s)
+        None => Err("Failed to initialize workspace_guard session")
+      }
+    }
+    _ =>
+      Err(
+        "Session '\{sess_name}' does not have workspace_guard loaded (set auto_load_preset=true or call load_policy).",
+      )
+  }
+}
+
+///|
 async fn handle_scan_workspace_call(
   pool : SessionPool,
   id : Json,
@@ -32,64 +67,32 @@ async fn handle_scan_workspace_call(
   let deny_only = j_get_bool(args, "deny_only").unwrap_or(true)
   let auto_load_preset = j_get_bool(args, "auto_load_preset").unwrap_or(true)
   let auto_check = j_get_bool(args, "auto_check").unwrap_or(true)
+  let refresh_mode = j_get_str(args, "refresh_mode").unwrap_or("auto")
+  let assurance_level = assurance_level_for_context(
+    j_get_str(args, "enforcement_context"),
+  )
   let sess_name = normalize_session_name(args)
 
-  let (payload_opt, collect_us, err_opt) = collect_workspace_payload_safe(
-    ws_dir,
-    req_json,
-    deny_only~,
-  )
-  match err_opt {
-    Some(msg) => return jsonrpc_result(id, mcp_tool_err(msg, is_modern))
-    None => ()
-  }
-  let payload = match payload_opt {
-    Some(p) => p
-    None =>
-      return jsonrpc_result(
-        id,
-        mcp_tool_err("scan_workspace produced empty payload", is_modern),
-      )
+  // Validate workspace & prepare facts BEFORE mutating or overwriting any existing session
+  let prep = match
+    prepare_scan_workspace_engine(
+      pool.snapshot_cache,
+      ws_dir,
+      req_json,
+      deny_only~,
+      refresh_mode~,
+    ) {
+    Ok(p) => p
+    Err(msg) => return jsonrpc_result(id, mcp_tool_err(msg, is_modern))
   }
 
-  let sess_res = match pool.get(sess_name) {
-    Some(s) if s.preset_name == Some("workspace_guard") => Ok(s)
-    _ if auto_load_preset => {
-      let load_args : Map[String, Json] = Map([])
-      load_args["session"] = j_str(sess_name)
-      load_args["preset"] = j_str("workspace_guard")
-      load_args["deny_only"] = j_bool(deny_only)
-      let _ = tool_load_policy(pool, load_args) catch {
-        ToolError(m) => return jsonrpc_result(id, mcp_tool_err(m, is_modern))
-      }
-      match pool.get(sess_name) {
-        Some(s) => Ok(s)
-        None => Err("Failed to initialize workspace_guard session")
-      }
-    }
-    _ =>
-      Err(
-        "Session '\{sess_name}' does not have workspace_guard loaded (set auto_load_preset=true or call load_policy).",
-      )
-  }
-  let sess = match sess_res {
+  let sess = match
+    ensure_workspace_guard_session(pool, sess_name, deny_only, auto_load_preset) {
     Ok(s) => s
     Err(m) => return jsonrpc_result(id, mcp_tool_err(m, is_modern))
   }
 
-  let t0 = @bench.monotonic_clock_start()
-  let staged = sess.base_engine.fork() catch {
-    err => return jsonrpc_result(id, mcp_tool_err(format_datalog_error(err), is_modern))
-  }
-  let loaded = ingest_shredded_into_engine(
-    staged,
-    payload,
-    None,
-    sess.default_shred_spec,
-  ) catch {
-    ToolError(m) => return jsonrpc_result(id, mcp_tool_err(m, is_modern))
-  }
-  sess.live_engine = staged
+  sess.live_engine = prep.staged_engine
   sess.last_checked_engine = None
   sess.last_verdict = None
 
@@ -97,24 +100,37 @@ async fn handle_scan_workspace_call(
     let structured = j_obj([
       ("session", j_str(sess_name)),
       ("workspace_dir", j_str(ws_dir)),
-      ("shred_facts_loaded", j_int(loaded)),
-      ("collect_us", Json::number(collect_us)),
+      ("shred_facts_loaded", j_int(prep.facts_loaded)),
+      ("collect_us", Json::number(prep.collect_us)),
+      ("snapshot_rev", j_int64(prep.snapshot_rev)),
+      ("snapshot_cache_hit", j_bool(prep.snapshot_cache_hit)),
+      ("assurance_level", j_str(assurance_level)),
+      ("toctou_protected", j_bool(false)),
     ])
     return jsonrpc_result(
       id,
       mcp_tool_ok(
-        "Scanned workspace '\{ws_dir}' (\{loaded} facts loaded).",
+        "Scanned workspace '\{ws_dir}' (\{prep.facts_loaded} dynamic facts loaded, snapshot_rev=\{prep.snapshot_rev}, cache_hit=\{prep.snapshot_cache_hit}).",
         structured,
         is_modern,
       ),
     )
   }
 
-  let eval_eng = staged.fork() catch {
-    err => return jsonrpc_result(id, mcp_tool_err(format_datalog_error(err), is_modern))
+  let t0 = @bench.monotonic_clock_start()
+  let eval_eng = prep.staged_engine.fork() catch {
+    err =>
+      return jsonrpc_result(
+        id,
+        mcp_tool_err(format_datalog_error(err), is_modern),
+      )
   }
   let _ = eval_eng.run() catch {
-    err => return jsonrpc_result(id, mcp_tool_err(format_datalog_error(err), is_modern))
+    err =>
+      return jsonrpc_result(
+        id,
+        mcp_tool_err(format_datalog_error(err), is_modern),
+      )
   }
   let (summary, base_structured) = collect_verdict_from_engine(
     eval_eng,
@@ -127,12 +143,181 @@ async fn handle_scan_workspace_call(
   let eval_us = round2(@bench.monotonic_clock_end(t0))
   let structured = attach_field(
     attach_field(
-      attach_field(base_structured, "workspace_dir", j_str(ws_dir)),
-      "collect_us",
-      Json::number(collect_us),
+      attach_field(
+        attach_field(
+          attach_field(
+            attach_field(
+              attach_field(base_structured, "workspace_dir", j_str(ws_dir)),
+              "collect_us",
+              Json::number(prep.collect_us),
+            ),
+            "eval_us",
+            Json::number(eval_us),
+          ),
+          "snapshot_rev",
+          j_int64(prep.snapshot_rev),
+        ),
+        "snapshot_cache_hit",
+        j_bool(prep.snapshot_cache_hit),
+      ),
+      "assurance_level",
+      j_str(assurance_level),
     ),
-    "eval_us",
-    Json::number(eval_us),
+    "toctou_protected",
+    j_bool(false),
+  )
+  sess.last_checked_engine = Some(eval_eng)
+  sess.last_verdict = Some(structured)
+  jsonrpc_result(id, mcp_tool_ok(summary, structured, is_modern))
+}
+
+///|
+async fn handle_audit_diff_call(
+  pool : SessionPool,
+  id : Json,
+  args : Map[String, Json],
+  is_modern : Bool,
+) -> Json {
+  let ws_dir = match j_get_str(args, "workspace_dir") {
+    Some(w) => w
+    None =>
+      return jsonrpc_result(
+        id,
+        mcp_tool_err("audit_diff requires string 'workspace_dir'", is_modern),
+      )
+  }
+  let changed_paths_opt : Array[String]? = match args.get("changed_paths") {
+    None => None
+    Some(Null) => None
+    Some(Array(arr)) => {
+      let out : Array[String] = []
+      for item in arr {
+        match item {
+          String(s) => out.push(s)
+          _ =>
+            return jsonrpc_result(
+              id,
+              mcp_tool_err(
+                "audit_diff 'changed_paths' must be an array of strings",
+                is_modern,
+              ),
+            )
+        }
+      }
+      Some(out)
+    }
+    Some(_) =>
+      return jsonrpc_result(
+        id,
+        mcp_tool_err(
+          "audit_diff 'changed_paths' must be an array of strings",
+          is_modern,
+        ),
+      )
+  }
+  let git_dir_opt : String? = match args.get("git_dir") {
+    None => None
+    Some(Null) => None
+    Some(String(s)) => Some(s)
+    Some(_) =>
+      return jsonrpc_result(
+        id,
+        mcp_tool_err("audit_diff 'git_dir' must be a string", is_modern),
+      )
+  }
+  let include_ignored = j_get_bool(args, "include_ignored").unwrap_or(true)
+  let deny_only = j_get_bool(args, "deny_only").unwrap_or(true)
+  let assurance_level = assurance_level_for_context(
+    j_get_str(args, "enforcement_context"),
+  )
+  let sess_name = normalize_session_name(args)
+
+  // Validate workspace & prepare facts BEFORE mutating or overwriting any existing session
+  let prep = match
+    prepare_audit_diff_engine(
+      pool.snapshot_cache,
+      ws_dir,
+      changed_paths_opt,
+      git_dir_opt,
+      include_ignored~,
+      deny_only~,
+    ) {
+    Ok(p) => p
+    Err(msg) => return jsonrpc_result(id, mcp_tool_err(msg, is_modern))
+  }
+
+  let sess = match
+    ensure_workspace_guard_session(pool, sess_name, deny_only, true) {
+    Ok(s) => s
+    Err(m) => return jsonrpc_result(id, mcp_tool_err(m, is_modern))
+  }
+
+  sess.live_engine = prep.staged_engine
+  sess.last_checked_engine = None
+  sess.last_verdict = None
+
+  let t0 = @bench.monotonic_clock_start()
+  let eval_eng = prep.staged_engine.fork() catch {
+    err =>
+      return jsonrpc_result(
+        id,
+        mcp_tool_err(format_datalog_error(err), is_modern),
+      )
+  }
+  let _ = eval_eng.run() catch {
+    err =>
+      return jsonrpc_result(
+        id,
+        mcp_tool_err(format_datalog_error(err), is_modern),
+      )
+  }
+  let (summary, base_structured) = collect_verdict_from_engine(
+    eval_eng,
+    sess,
+    [],
+    true,
+  ) catch {
+    ToolError(m) => return jsonrpc_result(id, mcp_tool_err(m, is_modern))
+  }
+  let eval_us = round2(@bench.monotonic_clock_end(t0))
+
+  let capped_paths : Array[Json] = []
+  for i = 0; i < prep.changed_paths.length() && i < MaxAuditPathsInOutput; i = i + 1 {
+    capped_paths.push(j_str(prep.changed_paths[i]))
+  }
+
+  let structured = attach_field(
+    attach_field(
+      attach_field(
+        attach_field(
+          attach_field(
+            attach_field(
+              attach_field(
+                attach_field(
+                  attach_field(base_structured, "workspace_dir", j_str(ws_dir)),
+                  "changed_count",
+                  j_int(prep.changed_paths.length()),
+                ),
+                "changed_paths",
+                j_arr(capped_paths),
+              ),
+              "collect_us",
+              Json::number(prep.collect_us),
+            ),
+            "eval_us",
+            Json::number(eval_us),
+          ),
+          "snapshot_rev",
+          j_int64(prep.snapshot_rev),
+        ),
+        "snapshot_cache_hit",
+        j_bool(prep.snapshot_cache_hit),
+      ),
+      "assurance_level",
+      j_str(assurance_level),
+    ),
+    "toctou_protected",
+    j_bool(false),
   )
   sess.last_checked_engine = Some(eval_eng)
   sess.last_verdict = Some(structured)
@@ -285,6 +470,12 @@ async fn serve_stdio_loop() -> Unit {
             let is_modern = request_is_modern(msg)
             let args = j_get_obj(params, "arguments").unwrap_or(Map([]))
             Some(handle_scan_workspace_call(pool, id, args, is_modern))
+          }
+          (Some(id), Some("tools/call"), Some(params)) if j_get_str(params, "name") ==
+            Some("audit_diff") => {
+            let is_modern = request_is_modern(msg)
+            let args = j_get_obj(params, "arguments").unwrap_or(Map([]))
+            Some(handle_audit_diff_call(pool, id, args, is_modern))
           }
           (Some(id), Some("resources/read"), params_opt) => {
             let is_modern = request_is_modern(msg)
