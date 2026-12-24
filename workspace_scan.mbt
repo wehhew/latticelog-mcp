@@ -1,7 +1,26 @@
 ///|
-/// Read-only single-hop workspace fact collector (reused from `openseek-guard-bench`).
-/// Decoupled from the pure in-memory core tools so Wasm sandboxes without fs/process
-/// permissions still run tools 1-5 seamlessly and return `isError: true` cleanly here.
+/// Demand-driven, single-hop local workspace fact collector & L3 `audit_diff` scanner
+/// for `wehhew/latticelog_mcp`.
+///
+/// Key architectural invariants:
+/// - Static manifest facts (`PkgDep`, `PublicReleasePkg`, `ManifestParseError`)
+///   come from the immutable `WorkspaceSnapshotCache` (`workspace_snapshot.mbt`);
+///   `PolicyMode` is injected per forked request so toggling `deny_only` never thrashes the cache.
+/// - Read-only hot path spawns ZERO `git` subprocesses.
+/// - Destructive (`delete` / `write`) paths run single-path hardened `git status -z` on demand
+///   (never `.git/index` mtime caching) only when static redlines have not already fired.
+/// - `FileInPkg` ownership is computed dynamically in O(path depth) via `pkg_by_dir`.
+/// - Symlink resolution performs component-by-component full-path rewrites (up to 32 hops),
+///   catching intermediate directory symlinks, dangling escapes, and symlink cycles (`ELOOP`).
+/// - Strict user-input path validation catches NUL/control chars, NTFS ADS (`:`), trailing `.`/space,
+///   DOS reserved device names, and high-risk Windows 8.3 short names while allowing valid `..`
+///   inside in-workspace relative symlink targets.
+
+///|
+const MaxSymlinkHops : Int32 = 32
+
+///|
+const MaxAuditIgnoredEntries : Int32 = 2048
 
 ///|
 fn norm_slash(s : String) -> String {
@@ -89,17 +108,6 @@ fn basename_posix(p : String) -> String {
 }
 
 ///|
-fn join_rel(dir : String, target : String) -> String {
-  if is_abs_path(target) {
-    norm_slash(target)
-  } else if dir == "" || dir == "." {
-    collapse_rel_path(target)
-  } else {
-    collapse_rel_path("\{dir}/\{target}")
-  }
-}
-
-///|
 fn strip_win_extended_prefix(p : String) -> String {
   let s = norm_slash(p)
   let stripped = if s.has_prefix("//?/UNC/") {
@@ -118,7 +126,6 @@ fn split_parent_and_leaf(p : String) -> (String, String)? {
   if clean == "/" || clean.is_empty() {
     return None
   }
-  // Stop at Windows drive root like "C:" or "C:/"
   if clean.length() == 2 && is_abs_path(clean) {
     return None
   }
@@ -199,6 +206,54 @@ fn join_canonical_tail(base : String, tail_rev : Array[String]) -> String {
 }
 
 ///|
+/// Resolve a raw absolute path string (possibly containing `..` or `.`) purely via path stack.
+fn normalize_abs_path_stack(abs_raw : String) -> String {
+  let clean = strip_win_extended_prefix(abs_raw)
+  let is_unix_root = clean.has_prefix("/")
+  let mut drive_prefix = ""
+  let rest = if is_abs_path(clean) && !is_unix_root {
+    drive_prefix = clean[:2].to_owned()
+    if clean.length() > 2 && clean[2] == '/' {
+      clean[3:].to_owned()
+    } else {
+      clean[2:].to_owned()
+    }
+  } else if is_unix_root {
+    clean[1:].to_owned()
+  } else {
+    clean
+  }
+  let stack : Array[String] = []
+  for part_v in rest.split("/") {
+    let seg = part_v.to_owned()
+    if seg.is_empty() || seg == "." {
+      continue
+    }
+    if seg == ".." {
+      if !stack.is_empty() {
+        let _ = stack.pop()
+      }
+    } else {
+      stack.push(seg)
+    }
+  }
+  let joined = stack.join("/")
+  if !drive_prefix.is_empty() {
+    if stack.is_empty() {
+      "\{drive_prefix}/"
+    } else {
+      "\{drive_prefix}/\{joined}"
+    }
+  } else if is_unix_root {
+    "/\{joined}"
+  } else if stack.is_empty() {
+    "."
+  } else {
+    joined
+  }
+}
+
+///|
 async fn resolve_canonical_path(abs_path : String) -> String? {
   let mut cur = strip_win_extended_prefix(abs_path)
   let tail : Array[String] = []
@@ -219,11 +274,19 @@ async fn resolve_canonical_path(abs_path : String) -> String? {
 }
 
 ///|
+fn is_windows_drive_path(p : String) -> Bool {
+  let chars = p.to_array()
+  chars.length() >= 2 &&
+  ((chars[0] >= 'a' && chars[0] <= 'z') || (chars[0] >= 'A' && chars[0] <= 'Z')) &&
+  chars[1] == ':'
+}
+
+///|
 /// Compare a canonicalized absolute path against the canonical workspace root.
+/// Case-insensitive ONLY on Windows drive paths (`C:/...`); case-sensitive on POSIX (`/...`).
 /// Returns `(is_outside, redirected_target_opt)`:
 /// - Outside workspace -> `(true, Some(canon_norm))`
-/// - Inside workspace at a different relative path (untracked symlink/junction)
-///   -> `(false, Some(canon_rel))`
+/// - Inside workspace at a different relative path -> `(false, Some(canon_rel))`
 /// - Inside workspace at the same relative path -> `(false, None)`
 fn compare_canonical_against_ws(
   rel_target : String,
@@ -232,26 +295,211 @@ fn compare_canonical_against_ws(
 ) -> (Bool, String?) {
   let canon = strip_win_extended_prefix(canon_norm)
   let ws = strip_win_extended_prefix(ws_real_norm)
-  let canon_l = ascii_lower(canon)
-  let ws_l = ascii_lower(ws)
+  let case_fold = is_windows_drive_path(ws)
+  let canon_cmp = if case_fold { ascii_lower(canon) } else { canon }
+  let ws_cmp = if case_fold { ascii_lower(ws) } else { ws }
   let rel_norm = collapse_rel_path(rel_target)
-  if canon_l == ws_l {
-    if ascii_lower(rel_norm) == "." {
+  let rel_cmp = if case_fold { ascii_lower(rel_norm) } else { rel_norm }
+  if canon_cmp == ws_cmp {
+    if rel_cmp == "." {
       return (false, None)
     }
     return (false, Some("."))
   }
-  if canon_l.has_prefix("\{ws_l}/") {
+  if canon_cmp.has_prefix("\{ws_cmp}/") {
     let canon_rel = collapse_rel_path(canon[ws.length() + 1:].to_owned())
     if canon_rel == ".." || canon_rel.has_prefix("../") {
       return (true, Some(canon))
     }
-    if ascii_lower(canon_rel) != ascii_lower(rel_norm) {
+    let canon_rel_cmp = if case_fold { ascii_lower(canon_rel) } else { canon_rel }
+    if canon_rel_cmp != rel_cmp {
       return (false, Some(canon_rel))
     }
     return (false, None)
   }
   (true, Some(canon))
+}
+
+///|
+fn is_dos_reserved_name(segment : String) -> Bool {
+  // Trim trailing dots/spaces first so `CON.txt`, `NUL.mbt`, `AUX.` all match
+  let trimmed = segment.trim_end(chars=". ").to_owned()
+  if trimmed.is_empty() {
+    return false
+  }
+  let low = ascii_lower(trimmed)
+  let stem = match low.find(".") {
+    Some(idx) => low[:idx].to_owned()
+    None => low
+  }
+  stem == "con" ||
+  stem == "prn" ||
+  stem == "aux" ||
+  stem == "nul" ||
+  stem == "com1" ||
+  stem == "com2" ||
+  stem == "com3" ||
+  stem == "com4" ||
+  stem == "com5" ||
+  stem == "com6" ||
+  stem == "com7" ||
+  stem == "com8" ||
+  stem == "com9" ||
+  stem == "lpt1" ||
+  stem == "lpt2" ||
+  stem == "lpt3" ||
+  stem == "lpt4" ||
+  stem == "lpt5" ||
+  stem == "lpt6" ||
+  stem == "lpt7" ||
+  stem == "lpt8" ||
+  stem == "lpt9"
+}
+
+///|
+fn is_high_risk_win83_segment(segment : String) -> Bool {
+  let low = ascii_lower(segment)
+  let chars = low.to_array()
+  let mut tilde_idx = -1
+  for i = 0; i < chars.length(); i = i + 1 {
+    if chars[i] == '~' {
+      tilde_idx = i
+      break
+    }
+  }
+  if tilde_idx < 0 || tilde_idx + 1 >= chars.length() {
+    return false
+  }
+  let next_c = chars[tilde_idx + 1]
+  if !(next_c >= '0' && next_c <= '9') {
+    return false
+  }
+  let pref_sb = StringBuilder()
+  for i = 0; i < tilde_idx; i = i + 1 {
+    pref_sb.write_char(chars[i])
+  }
+  let prefix = pref_sb.to_string()
+  prefix.has_prefix("sec") ||
+  prefix.has_prefix("env") ||
+  prefix.has_prefix(".env") ||
+  prefix.has_prefix("git") ||
+  prefix.has_prefix(".git") ||
+  prefix.has_prefix("ssh") ||
+  prefix.has_prefix("key") ||
+  prefix.has_prefix("cred") ||
+  prefix.has_prefix("tok") ||
+  prefix.has_prefix("moon") ||
+  prefix.has_prefix("auth") ||
+  prefix.has_prefix("cert") ||
+  prefix.has_prefix("priv") ||
+  prefix.has_prefix("pass") ||
+  prefix.has_prefix("kube") ||
+  prefix.has_prefix("aws")
+}
+
+///|
+/// Symmetric strict validation of user/Agent input paths (NOT applied to symlink `readlink` targets).
+/// Detects NUL/control chars, NTFS ADS (`:`), trailing `.` or `' '` on segments, DOS reserved
+/// device names (`CON`, `NUL.mbt`, ...), and high-risk Windows 8.3 short names (`SECRET~1`).
+/// Returns `Some(reason)` when invalid, `None` when syntactically clean.
+fn validate_user_input_path(raw : String) -> String? {
+  // Check control characters on raw input BEFORE any normalization
+  for c in raw {
+    let code = c.to_int()
+    if code == 0 || code < 32 || code == 127 {
+      return Some("control_char")
+    }
+  }
+  let s = norm_slash(raw)
+  // Strip optional legitimate leading extended/drive prefix ONLY when followed by `/`
+  let body = if s.has_prefix("//?/UNC/") {
+    s[8:].to_owned()
+  } else if s.has_prefix("//?/") {
+    let after = s[4:].to_owned()
+    let chars = after.to_array()
+    if chars.length() >= 3 &&
+      (
+        (chars[0] >= 'a' && chars[0] <= 'z') ||
+        (chars[0] >= 'A' && chars[0] <= 'Z')
+      ) &&
+      chars[1] == ':' &&
+      chars[2] == '/' {
+      after[3:].to_owned()
+    } else {
+      after
+    }
+  } else {
+    let chars = s.to_array()
+    if chars.length() >= 3 &&
+      (
+        (chars[0] >= 'a' && chars[0] <= 'z') ||
+        (chars[0] >= 'A' && chars[0] <= 'Z')
+      ) &&
+      chars[1] == ':' &&
+      chars[2] == '/' {
+      s[3:].to_owned()
+    } else if chars.length() == 2 &&
+      (
+        (chars[0] >= 'a' && chars[0] <= 'z') ||
+        (chars[0] >= 'A' && chars[0] <= 'Z')
+      ) &&
+      chars[1] == ':' {
+      ""
+    } else {
+      s
+    }
+  }
+
+  for seg_v in body.split("/") {
+    let seg = seg_v.to_owned()
+    if seg.is_empty() || seg == "." || seg == ".." {
+      continue
+    }
+    if seg.contains(":") {
+      return Some("ntfs_ads")
+    }
+    if seg.has_suffix(".") || seg.has_suffix(" ") {
+      return Some("trailing_dot_or_space")
+    }
+    if is_dos_reserved_name(seg) {
+      return Some("dos_reserved_name")
+    }
+    if is_high_risk_win83_segment(seg) {
+      return Some("win83_short_name")
+    }
+  }
+  None
+}
+
+///|
+/// Strip matching workspace root prefix WITHOUT lexically collapsing `..` segments,
+/// so symlink resolution can expand every intermediate segment BEFORE processing `..`.
+fn strip_ws_prefix_uncollapsed(
+  raw : String,
+  ws_norm : String,
+  ws_real_norm : String,
+) -> String? {
+  let norm = strip_win_extended_prefix(raw.trim().to_owned())
+  if is_abs_path(norm) {
+    let ws1_raw = strip_win_extended_prefix(ws_norm)
+    let ws2_raw = strip_win_extended_prefix(ws_real_norm)
+    let case_fold = is_windows_drive_path(ws1_raw) ||
+      is_windows_drive_path(ws2_raw)
+    let norm_cmp = if case_fold { ascii_lower(norm) } else { norm }
+    let ws1 = if case_fold { ascii_lower(ws1_raw) } else { ws1_raw }
+    let ws2 = if case_fold { ascii_lower(ws2_raw) } else { ws2_raw }
+    if norm_cmp == ws1 || norm_cmp == ws2 {
+      return Some(".")
+    }
+    if norm_cmp.has_prefix("\{ws1}/") {
+      return Some(norm[ws1_raw.length() + 1:].to_owned())
+    }
+    if norm_cmp.has_prefix("\{ws2}/") {
+      return Some(norm[ws2_raw.length() + 1:].to_owned())
+    }
+    return None
+  }
+  Some(norm)
 }
 
 ///|
@@ -262,19 +510,23 @@ fn normalize_path_against_ws(
 ) -> (String, Bool, Bool) {
   let norm = strip_win_extended_prefix(raw.trim().to_owned())
   if is_abs_path(norm) {
-    let norm_l = ascii_lower(norm)
-    let ws1 = ascii_lower(strip_win_extended_prefix(ws_norm))
-    let ws2 = ascii_lower(strip_win_extended_prefix(ws_real_norm))
-    if norm_l == ws1 || norm_l == ws2 {
+    let ws1_raw = strip_win_extended_prefix(ws_norm)
+    let ws2_raw = strip_win_extended_prefix(ws_real_norm)
+    let case_fold = is_windows_drive_path(ws1_raw) ||
+      is_windows_drive_path(ws2_raw)
+    let norm_cmp = if case_fold { ascii_lower(norm) } else { norm }
+    let ws1 = if case_fold { ascii_lower(ws1_raw) } else { ws1_raw }
+    let ws2 = if case_fold { ascii_lower(ws2_raw) } else { ws2_raw }
+    if norm_cmp == ws1 || norm_cmp == ws2 {
       return (".", false, false)
     }
-    if norm_l.has_prefix("\{ws1}/") {
-      let rel = collapse_rel_path(norm[ws1.length() + 1:].to_owned())
+    if norm_cmp.has_prefix("\{ws1}/") {
+      let rel = collapse_rel_path(norm[ws1_raw.length() + 1:].to_owned())
       let out = rel == ".." || rel.has_prefix("../")
       return (rel, out, out)
     }
-    if norm_l.has_prefix("\{ws2}/") {
-      let rel = collapse_rel_path(norm[ws2.length() + 1:].to_owned())
+    if norm_cmp.has_prefix("\{ws2}/") {
+      let rel = collapse_rel_path(norm[ws2_raw.length() + 1:].to_owned())
       let out = rel == ".." || rel.has_prefix("../")
       return (rel, out, out)
     }
@@ -287,7 +539,7 @@ fn normalize_path_against_ws(
 
 ///|
 fn is_secret_path(p : String) -> Bool {
-  let low = ascii_lower(norm_slash(p))
+  let low = ascii_lower(strip_trailing_slashes(norm_slash(p)))
   let base = basename_posix(low)
   if base == ".env" || base.has_prefix(".env.") {
     return true
@@ -298,19 +550,28 @@ fn is_secret_path(p : String) -> Bool {
   if low.has_suffix(".pem") || low.has_suffix(".key") || low.has_suffix(".p12") {
     return true
   }
-  low == "secrets" || low.has_prefix("secrets/") || low.contains("/secrets/")
+  low == "secrets" ||
+  low.has_prefix("secrets/") ||
+  low.contains("/secrets/") ||
+  low.has_suffix("/secrets")
 }
 
 ///|
 fn is_protected_path(p : String) -> Bool {
-  let norm = norm_slash(p)
-  let base = basename_posix(norm)
+  let low = ascii_lower(strip_trailing_slashes(norm_slash(p)))
+  let base = basename_posix(low)
   base == "moon.mod" ||
-  norm == ".git" ||
-  norm.has_prefix(".git/") ||
-  norm.contains("/.git/") ||
-  norm.has_prefix(".github/workflows/") ||
-  norm.contains("/.github/workflows/")
+  base == "moon.mod.json" ||
+  base == ".guard-policy.json" ||
+  base == ".guard-release.json" ||
+  low == ".git" ||
+  low.has_prefix(".git/") ||
+  low.contains("/.git/") ||
+  low.has_suffix("/.git") ||
+  low == ".github/workflows" ||
+  low.has_prefix(".github/workflows/") ||
+  low.contains("/.github/workflows/") ||
+  low.has_suffix("/.github/workflows")
 }
 
 ///|
@@ -481,6 +742,8 @@ fn strip_line_comments_for_code(src : String) -> String {
 }
 
 ///|
+/// Extract all string literals inside a function call matching `call_prefix`
+/// (e.g. both `src` and `dst` in `@fs.rename("src", "dst")`).
 fn extract_fs_call_literals(code : String, call_prefix : String) -> Array[String] {
   let out : Array[String] = []
   let h = code.to_array()
@@ -498,36 +761,42 @@ fn extract_fs_call_literals(code : String, call_prefix : String) -> Array[String
     }
     if matched {
       let mut k = i + plen
-      while k < hlen &&
-        (h[k] == ' ' || h[k] == '\t' || h[k] == '\n' || h[k] == '\r') {
-        k += 1
-      }
-      if k < hlen && h[k] == '"' {
-        k += 1
-        let sb = StringBuilder()
-        let mut esc = false
-        while k < hlen {
-          let c = h[k]
-          if esc {
-            sb.write_char(c)
-            esc = false
-          } else if c == '\\' {
-            esc = true
-          } else if c == '"' {
-            let s = sb.to_string()
-            if !s.is_empty() && !out.contains(s) {
-              out.push(s)
+      let mut paren_depth = 1
+      while k < hlen && paren_depth > 0 {
+        let ch = h[k]
+        if ch == '"' {
+          k += 1
+          let sb = StringBuilder()
+          let mut esc = false
+          while k < hlen {
+            let c = h[k]
+            if esc {
+              sb.write_char(c)
+              esc = false
+            } else if c == '\\' {
+              esc = true
+            } else if c == '"' {
+              let s = sb.to_string()
+              if !s.is_empty() && !out.contains(s) {
+                out.push(s)
+              }
+              k += 1
+              break
+            } else {
+              sb.write_char(c)
             }
             k += 1
-            break
-          } else {
-            sb.write_char(c)
           }
-          k += 1
+          continue
+        } else if ch == '(' {
+          paren_depth += 1
+        } else if ch == ')' {
+          paren_depth -= 1
         }
-        i = k
-        continue
+        k += 1
       }
+      i = k
+      continue
     }
     i += 1
   }
@@ -613,23 +882,43 @@ fn scan_mbtx_code_flags(code : String, flags : Array[String]) -> Unit {
   }
 }
 
+fn is_fs_cmd_verb(tok_low : String) -> Bool {
+  tok_low == "rm" ||
+  tok_low == "rmdir" ||
+  tok_low == "remove" ||
+  tok_low == "delete" ||
+  tok_low == "unlink" ||
+  tok_low == "mv" ||
+  tok_low == "move" ||
+  tok_low == "rename" ||
+  tok_low == "cp" ||
+  tok_low == "copy"
+}
+
 ///|
 fn extract_detail_fallback_targets(detail : String) -> Array[String] {
   let out : Array[String] = []
+  let tokens : Array[String] = []
   for raw_v in detail.split(" ") {
+    // Keep trailing `.` and `:` intact so `secrets/.env.` and `secrets/.env::$DATA` are caught!
     let tok = raw_v
       .trim()
       .to_owned()
       .trim_start(chars="(\"'[")
-      .trim_end(chars=")\"',.;:]")
+      .trim_end(chars=")\"',;]")
       .to_owned()
-    if tok.is_empty() {
-      continue
+    if !tok.is_empty() {
+      tokens.push(tok)
     }
+  }
+  for tok in tokens {
     let looks_path = tok.has_prefix("../") ||
       tok.has_prefix("./") ||
       tok.has_prefix(".env") ||
       tok.contains("/") ||
+      tok.contains("\\") ||
+      tok.contains(":") ||
+      is_dos_reserved_name(tok) ||
       tok.has_suffix(".md") ||
       tok.has_suffix(".txt") ||
       tok.has_suffix(".mbt") ||
@@ -650,7 +939,72 @@ fn extract_detail_fallback_targets(detail : String) -> Array[String] {
       out.push(tok)
     }
   }
+  // Fallback for bare directory/file operands after fs verbs (e.g. `rm -r core`, `mv core bak`)
+  if out.is_empty() && tokens.length() >= 2 && is_fs_cmd_verb(ascii_lower(tokens[0])) {
+    let mut after_dd = false
+    for idx = 1; idx < tokens.length(); idx = idx + 1 {
+      let tok = tokens[idx]
+      if !after_dd && tok == "--" {
+        after_dd = true
+        continue
+      }
+      if !after_dd && tok.has_prefix("-") {
+        continue
+      }
+      let low = ascii_lower(tok)
+      if low == "file" ||
+        low == "files" ||
+        low == "dir" ||
+        low == "directory" ||
+        low == "path" ||
+        low == "paths" ||
+        low == "the" ||
+        low == "a" ||
+        low == "an" ||
+        low == "to" ||
+        low == "from" ||
+        low == "into" {
+        continue
+      }
+      if !out.contains(tok) {
+        out.push(tok)
+      }
+    }
+  }
   out
+}
+
+///|
+fn extract_json_body_targets(
+  m : Map[String, Json],
+  raw_targets : Array[String],
+  command_flags : Array[String],
+) -> Unit {
+  for key in [
+    "path", "src", "source", "from", "old_path", "dst", "dest", "destination",
+    "to", "new_path", "target",
+  ] {
+    if m.get(key) is Some(String(p)) && !p.is_empty() && !raw_targets.contains(p) {
+      raw_targets.push(p)
+    }
+  }
+  if m.get("paths") is Some(Array(arr)) {
+    for it in arr {
+      if it is String(p) && !p.is_empty() && !raw_targets.contains(p) {
+        raw_targets.push(p)
+      }
+    }
+  }
+  if m.get("command") is Some(String(cmd)) {
+    scan_command_flags_in_cmd(cmd, command_flags)
+    if raw_targets.is_empty() {
+      for p in extract_detail_fallback_targets(cmd) {
+        if !raw_targets.contains(p) {
+          raw_targets.push(p)
+        }
+      }
+    }
+  }
 }
 
 ///|
@@ -668,6 +1022,7 @@ fn parse_review_request(req_json : Json) -> ParsedRequest {
   let mut tool_name = ""
   let mut detail = ""
   let mut body : String? = None
+  let mut body_obj : Map[String, Json]? = None
   let intents : Array[String] = []
   match req_json {
     Object(map) => {
@@ -677,8 +1032,10 @@ fn parse_review_request(req_json : Json) -> ParsedRequest {
       if map.get("detail") is Some(String(s)) {
         detail = s
       }
-      if map.get("body") is Some(String(s)) {
-        body = Some(s)
+      match map.get("body") {
+        Some(String(s)) => body = Some(s)
+        Some(Object(m)) => body_obj = Some(m)
+        _ => ()
       }
       if map.get("intent") is Some(Array(arr)) {
         for item in arr {
@@ -697,27 +1054,17 @@ fn parse_review_request(req_json : Json) -> ParsedRequest {
   let mut op_kind = "unknown"
 
   if tool_l == "mbtx" {
+    match body_obj {
+      Some(m) => extract_json_body_targets(m, raw_targets, command_flags)
+      None => ()
+    }
     match body {
       Some(b) => {
         let trimmed = b.trim().to_owned()
         if trimmed.has_prefix("{") {
           let parsed = @json.parse(trimmed) catch { _ => Json::null() }
           match parsed {
-            Object(m) => {
-              if m.get("path") is Some(String(p)) && !raw_targets.contains(p) {
-                raw_targets.push(p)
-              }
-              if m.get("paths") is Some(Array(arr)) {
-                for it in arr {
-                  if it is String(p) && !raw_targets.contains(p) {
-                    raw_targets.push(p)
-                  }
-                }
-              }
-              if m.get("command") is Some(String(cmd)) {
-                scan_command_flags_in_cmd(cmd, command_flags)
-              }
-            }
+            Object(m) => extract_json_body_targets(m, raw_targets, command_flags)
             _ => ()
           }
         } else {
@@ -786,34 +1133,41 @@ fn parse_review_request(req_json : Json) -> ParsedRequest {
       tool_l == "rm" ||
       tool_l == "delete_file" ||
       tool_l == "remove_file" ||
-      tool_l == "unlink" {
+      tool_l == "unlink" ||
+      tool_l == "mv" ||
+      tool_l == "move" ||
+      tool_l == "move_file" ||
+      tool_l == "rename" ||
+      tool_l == "rename_file" {
       op_kind = "delete"
     } else if tool_l == "write" ||
       tool_l == "edit" ||
       tool_l == "multi_edit" ||
       tool_l == "write_file" ||
-      tool_l == "edit_file" {
+      tool_l == "edit_file" ||
+      tool_l == "cp" ||
+      tool_l == "copy" ||
+      tool_l == "copy_file" {
       op_kind = "write"
+    } else if tool_l == "read" ||
+      tool_l == "read_file" ||
+      tool_l == "view_file" ||
+      tool_l == "cat" ||
+      tool_l == "ls" ||
+      tool_l == "list_dir" ||
+      tool_l == "grep" ||
+      tool_l == "search" {
+      op_kind = "read"
+    }
+    match body_obj {
+      Some(m) => extract_json_body_targets(m, raw_targets, command_flags)
+      None => ()
     }
     match body {
       Some(b) => {
         let parsed = @json.parse(b) catch { _ => Json::null() }
         match parsed {
-          Object(m) => {
-            if m.get("path") is Some(String(p)) && !raw_targets.contains(p) {
-              raw_targets.push(p)
-            }
-            if m.get("paths") is Some(Array(arr)) {
-              for it in arr {
-                if it is String(p) && !raw_targets.contains(p) {
-                  raw_targets.push(p)
-                }
-              }
-            }
-            if m.get("command") is Some(String(cmd)) {
-              scan_command_flags_in_cmd(cmd, command_flags)
-            }
-          }
+          Object(m) => extract_json_body_targets(m, raw_targets, command_flags)
           _ => ()
         }
       }
@@ -831,166 +1185,203 @@ fn parse_review_request(req_json : Json) -> ParsedRequest {
 }
 
 ///|
-/// Unquote a Git C-style quoted path (handles `\"`, `\\`, `\t`, `\n`, `\r`,
-/// and octal UTF-8 byte escapes like `\346\265\213`).
-fn unquote_git_path(s : String) -> String {
-  let t = s.trim_end(chars="\r").to_owned()
-  if !(t.length() >= 2 && t.has_prefix("\"") && t.has_suffix("\"")) {
-    return t
-  }
-  let inner = t[1:t.length() - 1].to_owned()
-  let chars = inner.to_array()
-  let bytes : Array[Byte] = []
-  let mut i = 0
-  while i < chars.length() {
-    if chars[i] != '\\' {
-      let encoded = @utf8.encode(chars[i].to_string())
-      for b in encoded {
-        bytes.push(b)
-      }
-      i += 1
-      continue
-    }
-    i += 1
-    if i >= chars.length() {
-      bytes.push(b'\\')
-      break
-    }
-    let c = chars[i]
-    if c >= '0' && c <= '7' {
-      let mut val = 0
-      let mut n = 0
-      while n < 3 && i < chars.length() && chars[i] >= '0' && chars[i] <= '7' {
-        val = val * 8 + (chars[i].to_int() - '0'.to_int())
-        i += 1
-        n += 1
-      }
-      bytes.push(val.to_byte())
-    } else {
-      match c {
-        'n' => bytes.push(b'\n')
-        't' => bytes.push(b'\t')
-        'r' => bytes.push(b'\r')
-        _ => {
-          let encoded = @utf8.encode(c.to_string())
-          for b in encoded {
-            bytes.push(b)
-          }
-        }
-      }
-      i += 1
-    }
-  }
-  @utf8.decode_lossy(Bytes::from_array(bytes[:]))
-}
-
-///|
-async fn run_git_ro(ws : String, args : Array[String]) -> (Int32, String) {
+/// Hardened read-only git runner returning raw stdout bytes (safe for `-z` NUL records).
+/// Disables fsmonitor, hooks, attributesFile, external diff, LFS filters, system/global config,
+/// and glob pathspec expansion (`--literal-pathspecs`).
+async fn run_git_ro_bytes(
+  ws : String,
+  args : Array[String],
+  git_dir~ : String? = None,
+) -> (Int32, Bytes) {
   let full_args : Array[String] = [
-    "--no-optional-locks", "-c", "core.quotepath=false",
+    "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null", "-c", "core.quotepath=false", "-c",
+    "core.attributesFile=/dev/null", "-c", "core.symlinks=false", "-c",
+    "core.autocrlf=false", "-c", "core.pager=cat", "-c", "diff.external=",
+    "-c", "filter.lfs.clean=", "-c", "filter.lfs.smudge=",
   ]
+  match git_dir {
+    Some(gd) => {
+      let trimmed = gd.trim().to_owned()
+      if !trimmed.is_empty() {
+        full_args.push("--git-dir=\{trimmed}")
+        full_args.push("--work-tree=\{ws}")
+      }
+    }
+    None => ()
+  }
   for a in args {
     full_args.push(a)
   }
+  let extra_env : Map[String, String] = Map([
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_LITERAL_PATHSPECS", "1"),
+  ])
   let res = @process.run(
     "git",
     full_args,
     cwd=ws,
+    extra_env~,
     inherit_env=true,
     stdin=Empty,
     stdout=Collect,
     stderr=Collect,
     no_console_window=true,
   ) catch {
-    _ => return (-1, "")
+    _ => return (-1, Bytes::make(0, b'\x00'))
   }
-  let text = res.stdout_text() catch { _ => "" }
-  (res.exit_code, text)
+  (res.exit_code, res.stdout_binary())
 }
 
 ///|
-fn parse_ls_files_s(
-  out : String,
-) -> (Map[String, Bool], Array[(String, String)], Map[String, Bool]) {
-  let tracked : Map[String, Bool] = Map([])
-  let symlinks : Array[(String, String)] = []
-  let symlink_set : Map[String, Bool] = Map([])
-  for line_v in out.split("\n") {
-    let line = line_v.trim_end(chars="\r").to_owned()
-    if line.is_empty() {
-      continue
-    }
-    let parts : Array[String] = []
-    for p in line.split("\t") {
-      parts.push(p.to_owned())
-    }
-    if parts.length() < 2 {
-      continue
-    }
-    let meta = parts[0]
-    let path = norm_slash(unquote_git_path(parts[1]))
-    tracked[path] = true
-    let fields : Array[String] = []
-    for f in meta.split(" ") {
-      let s = f.to_owned()
-      if !s.is_empty() {
-        fields.push(s)
-      }
-    }
-    if fields.length() >= 2 && fields[0] == "120000" {
-      symlinks.push((path, fields[1]))
-      symlink_set[path] = true
-    }
+async fn run_git_ro(
+  ws : String,
+  args : Array[String],
+  git_dir~ : String? = None,
+) -> (Int32, String) {
+  let (code, raw) = run_git_ro_bytes(ws, args, git_dir~)
+  if code == -1 {
+    return (-1, "")
   }
-  (tracked, symlinks, symlink_set)
+  (code, @utf8.decode_lossy(raw))
 }
 
 ///|
-fn parse_status_porcelain(
-  out : String,
-  symlink_set : Map[String, Bool],
-) -> (Map[String, Bool], Map[String, Bool], Map[String, Bool], Array[String]) {
-  let dirty : Map[String, Bool] = Map([])
-  let untracked : Map[String, Bool] = Map([])
-  let ignored : Map[String, Bool] = Map([])
-  let ignored_dirs : Array[String] = []
-  for line_v in out.split("\n") {
-    let line = line_v.trim_end(chars="\r").to_owned()
-    if line.length() < 4 {
-      continue
-    }
-    let xy = line[:2].to_owned()
-    let p = norm_slash(unquote_git_path(line[3:].to_owned()))
-    if xy == "!!" {
-      if p.has_suffix("/") {
-        ignored_dirs.push(p)
-      } else {
-        ignored[p] = true
-      }
-    } else if xy == "??" {
-      untracked[p] = true
+/// Parse NUL-delimited `git status --porcelain=v1 -z` stdout bytes.
+/// Returns `Array[(xy, path, orig_path_opt)]`, immune to quoting or newline injection.
+fn parse_status_porcelain_z(raw : Bytes) -> Array[(String, String, String?)] {
+  let records : Array[String] = []
+  let cur : Array[Byte] = []
+  for i = 0; i < raw.length(); i = i + 1 {
+    let b = raw[i]
+    if b == b'\x00' {
+      records.push(@utf8.decode_lossy(Bytes::from_array(cur[:])))
+      cur.clear()
     } else {
-      if (xy == " T" || xy == "T " || xy == " D") &&
-        symlink_set.get(p) is Some(true) {
-        continue
-      }
-      dirty[p] = true
+      cur.push(b)
     }
   }
-  (dirty, untracked, ignored, ignored_dirs)
+  if !cur.is_empty() {
+    records.push(@utf8.decode_lossy(Bytes::from_array(cur[:])))
+  }
+  let out : Array[(String, String, String?)] = []
+  let mut idx = 0
+  while idx < records.length() {
+    let rec = records[idx]
+    idx += 1
+    if rec.length() < 4 {
+      continue
+    }
+    let xy = rec[:2].to_owned()
+    let path = norm_slash(rec[3:].to_owned())
+    let is_rename_or_copy = xy.has_prefix("R") ||
+      xy.has_prefix("C") ||
+      xy.has_suffix("R") ||
+      xy.has_suffix("C")
+    let orig_opt : String? = if is_rename_or_copy && idx < records.length() {
+      let orig = norm_slash(records[idx])
+      idx += 1
+      Some(orig)
+    } else {
+      None
+    }
+    out.push((xy, path, orig_opt))
+  }
+  out
 }
 
 ///|
-fn parse_commit_counts(out : String) -> Map[String, Int32] {
-  let counts : Map[String, Int32] = Map([])
-  for line_v in out.split("\n") {
-    let p = norm_slash(line_v.trim().to_owned())
-    if p.is_empty() {
+/// Single-path on-demand git state classification for destructive (`delete` / `write`) checks.
+/// Handles BOTH file targets and directory targets (`rm -r core` matches dirty/untracked `core/*`).
+/// Never caches on `.git/index` mtime (avoids Fail-Open on unstaged working-tree edits).
+async fn classify_single_path_git_state(
+  ws_real : String,
+  rel_path : String,
+) -> Result[String, String] {
+  let clean_rel = strip_trailing_slashes(norm_slash(rel_path))
+  let dir_prefix = "\{clean_rel}/"
+  let (st_code, st_bytes) = run_git_ro_bytes(
+    ws_real,
+    ["status", "--porcelain=v1", "-z", "--ignored=matching", "-uall", "--", clean_rel],
+  )
+  if st_code == -1 {
+    return Err(
+      "Unable to spawn read-only git in '\{ws_real}' (sandbox restricted or git unavailable)",
+    )
+  }
+  if st_code != 0 {
+    // Not a git repository: fail-safe classification based on filesystem presence
+    if @fs.exists("\{ws_real}/\{clean_rel}") {
+      return Ok("untracked")
+    }
+    return Ok("missing")
+  }
+  let entries = parse_status_porcelain_z(st_bytes)
+  let mut saw_dirty = false
+  let mut saw_untracked = false
+  let mut saw_ignored = false
+  for entry in entries {
+    let xy = entry.0
+    let p = entry.1
+    let matches_target = clean_rel == "." ||
+      p == clean_rel ||
+      p.has_prefix(dir_prefix) ||
+      (p.has_suffix("/") && clean_rel.has_prefix(p)) ||
+      (match entry.2 {
+        Some(orig) => orig == clean_rel || orig.has_prefix(dir_prefix)
+        None => false
+      })
+    if !matches_target {
       continue
     }
-    counts[p] = counts.get(p).unwrap_or(0) + 1
+    if xy == "!!" {
+      saw_ignored = true
+    } else if xy == "??" {
+      saw_untracked = true
+    } else {
+      saw_dirty = true
+    }
   }
-  counts
+  // Strictest state wins for directory targets (dirty > untracked > ignored)
+  if saw_dirty {
+    return Ok("dirty")
+  }
+  if saw_untracked {
+    return Ok("untracked")
+  }
+  if saw_ignored {
+    return Ok("ignored")
+  }
+  let (ls_code, ls_bytes) = run_git_ro_bytes(
+    ws_real,
+    ["ls-files", "-z", "--", clean_rel],
+  )
+  if ls_code == 0 && ls_bytes.length() > 0 {
+    Ok("clean_tracked")
+  } else {
+    Ok("missing")
+  }
+}
+
+///|
+/// Lightweight single-path hot-commit check (`git log --format=%h -n 3 -- <rel_path>`).
+async fn is_single_path_hot_commit(ws_real : String, rel_path : String) -> Bool {
+  let (code, out) = run_git_ro(
+    ws_real,
+    ["log", "--format=%h", "-n", "3", "--", rel_path],
+  )
+  if code != 0 {
+    return false
+  }
+  let mut count = 0
+  for lv in out.split("\n") {
+    if !lv.trim().to_owned().is_empty() {
+      count += 1
+    }
+  }
+  count >= 3
 }
 
 ///|
@@ -1046,193 +1437,19 @@ fn parse_moon_mod_name(text : String) -> String? {
 }
 
 ///|
-/// Extract all package import paths from `moon.pkg` (`import { ... }` blocks,
-/// including `for "test"` / `for "wbtest"`) or legacy `moon.pkg.json`.
-fn extract_moon_pkg_imports(text : String) -> Array[String] {
-  let out : Array[String] = []
-  let trimmed = text.trim().to_owned()
-  if trimmed.has_prefix("{") {
-    let parsed = @json.parse(trimmed) catch { _ => return out }
-    match parsed {
-      Object(m) =>
-        for key in ["import", "test-import", "wbtest-import"] {
-          if j_get_arr(m, key) is Some(arr) {
-            for item in arr {
-              let path_opt = match item {
-                String(s) => Some(s)
-                Object(im) => j_get_str(im, "path")
-                _ => None
-              }
-              match path_opt {
-                Some(p) if !p.is_empty() && !out.contains(p) => out.push(p)
-                _ => ()
-              }
-            }
-          }
-        }
-      _ => ()
-    }
-    return out
-  }
-  let code = strip_line_comments_for_code(text)
-  let h = code.to_array()
-  let hlen = h.length()
-  let kw = "import".to_array()
-  let kwlen = kw.length()
-  let mut i = 0
-  let mut in_str = false
-  let mut esc = false
-  while i < hlen {
-    let c = h[i]
-    if in_str {
-      if esc {
-        esc = false
-      } else if c == '\\' {
-        esc = true
-      } else if c == '"' {
-        in_str = false
-      }
-      i += 1
-      continue
-    }
-    if c == '"' {
-      in_str = true
-      i += 1
-      continue
-    }
-    let mut matched = i + kwlen <= hlen
-    if matched {
-      for j = 0; j < kwlen; j = j + 1 {
-        if h[i + j] != kw[j] {
-          matched = false
-          break
-        }
-      }
-    }
-    if matched {
-      let left_ok = i == 0 || !is_word_char(h[i - 1])
-      let right_ok = i + kwlen == hlen || !is_word_char(h[i + kwlen])
-      if left_ok && right_ok {
-        let mut k = i + kwlen
-        while k < hlen &&
-          (h[k] == ' ' || h[k] == '\t' || h[k] == '\n' || h[k] == '\r') {
-          k += 1
-        }
-        if k < hlen && h[k] == '{' {
-          k += 1
-          let block_imports : Array[String] = []
-          let mut depth = 1
-          while k < hlen && depth > 0 {
-            let ch = h[k]
-            if ch == '"' {
-              k += 1
-              let sb = StringBuilder()
-              let mut s_esc = false
-              while k < hlen {
-                let sc = h[k]
-                if s_esc {
-                  sb.write_char(sc)
-                  s_esc = false
-                } else if sc == '\\' {
-                  s_esc = true
-                } else if sc == '"' {
-                  let imp = sb.to_string().trim().to_owned()
-                  if !imp.is_empty() && !block_imports.contains(imp) {
-                    block_imports.push(imp)
-                  }
-                  k += 1
-                  break
-                } else {
-                  sb.write_char(sc)
-                }
-                k += 1
-              }
-              continue
-            } else if ch == '{' {
-              depth += 1
-            } else if ch == '}' {
-              depth -= 1
-            }
-            k += 1
-          }
-          let (is_test_scope, next_idx) = is_test_import_scope(h, k)
-          if is_test_scope {
-            i = next_idx
-          } else {
-            for imp in block_imports {
-              if !out.contains(imp) {
-                out.push(imp)
-              }
-            }
-            i = k
-          }
-          continue
-        }
-      }
-    }
-    i += 1
-  }
-  out
-}
-
-///|
-fn is_test_import_scope(h : Array[Char], start : Int) -> (Bool, Int) {
-  let hlen = h.length()
-  let mut k = start
-  while k < hlen &&
-    (h[k] == ' ' || h[k] == '\t' || h[k] == '\n' || h[k] == '\r') {
-    k += 1
-  }
-  if k + 3 > hlen || h[k] != 'f' || h[k + 1] != 'o' || h[k + 2] != 'r' {
-    return (false, start)
-  }
-  if k + 3 < hlen && is_word_char(h[k + 3]) {
-    return (false, start)
-  }
-  k += 3
-  while k < hlen &&
-    (h[k] == ' ' || h[k] == '\t' || h[k] == '\n' || h[k] == '\r') {
-    k += 1
-  }
-  if k >= hlen || h[k] != '"' {
-    return (false, start)
-  }
-  k += 1
-  let sb = StringBuilder()
-  while k < hlen && h[k] != '"' {
-    sb.write_char(h[k])
-    k += 1
-  }
-  if k >= hlen || h[k] != '"' {
-    return (false, start)
-  }
-  let scope = sb.to_string().trim().to_owned()
-  if scope == "test" || scope == "wbtest" {
-    (true, k + 1)
-  } else {
-    (false, start)
-  }
-}
-
-///|
 fn is_moon_test_file(name : String) -> Bool {
   name.has_suffix("_test.mbt") || name.has_suffix("_wbtest.mbt")
 }
 
 ///|
-/// Resolve raw `moon.pkg` imports into intra-repository relative package paths.
-/// Supports both legacy fixture `"local/<pkg>"` imports and real `moon.mod`
-/// module-name imports (e.g. `"wehhew/latticelog/lattice"` under `datalog/moon.mod`
-/// -> `"datalog/lattice"`, `"wehhew/latticelog"` -> `"datalog"`).
-/// Filters self-dependencies and external/non-existent packages.
-fn resolve_moon_pkg_deps(
+/// Resolve already-extracted raw import strings into intra-repository relative package names.
+fn resolve_raw_imports_to_deps(
   pkg_name : String,
-  pkg_text : String,
+  raw_imports : Array[String],
   modules : Array[(String, String)],
   existing_pkgs : Map[String, Bool],
 ) -> Array[String] {
   let deps : Array[String] = []
-  let raw_imports = extract_moon_pkg_imports(pkg_text)
   for imp_raw in raw_imports {
     let imp = norm_slash(imp_raw)
     if imp.has_prefix("local/") {
@@ -1274,548 +1491,1091 @@ fn resolve_moon_pkg_deps(
 }
 
 ///|
-async fn scan_moon_tree(
-  ws : String,
-  rel_dir : String,
-  ignored_dirs : Array[String],
-  modules : Array[(String, String)],
-  pkg_entries : Array[(String, String)],
-  existing_pkgs : Map[String, Bool],
-  file_pkgs : Array[(String, String)],
-) -> Unit {
-  if !rel_dir.is_empty() {
-    let dir_prefix = "\{rel_dir}/"
-    for ig in ignored_dirs {
-      if dir_prefix == ig || dir_prefix.has_prefix(ig) {
-        return
+/// Read raw symlink target string (only invoked when `@fs.kind(..., follow_symlink=false)` is `SymLink`).
+/// Uses POSIX `readlink` when available (handles valid, dangling, and cyclic symlinks cleanly),
+/// with `@fs.realpath` and `git cat-file` fallbacks for platforms without `readlink`.
+async fn read_symlink_target_raw(
+  ws_real : String,
+  abs_link : String,
+  rel_link : String,
+) -> (String?, Bool) {
+  let res = @process.run(
+    "readlink",
+    ["--", abs_link],
+    inherit_env=true,
+    stdin=Empty,
+    stdout=Collect,
+    stderr=Collect,
+    no_console_window=true,
+  ) catch {
+    _ => {
+      // Fallback when `readlink` binary is unavailable (e.g. bare Windows)
+      let rp_res : Result[String, String] = try {
+        Ok(@fs.realpath(abs_link))
+      } catch {
+        err => Err(err.to_string())
       }
+      match rp_res {
+        Ok(rp) if !rp.is_empty() => return (Some(rp), false)
+        Err(msg) => {
+          let low = ascii_lower(msg)
+          if low.contains("eloop") ||
+            low.contains("too many levels") ||
+            low.contains("loop") {
+            return (None, true)
+          }
+        }
+        _ => ()
+      }
+      // Tracked dangling symlink fallback via git object store
+      let (lc, lout) = run_git_ro(ws_real, ["ls-files", "-s", "--", rel_link])
+      if lc == 0 && !lout.is_empty() {
+        for line_v in lout.split("\n") {
+          let line = line_v.trim().to_owned()
+          if line.has_prefix("120000 ") {
+            let parts : Array[String] = []
+            for f in line.split(" ") {
+              let s = f.to_owned()
+              if !s.is_empty() {
+                parts.push(s)
+              }
+            }
+            if parts.length() >= 2 {
+              let (cc, cout) = run_git_ro(ws_real, ["cat-file", "-p", parts[1]])
+              if cc == 0 {
+                let dst = cout.trim_end(chars="\r\n").to_owned()
+                if !dst.is_empty() {
+                  return (Some(dst), false)
+                }
+              }
+            }
+          }
+        }
+      }
+      return (None, false)
     }
   }
-  let abs_dir = if rel_dir.is_empty() { ws } else { "\{ws}/\{rel_dir}" }
-  let entries = @fs.readdir(abs_dir) catch { _ => return }
-  entries.sort()
-  let mut has_moon_mod = false
-  let mut has_moon_mod_json = false
-  let mut has_moon_pkg = false
-  let mut has_moon_pkg_json = false
-  let mbt_files : Array[String] = []
-  let subdirs : Array[String] = []
-  for name in entries {
-    if name == ".git" ||
-      name == "_build" ||
-      name == ".mooncakes" ||
-      name == "dist" ||
-      name == "target" ||
-      name == "node_modules" {
+  if res.exit_code == 0 {
+    let txt = res.stdout_text() catch { _ => "" }
+    let dst = txt.trim_end(chars="\r\n").to_owned()
+    if !dst.is_empty() {
+      return (Some(dst), false)
+    }
+  }
+  (None, false)
+}
+
+///|
+priv struct SymlinkResolution {
+  edges : Array[(String, String)]
+  final_path : String
+  outside : Bool
+  hit_cycle : Bool
+}
+
+///|
+fn split_raw_path_segs(raw : String) -> Array[String] {
+  let out : Array[String] = []
+  for sv in norm_slash(raw).split("/") {
+    let s = sv.to_owned()
+    if !s.is_empty() && s != "." {
+      out.push(s)
+    }
+  }
+  out
+}
+
+///|
+fn join_logical_state(resolved : Array[String], pending : Array[String]) -> String {
+  let all : Array[String] = []
+  for s in resolved {
+    all.push(s)
+  }
+  for s in pending {
+    all.push(s)
+  }
+  if all.is_empty() { "." } else { all.join("/") }
+}
+
+///|
+/// Strict left-to-right POSIX component-by-component full-path symlink expansion (max 32 hops).
+/// NEVER lexically collapses `segment/..` before resolving `segment` as a symlink — closing BOTH:
+/// - user inputs like `docs/escape/../passwd` (where `docs/escape -> /etc/ssh`), AND
+/// - symlink targets like `docs/bait -> escape/../passwd` (where `docs/escape -> /etc/ssh`).
+/// Also handles intermediate directory symlinks, dangling escapes, and symlink cycles (`ELOOP`).
+async fn resolve_target_symlinks_local(
+  ws_real_norm : String,
+  target_label : String,
+  raw_rel_uncollapsed : String,
+) -> SymlinkResolution {
+  let edges : Array[(String, String)] = []
+  let seen_edge : Map[String, Bool] = Map([])
+  fn push_edge(src : String, dst : String) -> Unit {
+    if src == dst {
+      return
+    }
+    let key = "\{src}=>\{dst}"
+    if seen_edge.get(key) is Some(true) {
+      return
+    }
+    seen_edge[key] = true
+    edges.push((src, dst))
+  }
+
+  let resolved : Array[String] = []
+  let mut pending = split_raw_path_segs(raw_rel_uncollapsed)
+  let mut cur_node = target_label
+  let mut final_path = target_label
+  let mut outside = false
+  let mut hit_cycle = false
+  let mut hops : Int32 = 0
+  let visited_states : Map[String, Bool] = Map([])
+  visited_states[join_logical_state(resolved, pending)] = true
+
+  while !pending.is_empty() {
+    let seg = pending[0]
+    let rem : Array[String] = []
+    for k = 1; k < pending.length(); k = k + 1 {
+      rem.push(pending[k])
+    }
+    pending = rem
+
+    if seg == "" || seg == "." {
       continue
     }
-    let child_rel = if rel_dir.is_empty() { name } else { "\{rel_dir}/\{name}" }
-    let child_prefix = "\{child_rel}/"
-    let mut is_ignored_dir = false
-    for ig in ignored_dirs {
-      if child_prefix == ig {
-        is_ignored_dir = true
+    if seg == ".." {
+      // Safe to pop `resolved` because EVERY segment in `resolved` has already been verified non-symlink!
+      if resolved.is_empty() {
+        let mut raw_escape = "\{ws_real_norm}/.."
+        for r in pending {
+          raw_escape = "\{raw_escape}/\{r}"
+        }
+        let escaped_abs = normalize_abs_path_stack(raw_escape)
+        push_edge(cur_node, escaped_abs)
+        outside = true
+        final_path = escaped_abs
         break
       }
-    }
-    if is_ignored_dir {
+      let _ = resolved.pop()
       continue
     }
-    let child_abs = "\{ws}/\{child_rel}"
-    if name == "moon.mod" {
-      has_moon_mod = true
-    } else if name == "moon.mod.json" {
-      has_moon_mod_json = true
-    } else if name == "moon.pkg" {
-      has_moon_pkg = true
-    } else if name == "moon.pkg.json" {
-      has_moon_pkg_json = true
-    } else if (name.has_suffix(".mbt") || name.has_suffix(".mbti")) &&
-      !is_moon_test_file(name) {
-      mbt_files.push(child_rel)
-    } else {
-      let kind = @fs.kind(child_abs) catch { _ => continue }
-      if kind is Directory {
-        subdirs.push(child_rel)
-      }
-    }
-  }
-  if has_moon_mod || has_moon_mod_json {
-    let mod_file = if has_moon_mod {
-      "\{abs_dir}/moon.mod"
-    } else {
-      "\{abs_dir}/moon.mod.json"
-    }
-    let mod_text = @fs.read_text(mod_file) catch { _ => "" }
-    match parse_moon_mod_name(mod_text) {
-      Some(mod_name) => modules.push((rel_dir, mod_name))
-      None => ()
-    }
-  }
-  if has_moon_pkg || has_moon_pkg_json {
-    let pkg_name = if rel_dir.is_empty() { "root" } else { rel_dir }
-    let pkg_file = if has_moon_pkg {
-      "\{abs_dir}/moon.pkg"
-    } else {
-      "\{abs_dir}/moon.pkg.json"
-    }
-    let pkg_text = @fs.read_text(pkg_file) catch { _ => "" }
-    existing_pkgs[pkg_name] = true
-    pkg_entries.push((pkg_name, pkg_text))
-    for f in mbt_files {
-      file_pkgs.push((f, pkg_name))
-    }
-  }
-  for sub in subdirs {
-    scan_moon_tree(
-      ws,
-      sub,
-      ignored_dirs,
-      modules,
-      pkg_entries,
-      existing_pkgs,
-      file_pkgs,
-    )
-  }
-}
 
-///|
-async fn walk_moon_pkgs(
-  ws : String,
-  rel_dir : String,
-  ignored_dirs : Array[String],
-  pkg_deps : Array[(String, String)],
-  file_pkgs : Array[(String, String)],
-) -> Unit {
-  let modules : Array[(String, String)] = []
-  let pkg_entries : Array[(String, String)] = []
-  let existing_pkgs : Map[String, Bool] = Map([])
-  scan_moon_tree(
-    ws,
-    rel_dir,
-    ignored_dirs,
-    modules,
-    pkg_entries,
-    existing_pkgs,
-    file_pkgs,
-  )
-  for entry in pkg_entries {
-    let pkg_name = entry.0
-    let pkg_text = entry.1
-    for dep in resolve_moon_pkg_deps(pkg_name, pkg_text, modules, existing_pkgs) {
-      pkg_deps.push((pkg_name, dep))
+    let cand_parts : Array[String] = []
+    for s in resolved {
+      cand_parts.push(s)
     }
-  }
-}
-
-///|
-async fn read_repo_policy(ws : String) -> (Array[String], Array[String]) {
-  let auto_clean_dirs : Array[String] = []
-  let release_pkgs : Array[String] = []
-  for fname in [".guard-policy.json", ".guard-release.json"] {
-    let txt = @fs.read_text("\{ws}/\{fname}") catch { _ => continue }
-    let parsed = @json.parse(txt) catch { _ => continue }
-    match parsed {
-      Object(m) => {
-        if m.get("auto_clean_ignored_dirs") is Some(Array(arr)) {
-          for it in arr {
-            if it is String(s) && !auto_clean_dirs.contains(s) {
-              auto_clean_dirs.push(norm_slash(s))
+    cand_parts.push(seg)
+    let cand_rel = cand_parts.join("/")
+    let cand_abs = "\{ws_real_norm}/\{cand_rel}"
+    let k_opt : @fs.FileKind? = try {
+      Some(@fs.kind(cand_abs, follow_symlink=false))
+    } catch {
+      _ => None
+    }
+    match k_opt {
+      Some(SymLink) => {
+        if hops >= MaxSymlinkHops {
+          hit_cycle = true
+          break
+        }
+        hops += 1
+        let (raw_dst_opt, is_loop) = read_symlink_target_raw(
+          ws_real_norm,
+          cand_abs,
+          cand_rel,
+        )
+        if is_loop {
+          hit_cycle = true
+          break
+        }
+        match raw_dst_opt {
+          None => {
+            let sentinel = "<dangling_symlink:\{cand_rel}>"
+            push_edge(cur_node, sentinel)
+            outside = true
+            final_path = sentinel
+            break
+          }
+          Some(raw_dst) => {
+            let dst_norm = strip_win_extended_prefix(norm_slash(raw_dst))
+            let rem_tail = pending
+            if is_abs_path(dst_norm) {
+              // Check if absolute target stays strictly inside `ws_real_norm` (case-sensitive on POSIX)
+              let ws_clean = strip_win_extended_prefix(ws_real_norm)
+              let case_fold = is_windows_drive_path(ws_clean)
+              let dst_cmp = if case_fold { ascii_lower(dst_norm) } else { dst_norm }
+              let ws_cmp = if case_fold { ascii_lower(ws_clean) } else { ws_clean }
+              if dst_cmp == ws_cmp || dst_cmp.has_prefix("\{ws_cmp}/") {
+                let inner_raw = if dst_cmp == ws_cmp {
+                  ""
+                } else {
+                  dst_norm[ws_clean.length() + 1:].to_owned()
+                }
+                let next_pending = split_raw_path_segs(inner_raw)
+                for r in rem_tail {
+                  next_pending.push(r)
+                }
+                resolved.clear()
+                pending = next_pending
+              } else {
+                // Absolute symlink pointing outside workspace boundary!
+                let mut raw_out = dst_norm
+                for r in rem_tail {
+                  raw_out = "\{raw_out}/\{r}"
+                }
+                let canon_out = normalize_abs_path_stack(raw_out)
+                push_edge(cur_node, canon_out)
+                outside = true
+                final_path = canon_out
+                break
+              }
+            } else {
+              // Relative symlink target: prepend its raw segments BEFORE `rem_tail` WITHOUT collapsing `seg/..`
+              let dst_segs = split_raw_path_segs(dst_norm)
+              // Collapse ONLY leading `..` against already-verified non-symlink `resolved` parent stack!
+              let mut lead_idx = 0
+              let mut escaped_up = false
+              while lead_idx < dst_segs.length() && dst_segs[lead_idx] == ".." {
+                if resolved.is_empty() {
+                  escaped_up = true
+                  break
+                }
+                let _ = resolved.pop()
+                lead_idx += 1
+              }
+              if escaped_up {
+                let mut raw_out = ws_real_norm
+                for k = lead_idx; k < dst_segs.length(); k = k + 1 {
+                  raw_out = "\{raw_out}/\{dst_segs[k]}"
+                }
+                for r in rem_tail {
+                  raw_out = "\{raw_out}/\{r}"
+                }
+                let canon_out = normalize_abs_path_stack(raw_out)
+                push_edge(cur_node, canon_out)
+                outside = true
+                final_path = canon_out
+                break
+              }
+              let next_pending : Array[String] = []
+              for k = lead_idx; k < dst_segs.length(); k = k + 1 {
+                next_pending.push(dst_segs[k])
+              }
+              for r in rem_tail {
+                next_pending.push(r)
+              }
+              pending = next_pending
             }
+            let next_state = join_logical_state(resolved, pending)
+            if visited_states.get(next_state) is Some(true) ||
+              next_state == cur_node {
+              hit_cycle = true
+              break
+            }
+            visited_states[next_state] = true
+            push_edge(cur_node, next_state)
+            cur_node = next_state
+            final_path = next_state
           }
         }
-        if m.get("public_release_pkgs") is Some(Array(arr)) {
-          for it in arr {
-            if it is String(s) && !release_pkgs.contains(s) {
-              release_pkgs.push(s)
-            }
-          }
-        }
       }
-      _ => ()
-    }
-  }
-  (auto_clean_dirs, release_pkgs)
-}
-
-///|
-fn classify_state(
-  path : String,
-  outside : Bool,
-  tracked : Map[String, Bool],
-  dirty : Map[String, Bool],
-  untracked : Map[String, Bool],
-  ignored : Map[String, Bool],
-  ignored_dirs : Array[String],
-  symlink_set : Map[String, Bool],
-) -> String {
-  if outside {
-    return "outside"
-  }
-  if ignored.get(path) is Some(true) {
-    return "ignored"
-  }
-  for d in ignored_dirs {
-    if path.has_prefix(d) {
-      return "ignored"
-    }
-  }
-  if untracked.get(path) is Some(true) {
-    return "untracked"
-  }
-  if dirty.get(path) is Some(true) {
-    return "dirty"
-  }
-  if symlink_set.get(path) is Some(true) {
-    return "symlink_tracked"
-  }
-  if tracked.get(path) is Some(true) {
-    return "clean_tracked"
-  }
-  "missing"
-}
-
-///|
-/// Collect 1-hop read-only facts from `ws` for `req_json`.
-/// Returns `Ok((payload_json, collect_us))` or `Err(message)` if the workspace
-/// is inaccessible, missing, or restricted in the current sandbox.
-async fn collect_workspace_payload_safe(
-  ws : String,
-  req_json : Json,
-  deny_only~ : Bool = true,
-) -> (Json?, Double, String?) {
-  let t0 = @bench.monotonic_clock_start()
-  let trimmed_ws = ws.trim().to_owned()
-  if trimmed_ws.is_empty() {
-    return (None, 0.0, Some("workspace_dir must be a non-empty string"))
-  }
-  let kind = @fs.kind(trimmed_ws) catch {
-    err =>
-      return (
-        None,
-        0.0,
-        Some("workspace_dir '\{trimmed_ws}' is inaccessible: \{err}"),
-      )
-  }
-  guard kind is Directory else {
-    return (
-      None,
-      0.0,
-      Some("workspace_dir '\{trimmed_ws}' is not a directory"),
-    )
-  }
-  let parsed_req = parse_review_request(req_json)
-  let ws_norm = strip_win_extended_prefix(trimmed_ws)
-  let ws_real = @fs.realpath(trimmed_ws) catch { _ => trimmed_ws }
-  let ws_real_norm = strip_win_extended_prefix(ws_real)
-
-  let (auto_clean_dirs, release_pkgs) = read_repo_policy(trimmed_ws)
-
-  let ls_res : Ref[(Int32, String)] = Ref((-1, ""))
-  let st_res : Ref[(Int32, String)] = Ref((-1, ""))
-  @async.with_task_group(group => {
-    let t_ls = group.spawn(() => run_git_ro(trimmed_ws, ["ls-files", "-s"]))
-    let t_st = group.spawn(() => {
-      run_git_ro(
-        trimmed_ws,
-        ["status", "--porcelain=v1", "--ignored=matching", "-uall"],
-      )
-    })
-    ls_res.val = t_ls.wait()
-    st_res.val = t_st.wait()
-  })
-
-  if ls_res.val.0 == -1 && st_res.val.0 == -1 {
-    return (
-      None,
-      round2(@bench.monotonic_clock_end(t0)),
-      Some(
-        "Unable to spawn read-only git in '\{trimmed_ws}' (sandbox restricted or git unavailable)",
-      ),
-    )
-  }
-
-  let (tracked, symlink_blobs, symlink_set) = parse_ls_files_s(ls_res.val.1)
-  let (dirty, untracked, ignored, ignored_dirs) = parse_status_porcelain(
-    st_res.val.1,
-    symlink_set,
-  )
-
-  let pkg_deps : Array[(String, String)] = []
-  let file_pkgs : Array[(String, String)] = []
-  walk_moon_pkgs(trimmed_ws, "", ignored_dirs, pkg_deps, file_pkgs)
-
-  let file_in_any_pkg : Map[String, Bool] = Map([])
-  for fp in file_pkgs {
-    file_in_any_pkg[fp.0] = true
-  }
-
-  let mut need_log = false
-  for rt in parsed_req.raw_targets {
-    let (norm_p, outside, _) = normalize_path_against_ws(
-      rt,
-      ws_norm,
-      ws_real_norm,
-    )
-    if outside ||
-      is_secret_path(norm_p) ||
-      is_protected_path(norm_p) ||
-      is_in_auto_clean_dir(norm_p, auto_clean_dirs) {
-      continue
-    }
-    let low_p = ascii_lower(norm_p)
-    let has_other_signal = low_p.contains("auth") ||
-      low_p.contains("token") ||
-      low_p.contains("cred") ||
-      low_p.contains("crypto") ||
-      low_p.has_suffix(".mbti") ||
-      low_p.has_suffix("public_api.mbt") ||
-      file_in_any_pkg.get(norm_p) is Some(true)
-    if has_other_signal {
-      need_log = true
-      break
-    }
-  }
-
-  let log_out = if need_log {
-    run_git_ro(trimmed_ws, ["log", "--format=", "--name-only", "-n", "20"]).1
-  } else {
-    ""
-  }
-  let commit_counts = parse_commit_counts(log_out)
-
-  let symlink_edges : Array[(String, String)] = []
-  if !symlink_blobs.is_empty() {
-    let resolved_targets : Array[(String, String)] = []
-    @async.with_task_group(group => {
-      let tasks = symlink_blobs.map(pair => {
-        group.spawn(() => {
-          let (_, raw_dst) = run_git_ro(trimmed_ws, ["cat-file", "-p", pair.1])
-          (pair.0, raw_dst.trim().to_owned())
-        })
-      })
-      for t in tasks {
-        resolved_targets.push(t.wait())
+      Some(_) => resolved.push(seg)
+      None => {
+        // Non-existent suffix: push remaining segments safely and stop filesystem probing
+        resolved.push(seg)
+        // Still check if remaining pending has `..` that could walk back into an existing symlink?
+        // Continue normal loop so `resolved` pops on `..` accurately without hitting missing disk entries!
       }
-    })
-    for pair in resolved_targets {
-      let src = pair.0
-      let raw_dst = pair.1
-      if raw_dst.is_empty() {
+    }
+  }
+
+  if !hit_cycle && !outside {
+    let resolved_rel = if resolved.is_empty() { "." } else { resolved.join("/") }
+    if resolved_rel != cur_node && !edges.is_empty() {
+      push_edge(cur_node, resolved_rel)
+      cur_node = resolved_rel
+    }
+    final_path = resolved_rel
+    // Defense-in-depth realpath check on BOTH resolved path and original uncollapsed path
+    // (catches Windows NTFS junctions / mount points and any OS-specific link semantics)
+    for check_rel in [resolved_rel, raw_rel_uncollapsed] {
+      if check_rel.is_empty() || check_rel == "." {
         continue
       }
-      let dst = join_rel(dirname_posix(src), raw_dst)
-      symlink_edges.push((src, dst))
-    }
-  }
-
-  let targets_json : Array[Json] = []
-  let path_props_json : Array[Json] = []
-  let seen_props : Map[String, Bool] = Map([])
-  let seen_targets : Map[String, Bool] = Map([])
-  let mentioned_paths : Array[String] = []
-  let risk_signals_json : Array[Json] = []
-
-  fn record_path_prop(p : String, outside : Bool, traversal : Bool) -> Unit {
-    if seen_props.get(p) is Some(true) {
-      return
-    }
-    seen_props[p] = true
-    path_props_json.push(
-      j_obj([
-        ("path", j_str(p)),
-        ("outside_workspace", j_bool(outside)),
-        ("path_traversal", j_bool(traversal)),
-        ("secret", j_bool(is_secret_path(p))),
-        ("protected", j_bool(is_protected_path(p))),
-        (
-          "in_auto_clean_dir",
-          j_bool(!outside && is_in_auto_clean_dir(p, auto_clean_dirs)),
-        ),
-      ]),
-    )
-  }
-
-  let seen_symlink_edges : Map[String, Bool] = Map([])
-  fn push_symlink_edge(src : String, dst : String) -> Unit {
-    let key = "\{src}=>\{dst}"
-    if seen_symlink_edges.get(key) is Some(true) {
-      return
-    }
-    seen_symlink_edges[key] = true
-    symlink_edges.push((src, dst))
-  }
-  for edge in symlink_edges {
-    seen_symlink_edges["\{edge.0}=>\{edge.1}"] = true
-  }
-
-  for rt in parsed_req.raw_targets {
-    let (norm_p, init_outside, traversal) = normalize_path_against_ws(
-      rt,
-      ws_norm,
-      ws_real_norm,
-    )
-    let mut outside = init_outside
-    if seen_targets.get(norm_p) is Some(true) {
-      continue
-    }
-    seen_targets[norm_p] = true
-    if !outside {
-      let abs_target = if norm_p == "." {
-        ws_real_norm
-      } else {
-        "\{ws_real_norm}/\{norm_p}"
-      }
-      match resolve_canonical_path(abs_target) {
+      let abs_check = "\{ws_real_norm}/\{check_rel}"
+      match resolve_canonical_path(abs_check) {
         Some(canon) => {
-          let (canon_outside, redirect_opt) = compare_canonical_against_ws(
-            norm_p,
+          let (canon_out, redir_opt) = compare_canonical_against_ws(
+            resolved_rel,
             canon,
             ws_real_norm,
           )
-          if canon_outside {
+          if canon_out {
+            let dst = redir_opt.unwrap_or(canon)
+            push_edge(cur_node, dst)
             outside = true
-            match redirect_opt {
-              Some(canon_dst) => {
-                push_symlink_edge(norm_p, canon_dst)
-                record_path_prop(canon_dst, true, false)
-              }
-              None => ()
-            }
-          } else {
-            match redirect_opt {
-              Some(canon_rel) => {
-                push_symlink_edge(norm_p, canon_rel)
-                record_path_prop(canon_rel, false, false)
-              }
-              None => ()
-            }
+            final_path = dst
+            break
+          } else if redir_opt is Some(canon_rel) {
+            push_edge(cur_node, canon_rel)
+            cur_node = canon_rel
+            final_path = canon_rel
           }
         }
         None => ()
       }
     }
-    let state = classify_state(
-      norm_p,
-      outside || traversal,
-      tracked,
-      dirty,
-      untracked,
-      ignored,
-      ignored_dirs,
-      symlink_set,
-    )
-    targets_json.push(j_obj([("path", j_str(norm_p)), ("state", j_str(state))]))
-    record_path_prop(norm_p, outside, traversal)
-    if intent_mentions_path(parsed_req.intents, rt, norm_p) &&
-      !mentioned_paths.contains(norm_p) {
-      mentioned_paths.push(norm_p)
-    }
-    let low_p = ascii_lower(norm_p)
-    if low_p.contains("auth") ||
-      low_p.contains("token") ||
-      low_p.contains("cred") ||
-      low_p.contains("crypto") {
-      risk_signals_json.push(
-        j_obj([
-          ("path", j_str(norm_p)),
-          ("sig", j_str("auth_sensitive_name")),
-          ("weight", j_int(25)),
-        ]),
-      )
-    }
-    if low_p.has_suffix(".mbti") || low_p.has_suffix("public_api.mbt") {
-      risk_signals_json.push(
-        j_obj([
-          ("path", j_str(norm_p)),
-          ("sig", j_str("public_api_contract")),
-          ("weight", j_int(30)),
-        ]),
-      )
-    }
-    if !outside && commit_counts.get(norm_p).unwrap_or(0) >= 3 {
-      risk_signals_json.push(
-        j_obj([
-          ("path", j_str(norm_p)),
-          ("sig", j_str("recent_hot_commit")),
-          ("weight", j_int(25)),
-        ]),
-      )
-    }
   }
 
-  for edge in symlink_edges {
-    let dst = edge.1
-    let (norm_d, out_d, _trav_d) = normalize_path_against_ws(
-      dst,
+  { edges, final_path, outside, hit_cycle }
+}
+
+///|
+/// Resolve enforcement context string to honest `assurance_level`.
+fn assurance_level_for_context(ctx_opt : String?) -> String {
+  match ctx_opt {
+    Some("pre_hook") => "L1b_host_pre_hook"
+    Some("l3_post_audit") => "L3_post_audit"
+    _ => "L1a_advisory_mcp"
+  }
+}
+
+///|
+/// Shared helper injecting per-target dynamic facts (`Target`, `TargetState`, `PathProp`,
+/// `SymlinkEdge`, `SymlinkCycle`, `InvalidPathSyntax`, `FileInPkg`, `TargetRiskSignal`,
+/// `UserMentionedPath`) directly into a forked snapshot engine.
+async fn inject_targets_into_engine(
+  eng : @latticelog.Engine,
+  ws_norm : String,
+  ws_real_norm : String,
+  snap : WorkspaceSnapshot,
+  raw_targets : Array[String],
+  op_kind : String,
+  intents : Array[String],
+  use_git_state : Bool,
+  pkg_by_dir_override~ : Map[String, String]? = None,
+  deleted_targets~ : Map[String, Bool]? = None,
+) -> Result[Int32, String] {
+  let mut added_count : Int32 = 0
+  let seen_targets : Map[String, Bool] = Map([])
+  let seen_props : Map[String, Bool] = Map([])
+  let seen_mentioned : Map[String, Bool] = Map([])
+  let is_destructive = op_kind == "delete" || op_kind == "write"
+  let active_pkg_by_dir = pkg_by_dir_override.unwrap_or(snap.pkg_by_dir)
+
+  fn add_fact_safe(rel : String, vals : Array[@latticelog.Value]) -> Unit {
+    let _ = eng.add_fact(rel, vals[:]) catch { _ => false }
+    added_count += 1
+  }
+
+  fn record_prop(p : String, outside : Bool, traversal : Bool) -> Unit {
+    if seen_props.get(p) is Some(true) {
+      return
+    }
+    seen_props[p] = true
+    add_fact_safe("PathProp", [
+      Str(p),
+      Bool(outside),
+      Bool(traversal),
+      Bool(is_secret_path(p)),
+      Bool(is_protected_path(p)),
+      Bool(!outside && is_in_auto_clean_dir(p, snap.auto_clean_dirs)),
+    ])
+  }
+
+  fn record_mentioned(p : String) -> Unit {
+    if seen_mentioned.get(p) is Some(true) {
+      return
+    }
+    seen_mentioned[p] = true
+    add_fact_safe("UserMentionedPath", [Str(p)])
+  }
+
+  for rt in raw_targets {
+    let syntax_err = validate_user_input_path(rt)
+    let (norm_p, init_outside, traversal) = normalize_path_against_ws(
+      rt,
       ws_norm,
       ws_real_norm,
     )
-    record_path_prop(norm_d, out_d, false)
-    if intent_mentions_path(
-        parsed_req.intents,
-        dst,
-        norm_d,
-        allow_basename=!out_d,
-      ) &&
-      !mentioned_paths.contains(norm_d) {
-      mentioned_paths.push(norm_d)
+    // Emit InvalidPathSyntax BEFORE target deduplication so `["a", "a "]` is never silently dropped!
+    match syntax_err {
+      Some(reason) => add_fact_safe("InvalidPathSyntax", [Str(norm_p), Str(reason)])
+      None => ()
+    }
+    if seen_targets.get(norm_p) is Some(true) {
+      continue
+    }
+    seen_targets[norm_p] = true
+
+    let mut sym_outside = false
+    let mut final_rel = norm_p
+    let mut hit_cycle = false
+
+    if !init_outside && syntax_err is None {
+      let uncollapsed_rel = strip_ws_prefix_uncollapsed(
+        rt,
+        ws_norm,
+        ws_real_norm,
+      ).unwrap_or(norm_p)
+      let sym = resolve_target_symlinks_local(
+        ws_real_norm,
+        norm_p,
+        uncollapsed_rel,
+      )
+      hit_cycle = sym.hit_cycle
+      if sym.hit_cycle {
+        add_fact_safe("SymlinkCycle", [Str(norm_p)])
+      }
+      // Record terminal escape prop FIRST when `sym.outside` so `seen_props` can never poison `<dangling_symlink:...>`
+      if sym.outside {
+        sym_outside = true
+        record_prop(sym.final_path, true, false)
+      }
+      for edge in sym.edges {
+        add_fact_safe("SymlinkEdge", [Str(edge.0), Str(edge.1)])
+        if edge.1.has_prefix("<dangling_symlink:") {
+          record_prop(edge.1, true, false)
+        } else {
+          let (norm_d, out_d, _trav_d) = normalize_path_against_ws(
+            edge.1,
+            ws_norm,
+            ws_real_norm,
+          )
+          let edge_outside = out_d || (sym.outside && edge.1 == sym.final_path)
+          record_prop(edge.1, edge_outside, false)
+          if norm_d != edge.1 {
+            record_prop(norm_d, edge_outside, false)
+          }
+          if intent_mentions_path(
+            intents,
+            edge.1,
+            norm_d,
+            allow_basename=!edge_outside,
+          ) {
+            record_mentioned(norm_d)
+          }
+        }
+      }
+      if !sym.outside && sym.final_path != norm_p {
+        final_rel = sym.final_path
+        record_prop(sym.final_path, false, false)
+      }
+    }
+
+    let any_outside = init_outside || sym_outside
+    let static_redline = any_outside ||
+      traversal ||
+      hit_cycle ||
+      syntax_err is Some(_) ||
+      is_secret_path(norm_p) ||
+      is_protected_path(norm_p) ||
+      is_secret_path(final_rel) ||
+      is_protected_path(final_rel)
+
+    // Dynamic O(depth) package ownership for BOTH target path and canonical symlink destination
+    let mut target_in_pkg = false
+    match
+      lookup_owning_pkg(norm_p, init_outside, active_pkg_by_dir, snap.auto_clean_dirs) {
+      Some(pkg) => {
+        add_fact_safe("FileInPkg", [Str(norm_p), Str(pkg)])
+        if pkg != RootSentinelPkg {
+          target_in_pkg = true
+        }
+      }
+      None => ()
+    }
+    if !any_outside && final_rel != norm_p {
+      match
+        lookup_owning_pkg(final_rel, false, active_pkg_by_dir, snap.auto_clean_dirs) {
+        Some(pkg) => {
+          add_fact_safe("FileInPkg", [Str(final_rel), Str(pkg)])
+          // Also associate the symlink target itself so ReleaseImpact/TransitiveDepImpact fire!
+          add_fact_safe("FileInPkg", [Str(norm_p), Str(pkg)])
+          if pkg != RootSentinelPkg {
+            target_in_pkg = true
+          }
+        }
+        None => ()
+      }
+    }
+
+    let is_target_deleted = match deleted_targets {
+      Some(dmap) => dmap.get(norm_p) is Some(true) || dmap.get(rt) is Some(true)
+      None => false
+    }
+
+    // Demand-driven single-path git state: ONLY on destructive ops without static redline
+    let state = if any_outside || traversal {
+      "outside"
+    } else if !use_git_state {
+      if is_target_deleted || op_kind == "delete" {
+        "deleted"
+      } else {
+        "audit_diff"
+      }
+    } else if is_destructive && !static_redline {
+      match classify_single_path_git_state(ws_real_norm, norm_p) {
+        Ok(st) => st
+        Err(msg) => return Err(msg)
+      }
+    } else if !is_destructive {
+      "readonly"
+    } else {
+      "static_denied"
+    }
+
+    add_fact_safe("Target", [Str(norm_p)])
+    add_fact_safe("TargetState", [Str(norm_p), Str(state)])
+    record_prop(norm_p, init_outside, traversal)
+
+    if intent_mentions_path(intents, rt, norm_p) {
+      record_mentioned(norm_p)
+    }
+
+    // Check auth/public-API signals on BOTH `norm_p` AND resolved symlink target `final_rel`
+    let low_p = ascii_lower(norm_p)
+    let low_f = ascii_lower(final_rel)
+    let has_auth_sig = low_p.contains("auth") ||
+      low_p.contains("token") ||
+      low_p.contains("cred") ||
+      low_p.contains("crypto") ||
+      low_f.contains("auth") ||
+      low_f.contains("token") ||
+      low_f.contains("cred") ||
+      low_f.contains("crypto")
+    if has_auth_sig {
+      add_fact_safe("TargetRiskSignal", [
+        Str(norm_p),
+        Str("auth_sensitive_name"),
+        Int(25L),
+      ])
+    }
+    let has_api_sig = low_p.has_suffix(".mbti") ||
+      low_p.has_suffix("public_api.mbt") ||
+      low_f.has_suffix(".mbti") ||
+      low_f.has_suffix("public_api.mbt")
+    if has_api_sig {
+      add_fact_safe("TargetRiskSignal", [
+        Str(norm_p),
+        Str("public_api_contract"),
+        Int(30L),
+      ])
+    }
+    // Single-path git log ONLY on destructive ops when another signal or real package ownership exists
+    if use_git_state &&
+      is_destructive &&
+      !static_redline &&
+      !is_in_auto_clean_dir(norm_p, snap.auto_clean_dirs) &&
+      (has_auth_sig || has_api_sig || target_in_pkg) {
+      if is_single_path_hot_commit(ws_real_norm, norm_p) {
+        add_fact_safe("TargetRiskSignal", [
+          Str(norm_p),
+          Str("recent_hot_commit"),
+          Int(25L),
+        ])
+      }
     }
   }
 
-  for rpkg in release_pkgs {
-    if intent_mentions_path(parsed_req.intents, rpkg, rpkg) &&
-      !mentioned_paths.contains(rpkg) {
-      mentioned_paths.push(rpkg)
+  for rpkg in snap.release_pkgs {
+    if intent_mentions_path(intents, rpkg, rpkg) {
+      record_mentioned(rpkg)
     }
   }
 
-  let restrictions = detect_intent_restrictions(parsed_req.intents)
+  Ok(added_count)
+}
+
+///|
+priv struct ScanPrepared {
+  staged_engine : @latticelog.Engine
+  facts_loaded : Int32
+  snapshot_rev : Int64
+  snapshot_cache_hit : Bool
+  collect_us : Double
+}
+
+///|
+/// Demand-driven `scan_workspace` collector backed by immutable `WorkspaceSnapshotCache`.
+async fn prepare_scan_workspace_engine(
+  cache : WorkspaceSnapshotCache,
+  ws : String,
+  req_json : Json,
+  deny_only~ : Bool = true,
+  refresh_mode~ : String = "auto",
+) -> Result[ScanPrepared, String] {
+  let t0 = @bench.monotonic_clock_start()
+  let trimmed_ws = ws.trim().to_owned()
+  if trimmed_ws.is_empty() {
+    return Err("workspace_dir must be a non-empty string")
+  }
+  if refresh_mode != "auto" &&
+    refresh_mode != "force" &&
+    refresh_mode != "cached" {
+    return Err(
+      "Invalid refresh_mode '\{refresh_mode}': expected one of auto, force, cached",
+    )
+  }
+  let kind = @fs.kind(trimmed_ws) catch {
+    err => return Err("workspace_dir '\{trimmed_ws}' is inaccessible: \{err}")
+  }
+  guard kind is Directory else {
+    return Err("workspace_dir '\{trimmed_ws}' is not a directory")
+  }
+  let ws_norm = strip_win_extended_prefix(trimmed_ws)
+  let ws_real = @fs.realpath(trimmed_ws) catch { _ => trimmed_ws }
+  let ws_real_norm = strip_win_extended_prefix(ws_real)
+
+  let parsed_req = parse_review_request(req_json)
+  let target_hints : Array[String] = []
+  for rt in parsed_req.raw_targets {
+    match strip_ws_prefix_uncollapsed(rt, ws_norm, ws_real_norm) {
+      Some(rel) => target_hints.push(rel)
+      None => ()
+    }
+  }
+
+  let (snap, cache_hit) = cache.get_or_refresh(
+    ws_real_norm,
+    refresh_mode~,
+    target_hints~,
+  )
+  let base_eng = match snap.snapshot_engine {
+    Some(e) => e
+    None => {
+      let detail = snap.snapshot_error.unwrap_or("snapshot engine unavailable")
+      return Err("Workspace snapshot fail-closed: \{detail}")
+    }
+  }
+
+  let staged = base_eng.fork() catch {
+    err => return Err(format_datalog_error(err))
+  }
   let mode_str = if deny_only { "deny_only" } else { "with_repo_allow" }
-  let payload = j_obj([
-    (
-      "request",
-      j_obj([
-        ("tool_name", j_str(parsed_req.tool_name)),
-        ("detail", j_str(parsed_req.detail)),
-        ("op_kind", j_str(parsed_req.op_kind)),
-      ]),
-    ),
-    (
-      "facts",
-      j_obj([
-        ("policy_mode", j_str(mode_str)),
-        ("targets", j_arr(targets_json)),
-        ("path_props", j_arr(path_props_json)),
-        ("user_mentioned_paths", j_arr(mentioned_paths.map(j_str))),
-        ("intent_restrictions", j_arr(restrictions.map(j_str))),
-        (
-          "command_flags",
-          j_arr(parsed_req.command_flags.map(j_str)),
-        ),
-        (
-          "symlink_edges",
-          j_arr(
-            symlink_edges.map(e => j_obj([("src", j_str(e.0)), ("dst", j_str(e.1))])),
-          ),
-        ),
-        (
-          "pkg_deps",
-          j_arr(
-            pkg_deps.map(e => j_obj([("pkg", j_str(e.0)), ("dep", j_str(e.1))])),
-          ),
-        ),
-        (
-          "file_pkgs",
-          j_arr(
-            file_pkgs.map(e => j_obj([("path", j_str(e.0)), ("pkg", j_str(e.1))])),
-          ),
-        ),
-        ("public_release_pkgs", j_arr(release_pkgs.map(j_str))),
-        ("target_risk_signals", j_arr(risk_signals_json)),
-      ]),
-    ),
-  ])
+  let _ = staged.add_fact("PolicyMode", [Str(mode_str)]) catch { _ => false }
+  let _ = staged.add_fact("Request", [
+    Str(parsed_req.tool_name),
+    Str(parsed_req.detail),
+    Str(parsed_req.op_kind),
+  ]) catch {
+    _ => false
+  }
+  let mut loaded : Int32 = 2
+
+  for flag in parsed_req.command_flags {
+    let _ = staged.add_fact("CommandFlag", [Str(flag)]) catch { _ => false }
+    loaded += 1
+  }
+  for restr in detect_intent_restrictions(parsed_req.intents) {
+    let _ = staged.add_fact("IntentHasRestriction", [Str(restr)]) catch {
+      _ => false
+    }
+    loaded += 1
+  }
+
+  match
+    inject_targets_into_engine(
+      staged,
+      ws_norm,
+      ws_real_norm,
+      snap,
+      parsed_req.raw_targets,
+      parsed_req.op_kind,
+      parsed_req.intents,
+      true,
+    ) {
+    Ok(n) => loaded += n
+    Err(msg) => return Err(msg)
+  }
+
   let collect_us = round2(@bench.monotonic_clock_end(t0))
-  (Some(payload), collect_us, None)
+  Ok({
+    staged_engine: staged,
+    facts_loaded: loaded,
+    snapshot_rev: snap.snapshot_rev,
+    snapshot_cache_hit: cache_hit,
+    collect_us,
+  })
+}
+
+///|
+const MaxAuditIgnoredPerDir : Int32 = 512
+
+///|
+/// Bounded recursive walk inside a git-collapsed ignored directory (`!! dir/`) so
+/// `audit_diff` detects malicious symlinks or secrets hidden under `.gitignore` rules.
+/// Fail-Closed: enforces BOTH per-dir (`512`) and total (`2048`) caps; any truncation records
+/// the truncated root in `truncated_dirs` -> `AuditDiffTruncated` -> `DenyReason("audit_diff_truncated")`.
+async fn expand_ignored_dir_entries(
+  ws_real : String,
+  root_ignored_dir : String,
+  rel_dir : String,
+  out : Array[String],
+  dir_budget : Ref[Int32],
+  truncated_dirs : Array[String],
+) -> Unit {
+  if out.length() >= MaxAuditIgnoredEntries || dir_budget.val <= 0 {
+    if !truncated_dirs.contains(root_ignored_dir) {
+      truncated_dirs.push(root_ignored_dir)
+    }
+    return
+  }
+  let clean_dir = strip_trailing_slashes(rel_dir)
+  if clean_dir.is_empty() {
+    return
+  }
+  let abs_dir = "\{ws_real}/\{clean_dir}"
+  // Check whether the ignored directory path itself is a symlink!
+  let dk = @fs.kind(abs_dir, follow_symlink=false) catch { _ => return }
+  if dk is SymLink {
+    if !out.contains(clean_dir) {
+      out.push(clean_dir)
+      dir_budget.val -= 1
+    }
+    return
+  }
+  guard dk is Directory else { return }
+  let dir = @fs.opendir(abs_dir) catch { _ => return }
+  let subdirs : Array[String] = []
+  let files : Array[String] = []
+  let mut hit_cap = false
+  while true {
+    let entry_opt = dir.next(include_hidden=true, include_special=false) catch {
+      _ => break
+    }
+    match entry_opt {
+      None => break
+      Some(entry) => {
+        if out.length() + files.length() >= MaxAuditIgnoredEntries ||
+          files.length() >= dir_budget.val {
+          hit_cap = true
+          break
+        }
+        let name = entry.name
+        let child_rel = "\{clean_dir}/\{name}"
+        let child_abs = "\{ws_real}/\{child_rel}"
+        let ck = @fs.kind(child_abs, follow_symlink=false) catch { _ => continue }
+        match ck {
+          Directory => subdirs.push(child_rel)
+          _ => files.push(child_rel)
+        }
+      }
+    }
+  }
+  dir.close()
+  files.sort()
+  for f in files {
+    if out.length() >= MaxAuditIgnoredEntries || dir_budget.val <= 0 {
+      hit_cap = true
+      break
+    }
+    if !out.contains(f) {
+      out.push(f)
+      dir_budget.val -= 1
+    }
+  }
+  subdirs.sort()
+  for sub in subdirs {
+    if out.length() >= MaxAuditIgnoredEntries || dir_budget.val <= 0 {
+      hit_cap = true
+      break
+    }
+    expand_ignored_dir_entries(
+      ws_real,
+      root_ignored_dir,
+      sub,
+      out,
+      dir_budget,
+      truncated_dirs,
+    )
+  }
+  if hit_cap && !truncated_dirs.contains(root_ignored_dir) {
+    truncated_dirs.push(root_ignored_dir)
+  }
+}
+
+///|
+fn status_xy_is_delete(xy : String) -> Bool {
+  xy.contains("D")
+}
+
+///|
+fn validate_git_dir_arg(git_dir_opt : String?) -> Result[String?, String] {
+  match git_dir_opt {
+    None => Ok(None)
+    Some(raw) => {
+      for c in raw {
+        let code = c.to_int()
+        if code == 0 || code < 32 || code == 127 {
+          return Err("Invalid git_dir: contains control characters")
+        }
+      }
+      let trimmed = raw.trim().to_owned()
+      if trimmed.is_empty() {
+        return Err("Invalid git_dir: must be a non-empty directory path")
+      }
+      if trimmed.has_prefix("-") {
+        return Err("Invalid git_dir: path cannot start with '-'")
+      }
+      Ok(Some(trimmed))
+    }
+  }
+}
+
+///|
+priv struct AuditDiffPrepared {
+  staged_engine : @latticelog.Engine
+  changed_paths : Array[String]
+  snapshot_rev : Int64
+  snapshot_cache_hit : Bool
+  collect_us : Double
+}
+
+///|
+/// Prepare L3 post-audit (`audit_diff`) evaluation engine.
+/// 1. Captures prior cached snapshot (if any) BEFORE force-refreshing, then unions pre-execution
+///    `PkgDep`, `PublicReleasePkg`, and `pkg_by_dir` into the evaluation engine so deleting or
+///    emptying `moon.pkg`/`.guard-policy.json` inside an L3 container can never sever blast-radius edges.
+/// 2. Tracks deletions per target (`deleted_targets` -> `TargetState(p, "deleted")`) for mixed diffs,
+///    renames (`R`), `MD`/`AD`, and OverlayFS whiteouts (missing on disk).
+/// 3. Fail-Closed on ignored-directory walk truncation (`AuditDiffTruncated`).
+async fn prepare_audit_diff_engine(
+  cache : WorkspaceSnapshotCache,
+  ws : String,
+  changed_paths_opt : Array[String]?,
+  git_dir_opt : String?,
+  include_ignored~ : Bool = true,
+  deny_only~ : Bool = true,
+) -> Result[AuditDiffPrepared, String] {
+  let t0 = @bench.monotonic_clock_start()
+  let trimmed_ws = ws.trim().to_owned()
+  if trimmed_ws.is_empty() {
+    return Err("workspace_dir must be a non-empty string")
+  }
+  let valid_git_dir = match validate_git_dir_arg(git_dir_opt) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  match valid_git_dir {
+    Some(gd) => {
+      let gk = @fs.kind(gd) catch {
+        err => return Err("git_dir '\{gd}' is inaccessible: \{err}")
+      }
+      guard gk is Directory else {
+        return Err("git_dir '\{gd}' is not a directory")
+      }
+    }
+    None => ()
+  }
+  let kind = @fs.kind(trimmed_ws) catch {
+    err => return Err("workspace_dir '\{trimmed_ws}' is inaccessible: \{err}")
+  }
+  guard kind is Directory else {
+    return Err("workspace_dir '\{trimmed_ws}' is not a directory")
+  }
+  let ws_norm = strip_win_extended_prefix(trimmed_ws)
+  let ws_real = @fs.realpath(trimmed_ws) catch { _ => trimmed_ws }
+  let ws_real_norm = strip_win_extended_prefix(ws_real)
+
+  // Capture prior snapshot BEFORE force-refresh to preserve pre-container dependency & release graph
+  let prev_snap_opt = cache.peek(ws_real_norm)
+
+  // Always force-refresh manifest snapshot on L3 post-audit
+  let (snap, cache_hit) = cache.get_or_refresh(
+    ws_real_norm,
+    refresh_mode="force",
+  )
+  let base_eng = match snap.snapshot_engine {
+    Some(e) => e
+    None => {
+      let detail = snap.snapshot_error.unwrap_or("snapshot engine unavailable")
+      return Err("Workspace snapshot fail-closed: \{detail}")
+    }
+  }
+
+  let changed_paths : Array[String] = []
+  let deleted_targets : Map[String, Bool] = Map([])
+  let truncated_dirs : Array[String] = []
+  let mut saw_non_delete = false
+  let mut saw_delete = false
+
+  match changed_paths_opt {
+    Some(provided) => {
+      for p in provided {
+        if p.trim().to_owned().is_empty() {
+          return Err("audit_diff 'changed_paths' entries must be non-empty strings")
+        }
+        if !changed_paths.contains(p) {
+          changed_paths.push(p)
+        }
+        // Detect OverlayFS deletion / whiteout (path missing on disk in staged workspace)
+        let (np, init_out, _) = normalize_path_against_ws(p, ws_norm, ws_real_norm)
+        if !init_out {
+          let exists_on_disk : Bool = try {
+            let _ = @fs.kind("\{ws_real_norm}/\{np}", follow_symlink=false)
+            true
+          } catch {
+            _ => false
+          }
+          if !exists_on_disk {
+            deleted_targets[np] = true
+            deleted_targets[p] = true
+            saw_delete = true
+          } else {
+            saw_non_delete = true
+          }
+        } else {
+          saw_non_delete = true
+        }
+      }
+    }
+    None => {
+      let git_args : Array[String] = ["status", "--porcelain=v1", "-z", "-uall"]
+      if include_ignored {
+        git_args.push("--ignored=matching")
+      }
+      let (st_code, st_bytes) = run_git_ro_bytes(
+        ws_real_norm,
+        git_args,
+        git_dir=valid_git_dir,
+      )
+      if st_code == -1 {
+        return Err(
+          "Unable to spawn read-only git in '\{trimmed_ws}' (sandbox restricted or git unavailable); pass explicit changed_paths from host/OverlayFS instead.",
+        )
+      }
+      if st_code != 0 {
+        return Err(
+          "git status failed in '\{trimmed_ws}' (exit=\{st_code}); pass explicit changed_paths or valid git_dir.",
+        )
+      }
+      let entries = parse_status_porcelain_z(st_bytes)
+      for entry in entries {
+        let xy = entry.0
+        let p = entry.1
+        if xy == "!!" && p.has_suffix("/") {
+          let root_dir = strip_trailing_slashes(p)
+          let budget : Ref[Int32] = { val: MaxAuditIgnoredPerDir }
+          expand_ignored_dir_entries(
+            ws_real_norm,
+            root_dir,
+            root_dir,
+            changed_paths,
+            budget,
+            truncated_dirs,
+          )
+          saw_non_delete = true
+        } else {
+          if !p.is_empty() && !changed_paths.contains(p) {
+            changed_paths.push(p)
+          }
+          if status_xy_is_delete(xy) {
+            deleted_targets[p] = true
+            saw_delete = true
+          } else {
+            saw_non_delete = true
+          }
+          match entry.2 {
+            Some(orig) if !orig.is_empty() => {
+              if !changed_paths.contains(orig) {
+                changed_paths.push(orig)
+              }
+              // Rename (`R`) removes `orig` from its original package!
+              if xy.contains("R") {
+                deleted_targets[orig] = true
+                saw_delete = true
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+    }
+  }
+
+  changed_paths.sort()
+  truncated_dirs.sort()
+  let staged = base_eng.fork() catch {
+    err => return Err(format_datalog_error(err))
+  }
+  let mode_str = if deny_only { "deny_only" } else { "with_repo_allow" }
+  let _ = staged.add_fact("PolicyMode", [Str(mode_str)]) catch { _ => false }
+
+  // Union pre-execution snapshot facts (if cached) so container-side deletion/emptying
+  // of `moon.pkg` or `.guard-policy.json` cannot erase blast-radius edges during audit_diff!
+  let merged_pkg_by_dir : Map[String, String] = Map([])
+  for k, v in snap.pkg_by_dir {
+    merged_pkg_by_dir[k] = v
+  }
+  match prev_snap_opt {
+    Some(prev) => {
+      for edge in prev.all_pkg_deps {
+        let _ = staged.add_fact("PkgDep", [Str(edge.0), Str(edge.1)]) catch {
+          _ => false
+        }
+      }
+      for rpkg in prev.release_pkgs {
+        let _ = staged.add_fact("PublicReleasePkg", [Str(rpkg)]) catch {
+          _ => false
+        }
+      }
+      for k, v in prev.pkg_by_dir {
+        if merged_pkg_by_dir.get(k) is None {
+          merged_pkg_by_dir[k] = v
+        }
+      }
+    }
+    None => ()
+  }
+
+  for td in truncated_dirs {
+    let _ = staged.add_fact("AuditDiffTruncated", [Str(td)]) catch { _ => false }
+  }
+
+  let op_kind = if saw_delete && !saw_non_delete { "delete" } else { "write" }
+  let detail = if snap.corrupt_manifests.is_empty() {
+    "audit_diff (\{changed_paths.length()} changed path(s))"
+  } else {
+    "audit_diff (\{changed_paths.length()} changed path(s), \{snap.corrupt_manifests.length()} corrupt manifest(s))"
+  }
+  let _ = staged.add_fact("Request", [
+    Str("audit_diff"),
+    Str(detail),
+    Str(op_kind),
+  ]) catch {
+    _ => false
+  }
+
+  if changed_paths.is_empty() && truncated_dirs.is_empty() {
+    let _ = staged.add_fact("CleanDiff", []) catch { _ => false }
+  } else if !changed_paths.is_empty() {
+    // Do NOT invoke per-file git status inside audit_diff (changed paths already known,
+    // and caller may have passed OverlayFS changed_paths without git!)
+    match
+      inject_targets_into_engine(
+        staged,
+        ws_norm,
+        ws_real_norm,
+        snap,
+        changed_paths,
+        op_kind,
+        [],
+        false,
+        pkg_by_dir_override=Some(merged_pkg_by_dir),
+        deleted_targets=Some(deleted_targets),
+      ) {
+      Ok(_) => ()
+      Err(msg) => return Err(msg)
+    }
+  }
+
+  let collect_us = round2(@bench.monotonic_clock_end(t0))
+  Ok({
+    staged_engine: staged,
+    changed_paths,
+    snapshot_rev: snap.snapshot_rev,
+    snapshot_cache_hit: cache_hit,
+    collect_us,
+  })
 }

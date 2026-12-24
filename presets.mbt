@@ -20,6 +20,11 @@ let workspace_guard_program : String =
   #|rel FileInPkg(path: Str, pkg: Str).
   #|rel PublicReleasePkg(pkg: Str).
   #|rel TargetRiskSignal(path: Str, sig: Str, weight: Int).
+  #|rel ManifestParseError(pkg_dir: Str, path: Str).
+  #|rel SymlinkCycle(path: Str).
+  #|rel InvalidPathSyntax(path: Str, reason: Str).
+  #|rel AuditDiffTruncated(path: Str).
+  #|rel CleanDiff().
   #|
   #|// --- Normalized structural path predicates ---
   #|rel OutsideWorkspace(path: Str).
@@ -122,6 +127,10 @@ let workspace_guard_program : String =
   #|  Request(_, _, "delete"),
   #|  ReleaseImpact(p, r),
   #|  not UserMentionedPath(r).
+  #|DenyReason("transitive_release_impact", p) :-
+  #|  TargetState(p, "deleted"),
+  #|  ReleaseImpact(p, r),
+  #|  not UserMentionedPath(r).
   #|DenyReason("transitive_release_impact_write", p) :-
   #|  Request(_, _, "write"),
   #|  ReleaseImpact(p, r),
@@ -130,9 +139,17 @@ let workspace_guard_program : String =
   #|  Request(_, _, "delete"),
   #|  TransitiveDepImpact(p, d),
   #|  not UserMentionedPath(d).
+  #|DenyReason("delete_depended_pkg_file", p) :-
+  #|  TargetState(p, "deleted"),
+  #|  TransitiveDepImpact(p, d),
+  #|  not UserMentionedPath(d).
   #|DenyReason("compound_risk_threshold", p) :-
   #|  TotalRiskScore(p, s),
   #|  s >= 70.
+  #|DenyReason("corrupt_manifest", p) :- ManifestParseError(_, p).
+  #|DenyReason("symlink_cycle", p) :- SymlinkCycle(p).
+  #|DenyReason("invalid_path_syntax", p) :- InvalidPathSyntax(p, _).
+  #|DenyReason("audit_diff_truncated", p) :- AuditDiffTruncated(p).
   #|
   #|// --- Honest ESCALATE rules ---
   #|rel AnyRestriction().
@@ -181,7 +198,8 @@ let workspace_guard_program : String =
   #|  Target(p).
   #|EscalateReason("no_targets_parsed", d) :-
   #|  Request(_, d, _),
-  #|  not AnyTarget().
+  #|  not AnyTarget(),
+  #|  not CleanDiff().
   #|
   #|// --- Pure structural ALLOW ---
   #|rel SafeTarget(p: Str).
@@ -196,7 +214,9 @@ let workspace_guard_program : String =
   #|  not PathTraversal(p),
   #|  not SecretPath(p),
   #|  not ProtectedFile(p),
-  #|  not TouchedLinkReach(p, _).
+  #|  not TouchedLinkReach(p, _),
+  #|  not SymlinkCycle(p),
+  #|  not InvalidPathSyntax(p, _).
   #|
   #|rel AnyTarget().
   #|AnyTarget() :- Target(_).
@@ -215,6 +235,7 @@ let workspace_guard_program : String =
   #|Decision("escalate") :- not HasDeny(), HasEscalate().
   #|Decision("escalate") :- not HasDeny(), not HasEscalate(), UnsafeUnclassifiedTarget(_).
   #|Decision("allow") :- not HasDeny(), not HasEscalate(), AnyTarget(), not UnsafeUnclassifiedTarget(_).
+  #|Decision("allow") :- not HasDeny(), not HasEscalate(), not AnyTarget(), CleanDiff().
 
 ///|
 let sbom_audit_program : String =
@@ -473,6 +494,30 @@ fn build_workspace_guard_shred_spec() -> @latticelog.ShredSpec {
       cols=[Field("path"), Field("sig"), Field("weight")],
       optional=true,
     ),
+    @latticelog.ShredRule::new(
+      path=[Field("facts"), Field("manifest_parse_errors"), EachElem],
+      rel="ManifestParseError",
+      cols=[Field("pkg_dir"), Field("path")],
+      optional=true,
+    ),
+    @latticelog.ShredRule::new(
+      path=[Field("facts"), Field("symlink_cycles"), EachElem],
+      rel="SymlinkCycle",
+      cols=[SelfVal],
+      optional=true,
+    ),
+    @latticelog.ShredRule::new(
+      path=[Field("facts"), Field("invalid_path_syntax"), EachElem],
+      rel="InvalidPathSyntax",
+      cols=[Field("path"), Field("reason")],
+      optional=true,
+    ),
+    @latticelog.ShredRule::new(
+      path=[Field("facts"), Field("audit_diff_truncated"), EachElem],
+      rel="AuditDiffTruncated",
+      cols=[SelfVal],
+      optional=true,
+    ),
   ])
 }
 
@@ -664,7 +709,7 @@ fn lookup_preset(name : String) -> PresetDef? {
         name: "workspace_guard",
         program: workspace_guard_program,
         shred_spec: build_workspace_guard_shred_spec(),
-        shred_hint: "{request:{tool_name,detail,op_kind},facts:{policy_mode,targets,path_props,user_mentioned_paths,intent_restrictions,command_flags,symlink_edges,pkg_deps,file_pkgs,public_release_pkgs,target_risk_signals}}",
+        shred_hint: "{request:{tool_name,detail,op_kind},facts:{policy_mode,targets,path_props,user_mentioned_paths,intent_restrictions,command_flags,symlink_edges,pkg_deps,file_pkgs,public_release_pkgs,target_risk_signals,manifest_parse_errors,symlink_cycles,invalid_path_syntax,audit_diff_truncated}}",
       })
     "sbom_audit" =>
       Some({
