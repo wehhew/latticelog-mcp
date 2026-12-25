@@ -24,6 +24,8 @@ let workspace_guard_program : String =
   #|rel SymlinkCycle(path: Str).
   #|rel InvalidPathSyntax(path: Str, reason: Str).
   #|rel AuditDiffTruncated(path: Str).
+  #|rel ManifestDeleted(path: Str).
+  #|rel UnverifiedManifestChange(path: Str).
   #|rel CleanDiff().
   #|
   #|// --- Normalized structural path predicates ---
@@ -150,6 +152,8 @@ let workspace_guard_program : String =
   #|DenyReason("symlink_cycle", p) :- SymlinkCycle(p).
   #|DenyReason("invalid_path_syntax", p) :- InvalidPathSyntax(p, _).
   #|DenyReason("audit_diff_truncated", p) :- AuditDiffTruncated(p).
+  #|DenyReason("deleted_manifest", p) :- ManifestDeleted(p).
+  #|DenyReason("unverified_manifest_change", p) :- UnverifiedManifestChange(p).
   #|
   #|// --- Honest ESCALATE rules ---
   #|rel AnyRestriction().
@@ -515,6 +519,18 @@ fn build_workspace_guard_shred_spec() -> @latticelog.ShredSpec {
     @latticelog.ShredRule::new(
       path=[Field("facts"), Field("audit_diff_truncated"), EachElem],
       rel="AuditDiffTruncated",
+      cols=[SelfVal],
+      optional=true,
+    ),
+    @latticelog.ShredRule::new(
+      path=[Field("facts"), Field("manifest_deleted"), EachElem],
+      rel="ManifestDeleted",
+      cols=[SelfVal],
+      optional=true,
+    ),
+    @latticelog.ShredRule::new(
+      path=[Field("facts"), Field("unverified_manifest_changes"), EachElem],
+      rel="UnverifiedManifestChange",
       cols=[SelfVal],
       optional=true,
     ),

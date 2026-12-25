@@ -1296,10 +1296,13 @@ fn parse_status_porcelain_z(raw : Bytes) -> Array[(String, String, String?)] {
 /// Single-path on-demand git state classification for destructive (`delete` / `write`) checks.
 /// Handles BOTH file targets and directory targets (`rm -r core` matches dirty/untracked `core/*`).
 /// Never caches on `.git/index` mtime (avoids Fail-Open on unstaged working-tree edits).
+/// Returns `(state, git_calls_used)` — avoids spawning `git ls-files` for regular/missing files
+/// since `git status --porcelain=v1 -z --ignored=matching -uall -- <path>` already distinguishes
+/// untracked (`??`), ignored (`!!`), and dirty entries; only clean directories probe `git ls-files`.
 async fn classify_single_path_git_state(
   ws_real : String,
   rel_path : String,
-) -> Result[String, String] {
+) -> Result[(String, Int32), String] {
   let clean_rel = strip_trailing_slashes(norm_slash(rel_path))
   let dir_prefix = "\{clean_rel}/"
   let (st_code, st_bytes) = run_git_ro_bytes(
@@ -1314,9 +1317,9 @@ async fn classify_single_path_git_state(
   if st_code != 0 {
     // Not a git repository: fail-safe classification based on filesystem presence
     if @fs.exists("\{ws_real}/\{clean_rel}") {
-      return Ok("untracked")
+      return Ok(("untracked", 1))
     }
-    return Ok("missing")
+    return Ok(("missing", 1))
   }
   let entries = parse_status_porcelain_z(st_bytes)
   let mut saw_dirty = false
@@ -1346,22 +1349,37 @@ async fn classify_single_path_git_state(
   }
   // Strictest state wins for directory targets (dirty > untracked > ignored)
   if saw_dirty {
-    return Ok("dirty")
+    return Ok(("dirty", 1))
   }
   if saw_untracked {
-    return Ok("untracked")
+    return Ok(("untracked", 1))
   }
   if saw_ignored {
-    return Ok("ignored")
+    return Ok(("ignored", 1))
   }
-  let (ls_code, ls_bytes) = run_git_ro_bytes(
-    ws_real,
-    ["ls-files", "-z", "--", clean_rel],
-  )
-  if ls_code == 0 && ls_bytes.length() > 0 {
-    Ok("clean_tracked")
-  } else {
-    Ok("missing")
+  // Empty `git status --ignored=matching -uall` in a valid git repo:
+  // - Non-existent path -> "missing" (0 extra git calls)
+  // - Existing non-directory (regular file / symlink) -> "clean_tracked" (0 extra git calls)
+  // - Existing directory -> check `git ls-files` to distinguish clean tracked dir vs empty untracked dir
+  let fk_opt : @fs.FileKind? = try {
+    Some(@fs.kind("\{ws_real}/\{clean_rel}", follow_symlink=false))
+  } catch {
+    _ => None
+  }
+  match fk_opt {
+    None => Ok(("missing", 1))
+    Some(Directory) => {
+      let (ls_code, ls_bytes) = run_git_ro_bytes(
+        ws_real,
+        ["ls-files", "-z", "--", clean_rel],
+      )
+      if ls_code == 0 && ls_bytes.length() > 0 {
+        Ok(("clean_tracked", 2))
+      } else {
+        Ok(("missing", 2))
+      }
+    }
+    Some(_) => Ok(("clean_tracked", 1))
   }
 }
 
@@ -2006,6 +2024,7 @@ async fn inject_targets_into_engine(
     }
 
     // Demand-driven single-path git state: ONLY on destructive ops without static redline
+    let mut git_calls_for_target : Int32 = 0
     let state = if any_outside || traversal {
       "outside"
     } else if !use_git_state {
@@ -2016,7 +2035,10 @@ async fn inject_targets_into_engine(
       }
     } else if is_destructive && !static_redline {
       match classify_single_path_git_state(ws_real_norm, norm_p) {
-        Ok(st) => st
+        Ok((st, calls)) => {
+          git_calls_for_target = calls
+          st
+        }
         Err(msg) => return Err(msg)
       }
     } else if !is_destructive {
@@ -2062,10 +2084,15 @@ async fn inject_targets_into_engine(
         Int(30L),
       ])
     }
-    // Single-path git log ONLY on destructive ops when another signal or real package ownership exists
+    // Single-path git log ONLY on destructive ops when budget < 2, path is tracked/dirty,
+    // and another signal or real package ownership exists (hard cap: <= 2 git spawns per target).
     if use_git_state &&
       is_destructive &&
       !static_redline &&
+      git_calls_for_target < 2 &&
+      state != "missing" &&
+      state != "untracked" &&
+      state != "ignored" &&
       !is_in_auto_clean_dir(norm_p, snap.auto_clean_dirs) &&
       (has_auth_sig || has_api_sig || target_in_pkg) {
       if is_single_path_hot_commit(ws_real_norm, norm_p) {
@@ -2203,19 +2230,34 @@ async fn prepare_scan_workspace_engine(
 const MaxAuditIgnoredPerDir : Int32 = 512
 
 ///|
+fn is_manifest_file_path(p : String) -> Bool {
+  let base = basename_posix(ascii_lower(strip_trailing_slashes(norm_slash(p))))
+  base == "moon.pkg" ||
+  base == "moon.pkg.json" ||
+  base == "moon.mod" ||
+  base == "moon.mod.json" ||
+  base == ".guard-policy.json" ||
+  base == ".guard-release.json"
+}
+
+///|
 /// Bounded recursive walk inside a git-collapsed ignored directory (`!! dir/`) so
 /// `audit_diff` detects malicious symlinks or secrets hidden under `.gitignore` rules.
-/// Fail-Closed: enforces BOTH per-dir (`512`) and total (`2048`) caps; any truncation records
-/// the truncated root in `truncated_dirs` -> `AuditDiffTruncated` -> `DenyReason("audit_diff_truncated")`.
+/// Fail-Closed: charges BOTH files AND subdirectories against per-dir (`512`) and total (`2048`)
+/// traversal budgets so an adversarial empty-directory tree cannot bypass truncation caps.
+/// Any truncation records `root_ignored_dir` -> `AuditDiffTruncated` -> `DenyReason("audit_diff_truncated")`.
 async fn expand_ignored_dir_entries(
   ws_real : String,
   root_ignored_dir : String,
   rel_dir : String,
   out : Array[String],
   dir_budget : Ref[Int32],
+  total_budget : Ref[Int32],
   truncated_dirs : Array[String],
 ) -> Unit {
-  if out.length() >= MaxAuditIgnoredEntries || dir_budget.val <= 0 {
+  if out.length() >= MaxAuditIgnoredEntries ||
+    dir_budget.val <= 0 ||
+    total_budget.val <= 0 {
     if !truncated_dirs.contains(root_ignored_dir) {
       truncated_dirs.push(root_ignored_dir)
     }
@@ -2232,6 +2274,7 @@ async fn expand_ignored_dir_entries(
     if !out.contains(clean_dir) {
       out.push(clean_dir)
       dir_budget.val -= 1
+      total_budget.val -= 1
     }
     return
   }
@@ -2248,10 +2291,14 @@ async fn expand_ignored_dir_entries(
       None => break
       Some(entry) => {
         if out.length() + files.length() >= MaxAuditIgnoredEntries ||
-          files.length() >= dir_budget.val {
+          dir_budget.val <= 0 ||
+          total_budget.val <= 0 {
           hit_cap = true
           break
         }
+        // Charge EVERY discovered entry (including subdirectories) against BOTH budgets
+        dir_budget.val -= 1
+        total_budget.val -= 1
         let name = entry.name
         let child_rel = "\{clean_dir}/\{name}"
         let child_abs = "\{ws_real}/\{child_rel}"
@@ -2266,18 +2313,19 @@ async fn expand_ignored_dir_entries(
   dir.close()
   files.sort()
   for f in files {
-    if out.length() >= MaxAuditIgnoredEntries || dir_budget.val <= 0 {
+    if out.length() >= MaxAuditIgnoredEntries {
       hit_cap = true
       break
     }
     if !out.contains(f) {
       out.push(f)
-      dir_budget.val -= 1
     }
   }
   subdirs.sort()
   for sub in subdirs {
-    if out.length() >= MaxAuditIgnoredEntries || dir_budget.val <= 0 {
+    if out.length() >= MaxAuditIgnoredEntries ||
+      dir_budget.val <= 0 ||
+      total_budget.val <= 0 {
       hit_cap = true
       break
     }
@@ -2287,6 +2335,7 @@ async fn expand_ignored_dir_entries(
       sub,
       out,
       dir_budget,
+      total_budget,
       truncated_dirs,
     )
   }
@@ -2335,11 +2384,18 @@ priv struct AuditDiffPrepared {
 ///|
 /// Prepare L3 post-audit (`audit_diff`) evaluation engine.
 /// 1. Captures prior cached snapshot (if any) BEFORE force-refreshing, then unions pre-execution
-///    `PkgDep`, `PublicReleasePkg`, and `pkg_by_dir` into the evaluation engine so deleting or
-///    emptying `moon.pkg`/`.guard-policy.json` inside an L3 container can never sever blast-radius edges.
-/// 2. Tracks deletions per target (`deleted_targets` -> `TargetState(p, "deleted")`) for mixed diffs,
+///    `PkgDep`, `PublicReleasePkg`, and `pkg_by_dir` into the evaluation engine.
+/// 2. Cold-process manifest recovery & fail-closed defense:
+///    - Any deleted manifest (`moon.pkg*`, `moon.mod*`, `.guard-policy.json`, `.guard-release.json`)
+///      always emits `ManifestDeleted(path)` -> `DenyReason("deleted_manifest", path)`.
+///    - In auto-git mode (or when caller supplies host-trusted `git_dir`), recovers baseline `HEAD`
+///      manifests via hardened `git show HEAD:<rel>` and re-resolves the full dependency graph so
+///      deleting or emptying `moon.pkg` in a cold process can never sever `transitive_release_impact`.
+///    - In cold gitless OverlayFS mode (`changed_paths` without `git_dir` and no cached baseline),
+///      any modified manifest emits `UnverifiedManifestChange(path)` -> `DenyReason("unverified_manifest_change", path)`.
+/// 3. Tracks deletions per target (`deleted_targets` -> `TargetState(p, "deleted")`) for mixed diffs,
 ///    renames (`R`), `MD`/`AD`, and OverlayFS whiteouts (missing on disk).
-/// 3. Fail-Closed on ignored-directory walk truncation (`AuditDiffTruncated`).
+/// 4. Fail-Closed on ignored-directory walk truncation (`AuditDiffTruncated`, counting both files & dirs).
 async fn prepare_audit_diff_engine(
   cache : WorkspaceSnapshotCache,
   ws : String,
@@ -2396,6 +2452,7 @@ async fn prepare_audit_diff_engine(
 
   let changed_paths : Array[String] = []
   let deleted_targets : Map[String, Bool] = Map([])
+  let newly_added_targets : Map[String, Bool] = Map([])
   let truncated_dirs : Array[String] = []
   let mut saw_non_delete = false
   let mut saw_delete = false
@@ -2451,6 +2508,7 @@ async fn prepare_audit_diff_engine(
         )
       }
       let entries = parse_status_porcelain_z(st_bytes)
+      let total_ignored_budget : Ref[Int32] = { val: MaxAuditIgnoredEntries }
       for entry in entries {
         let xy = entry.0
         let p = entry.1
@@ -2463,12 +2521,16 @@ async fn prepare_audit_diff_engine(
             root_dir,
             changed_paths,
             budget,
+            total_ignored_budget,
             truncated_dirs,
           )
           saw_non_delete = true
         } else {
           if !p.is_empty() && !changed_paths.contains(p) {
             changed_paths.push(p)
+          }
+          if xy == "??" || xy == "A " || xy == " A" {
+            newly_added_targets[p] = true
           }
           if status_xy_is_delete(xy) {
             deleted_targets[p] = true
@@ -2527,6 +2589,126 @@ async fn prepare_audit_diff_engine(
       }
     }
     None => ()
+  }
+
+  // Cold-process L3 manifest protection & read-only HEAD recovery:
+  // Defends against container deleting or emptying `moon.pkg*` / `moon.mod*` / `.guard-*.json`
+  // even when `audit_diff` runs in a fresh cold process with `prev_snap_opt == None`.
+  let changed_manifests : Array[(String, Bool)] = []
+  let seen_changed_mf : Map[String, Bool] = Map([])
+  for cp in changed_paths {
+    let (np, init_out, trav) = normalize_path_against_ws(
+      cp,
+      ws_norm,
+      ws_real_norm,
+    )
+    if !init_out &&
+      !trav &&
+      validate_user_input_path(cp) is None &&
+      is_manifest_file_path(np) &&
+      !seen_changed_mf.contains(np) {
+      seen_changed_mf[np] = true
+      let is_del = deleted_targets.get(np) is Some(true) ||
+        deleted_targets.get(cp) is Some(true)
+      changed_manifests.push((np, is_del))
+    }
+  }
+  if !changed_manifests.is_empty() {
+    let can_use_head_git = changed_paths_opt is None || valid_git_dir is Some(_)
+    let merged_modules : Array[(String, String)] = []
+    let merged_existing_pkgs : Map[String, Bool] = Map([])
+    let merged_pkg_imports : Array[(String, Array[String])] = []
+    for _, rec in snap.manifest_records {
+      match rec.parsed {
+        ModOk(m) => merged_modules.push((rec.rel_dir, m))
+        PkgOk(pkg_name, raw_imports) => {
+          merged_existing_pkgs[pkg_name] = true
+          merged_pkg_imports.push((pkg_name, raw_imports))
+        }
+        _ => ()
+      }
+    }
+    for _, pkg_name in merged_pkg_by_dir {
+      merged_existing_pkgs[pkg_name] = true
+    }
+
+    let mut recovered_any_head = false
+    for pair in changed_manifests {
+      let mf_rel = pair.0
+      let is_del = pair.1
+      if is_del {
+        let _ = staged.add_fact("ManifestDeleted", [Str(mf_rel)]) catch {
+          _ => false
+        }
+      }
+      let base = basename_posix(ascii_lower(mf_rel))
+      let d_raw = dirname_posix(mf_rel)
+      let rel_dir = if d_raw == "." { "" } else { d_raw }
+      if can_use_head_git {
+        let (code, txt) = run_git_ro(
+          ws_real_norm,
+          ["show", "HEAD:\{mf_rel}"],
+          git_dir=valid_git_dir,
+        )
+        if code == 0 {
+          recovered_any_head = true
+          if base == ".guard-policy.json" || base == ".guard-release.json" {
+            match parse_guard_policy_strict(txt) {
+              Ok((_, rp)) =>
+                for rpkg in rp {
+                  let _ = staged.add_fact("PublicReleasePkg", [Str(rpkg)]) catch {
+                    _ => false
+                  }
+                }
+              Err(_) => ()
+            }
+          } else if base == "moon.mod" || base == "moon.mod.json" {
+            match parse_moon_mod_strict(txt, base == "moon.mod.json") {
+              Ok(mod_name) => merged_modules.push((rel_dir, mod_name))
+              Err(_) => ()
+            }
+          } else if base == "moon.pkg" || base == "moon.pkg.json" {
+            let pkg_name = if rel_dir.is_empty() { "root" } else { rel_dir }
+            merged_pkg_by_dir[rel_dir] = pkg_name
+            merged_existing_pkgs[pkg_name] = true
+            match parse_moon_pkg_strict(txt, base == "moon.pkg.json") {
+              Ok(raw_imports) =>
+                merged_pkg_imports.push((pkg_name, raw_imports))
+              Err(_) => ()
+            }
+          }
+        } else if !is_del &&
+          prev_snap_opt is None &&
+          !(newly_added_targets.get(mf_rel) is Some(true)) {
+          let _ = staged.add_fact("UnverifiedManifestChange", [Str(mf_rel)]) catch {
+            _ => false
+          }
+        }
+      } else if !is_del && prev_snap_opt is None {
+        let _ = staged.add_fact("UnverifiedManifestChange", [Str(mf_rel)]) catch {
+          _ => false
+        }
+      }
+    }
+    if recovered_any_head {
+      // Re-resolve ALL packages against merged `(modules, existing_pkgs)` so upstream packages
+      // importing a deleted `mid` package ALSO recover their `PkgDep(upstream, mid)` edges!
+      for entry in merged_pkg_imports {
+        let pkg_name = entry.0
+        let raw_imports = entry.1
+        let resolved = resolve_raw_imports_to_deps(
+          pkg_name,
+          raw_imports,
+          merged_modules,
+          merged_existing_pkgs,
+        )
+        for dep in resolved {
+          let _ = staged.add_fact("PkgDep", [Str(pkg_name), Str(dep)]) catch {
+            _ => false
+          }
+        }
+      }
+    }
   }
 
   for td in truncated_dirs {

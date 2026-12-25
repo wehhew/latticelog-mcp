@@ -1,5 +1,6 @@
 import {
   "wehhew/latticelog",
+  "moonbitlang/core/async",
   "moonbitlang/core/async/fs",
   "moonbitlang/core/async/process",
   "moonbitlang/core/async/stdio",
@@ -8,10 +9,6 @@ import {
   "moonbitlang/core/env",
   "moonbitlang/core/json",
 }
-
-import {
-  "moonbitlang/core/async",
-} for "wbtest"
 
 pkgtype(kind: "executable")
 

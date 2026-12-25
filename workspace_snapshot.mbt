@@ -20,9 +20,37 @@ const MaxWorkspaceSnapshots : Int32 = 8
 const RootSentinelPkg : String = "<repo-root>"
 
 ///|
+const SnapshotIoWorkers : Int = 12
+
+///|
+const SmallRepoFullHashThreshold : Int = 64
+
+///|
+priv enum ParsedManifest {
+  ModOk(String)
+  PkgOk(String, Array[String])
+  PolicyOk(Array[String], Array[String])
+  ParseFailed
+}
+
+///|
+priv struct ManifestRecord {
+  rel_dir : String
+  rel_path : String
+  ctime_sec : Int64
+  ctime_nsec : Int32
+  content_hash : String
+  parsed : ParsedManifest
+}
+
+///|
 priv struct WorkspaceSnapshot {
   ws_real_norm : String
-  manifest_hashes : Map[String, String]
+  manifest_records : Map[String, ManifestRecord]
+  manifest_paths : Array[String]
+  dir_ctimes : Map[String, (Int64, Int32)]
+  dir_paths : Array[String]
+  recently_changed : Map[String, Bool]
   last_good_deps : Map[String, Array[(String, String)]]
   last_good_modules : Map[String, (String, String)]
   last_good_auto_clean : Map[String, Array[String]]
@@ -92,11 +120,6 @@ fn fingerprint_bytes(bytes : Bytes) -> String {
     h = (h ^ b.to_uint64()) * prime
   }
   "\{bytes.length()}:\{h}"
-}
-
-///|
-fn fingerprint_text(s : String) -> String {
-  fingerprint_bytes(@utf8.encode(s))
 }
 
 ///|
@@ -625,113 +648,270 @@ fn is_skipped_manifest_dir(name : String) -> Bool {
 }
 
 ///|
-/// Fast directory walk discovering ONLY manifest files (`moon.mod`, `moon.mod.json`,
-/// `moon.pkg`, `moon.pkg.json`) using `opendir` + `Directory::next()` (`d_type` fast path).
-/// Never traverses symlinked directories and never collects ordinary `.mbt` source files.
-async fn discover_moon_manifests_rec(
-  ws_real : String,
-  rel_dir : String,
-  out : Array[(String, String)],
+/// Run `f(i)` for `i in 0..<count` across up to `worker_count` concurrent async tasks.
+/// Uses a shared cooperative index counter so only `<= worker_count` tasks & OS workers are active.
+async fn parallel_for_indices(
+  count : Int,
+  worker_count : Int,
+  f : async (Int) -> Unit,
 ) -> Unit {
-  let abs_dir = if rel_dir.is_empty() { ws_real } else { "\{ws_real}/\{rel_dir}" }
-  let dir = @fs.opendir(abs_dir) catch { _ => return }
-  let subdirs : Array[String] = []
-  let local_manifests : Array[String] = []
-  while true {
-    let entry_opt = dir.next(include_hidden=false, include_special=false) catch {
-      _ => break
+  if count <= 0 {
+    return
+  }
+  let n_workers = if count < worker_count { count } else { worker_count }
+  if n_workers <= 1 {
+    for i = 0; i < count; i = i + 1 {
+      f(i)
     }
-    match entry_opt {
-      None => break
-      Some(entry) => {
-        let name = entry.name
-        if is_skipped_manifest_dir(name) {
-          continue
+    return
+  }
+  let next_idx : Ref[Int] = { val: 0 }
+  @async.with_task_group(group => {
+    for _w = 0; _w < n_workers; _w = _w + 1 {
+      group.spawn_bg(() => {
+        while true {
+          let i = next_idx.val
+          if i >= count {
+            break
+          }
+          next_idx.val = i + 1
+          f(i)
         }
-        if name == "moon.mod" ||
-          name == "moon.mod.json" ||
-          name == "moon.pkg" ||
-          name == "moon.pkg.json" {
-          local_manifests.push(name)
-        } else if entry.is_dir {
-          let child_rel = if rel_dir.is_empty() {
-            name
-          } else {
-            "\{rel_dir}/\{name}"
-          }
-          // Never follow symlinked directories during manifest discovery
-          let k = @fs.kind("\{ws_real}/\{child_rel}", follow_symlink=false) catch {
-            _ => continue
-          }
-          if k is Directory {
-            subdirs.push(child_rel)
+      })
+    }
+  })
+}
+
+///|
+/// Concurrent level-by-level BFS discovering ONLY manifest files (`moon.mod`, `moon.mod.json`,
+/// `moon.pkg`, `moon.pkg.json`) and recording directory `ctime`s.
+/// Uses `DirectoryEntry.is_dir` (guaranteed non-symlink by `moonbitlang/core/async/fs`) so
+/// symlinked directories are never traversed and zero ordinary `.mbt` files are opened.
+/// When `known_dirs_opt` is `Some(known)`, subdirectories already tracked in `known` are NOT
+/// re-descended (they are checked independently in O(1) via flat `dir_ctimes`).
+async fn discover_moon_manifests_from_frontier(
+  ws_real : String,
+  initial_frontier : Array[String],
+  known_dirs_opt : Map[String, (Int64, Int32)]?,
+  out_manifests : Array[(String, String)],
+  out_dir_ctimes : Map[String, (Int64, Int32)],
+) -> Unit {
+  let mut frontier : Array[String] = initial_frontier
+  while !frontier.is_empty() {
+    let batch = frontier
+    let n = batch.length()
+    let per_dir_manifests : Array[Array[(String, String)]] = Array::makei(
+      n,
+      fn(_) { [] },
+    )
+    let per_dir_subdirs : Array[Array[String]] = Array::makei(n, fn(_) { [] })
+    let per_dir_ctimes : Array[(Int64, Int32)?] = Array::make(n, None)
+    parallel_for_indices(n, SnapshotIoWorkers, async fn(i) {
+      let rel_dir = batch[i]
+      let abs_dir = if rel_dir.is_empty() {
+        ws_real
+      } else {
+        "\{ws_real}/\{rel_dir}"
+      }
+      let ct_opt : (Int64, Int32)? = try {
+        let ct = @fs.ctime(abs_dir, follow_symlink=false)
+        Some((ct.sec(), ct.subsec_nanos()))
+      } catch {
+        _ => None
+      }
+      per_dir_ctimes[i] = ct_opt
+      let dir = @fs.opendir(abs_dir) catch { _ => return }
+      let local_mfs : Array[String] = []
+      let local_subs : Array[String] = []
+      while true {
+        let entry_opt = dir.next(include_hidden=false, include_special=false) catch {
+          _ => break
+        }
+        match entry_opt {
+          None => break
+          Some(entry) => {
+            let name = entry.name
+            if is_skipped_manifest_dir(name) {
+              continue
+            }
+            if name == "moon.mod" ||
+              name == "moon.mod.json" ||
+              name == "moon.pkg" ||
+              name == "moon.pkg.json" {
+              local_mfs.push(name)
+            } else if entry.is_dir {
+              let child_rel = if rel_dir.is_empty() {
+                name
+              } else {
+                "\{rel_dir}/\{name}"
+              }
+              let already_known = match known_dirs_opt {
+                Some(known) => known.contains(child_rel)
+                None => false
+              }
+              if !already_known {
+                local_subs.push(child_rel)
+              }
+            }
           }
         }
       }
+      dir.close()
+      local_mfs.sort()
+      for mf in local_mfs {
+        let mf_rel = if rel_dir.is_empty() { mf } else { "\{rel_dir}/\{mf}" }
+        per_dir_manifests[i].push((rel_dir, mf_rel))
+      }
+      local_subs.sort()
+      for sub in local_subs {
+        per_dir_subdirs[i].push(sub)
+      }
+    })
+    let next_frontier : Array[String] = []
+    for i = 0; i < n; i = i + 1 {
+      let rel_dir = batch[i]
+      match per_dir_ctimes[i] {
+        Some(ct) => out_dir_ctimes[rel_dir] = ct
+        None => ()
+      }
+      for pair in per_dir_manifests[i] {
+        out_manifests.push(pair)
+      }
+      for sub in per_dir_subdirs[i] {
+        next_frontier.push(sub)
+      }
     }
-  }
-  dir.close()
-  local_manifests.sort()
-  for mf in local_manifests {
-    let mf_rel = if rel_dir.is_empty() { mf } else { "\{rel_dir}/\{mf}" }
-    out.push((rel_dir, mf_rel))
-  }
-  subdirs.sort()
-  for sub in subdirs {
-    discover_moon_manifests_rec(ws_real, sub, out)
+    frontier = next_frontier
   }
 }
 
 ///|
-/// Read a manifest file ONLY if `@fs.kind(..., follow_symlink=false)` is `Regular`.
-/// Rejects symlinks, FIFOs, devices, and directories without opening them (prevents symlink DoS / outside reads).
-/// Returns `Ok(text)` or `Err(sentinel)` where sentinel is `"<non_regular>"` or `"<unreadable>"`.
-async fn read_regular_manifest_text(abs_p : String) -> Result[String, String] {
+/// Read and parse a single manifest file ONLY if `@fs.kind(..., follow_symlink=false)` is `Regular`.
+/// Rejects symlinks, FIFOs, devices, and directories without opening them.
+async fn read_and_parse_manifest(
+  ws_real_norm : String,
+  rel_dir : String,
+  mf_rel : String,
+) -> ManifestRecord {
+  let abs_p = "\{ws_real_norm}/\{mf_rel}"
   let k_opt : @fs.FileKind? = try {
     Some(@fs.kind(abs_p, follow_symlink=false))
   } catch {
     _ => None
   }
-  match k_opt {
-    Some(Regular) =>
-      try {
-        Ok(@fs.read_text(abs_p))
-      } catch {
-        _ => Err("<unreadable>")
-      }
-    _ => Err("<non_regular>")
+  guard k_opt is Some(Regular) else {
+    return {
+      rel_dir,
+      rel_path: mf_rel,
+      ctime_sec: 0L,
+      ctime_nsec: 0,
+      content_hash: "<non_regular>",
+      parsed: ParseFailed,
+    }
   }
+  let (ctime_sec, ctime_nsec) = try {
+    let ct = @fs.ctime(abs_p, follow_symlink=false)
+    (ct.sec(), ct.subsec_nanos())
+  } catch {
+    _ => (0L, 0)
+  }
+  let raw_opt : Bytes? = try {
+    Some(@fs.read_binary(abs_p))
+  } catch {
+    _ => None
+  }
+  let raw = match raw_opt {
+    Some(b) => b
+    None =>
+      return {
+        rel_dir,
+        rel_path: mf_rel,
+        ctime_sec,
+        ctime_nsec,
+        content_hash: "<unreadable>",
+        parsed: ParseFailed,
+      }
+  }
+  let content_hash = fingerprint_bytes(raw)
+  let txt_opt : String? = try {
+    Some(@utf8.decode(raw))
+  } catch {
+    _ => None
+  }
+  let txt = match txt_opt {
+    Some(s) => s
+    None =>
+      return {
+        rel_dir,
+        rel_path: mf_rel,
+        ctime_sec,
+        ctime_nsec,
+        content_hash,
+        parsed: ParseFailed,
+      }
+  }
+  let base = basename_posix(mf_rel)
+  let parsed : ParsedManifest = if base == ".guard-policy.json" ||
+    base == ".guard-release.json" {
+    match parse_guard_policy_strict(txt) {
+      Ok((ac, rp)) => PolicyOk(ac, rp)
+      Err(_) => ParseFailed
+    }
+  } else if base == "moon.mod" || base == "moon.mod.json" {
+    match parse_moon_mod_strict(txt, base == "moon.mod.json") {
+      Ok(mod_name) => ModOk(mod_name)
+      Err(_) => ParseFailed
+    }
+  } else {
+    let pkg_name = if rel_dir.is_empty() { "root" } else { rel_dir }
+    match parse_moon_pkg_strict(txt, base == "moon.pkg.json") {
+      Ok(raw_imports) => PkgOk(pkg_name, raw_imports)
+      Err(_) => ParseFailed
+    }
+  }
+  { rel_dir, rel_path: mf_rel, ctime_sec, ctime_nsec, content_hash, parsed }
 }
 
 ///|
-/// Fast `"auto"` freshness check:
+priv enum FreshnessResult {
+  Fresh
+  IncrementalChanges(Array[String], Array[String])
+  NeedsFullDiscovery
+}
+
+///|
+/// Fast concurrent `"auto"` freshness check:
 /// 1. Checks 6 fixed root manifest paths for newly created root policies/manifests.
-/// 2. Checks O(depth) ancestor directories of current request targets for newly created
-///    `moon.pkg*` / `moon.mod*` manifests not yet tracked in `snap.manifest_hashes`.
-/// 3. Verifies `@fs.kind(..., follow_symlink=false)` and raw-byte FNV-1a fingerprints for
-///    every tracked manifest (also detects deletion or repair of `<unreadable>`/`<non_regular>` files).
-async fn snapshot_manifests_unchanged(
+/// 2. Checks O(depth) ancestor directories of current request targets for newly created manifests.
+/// 3. Checks all tracked manifests concurrently across `SnapshotIoWorkers`:
+///    - For small repos (`<= SmallRepoFullHashThreshold`) or manifests in `snap.recently_changed`,
+///      verifies `@fs.kind(..., follow_symlink=false)` + FNV-1a raw-byte fingerprint (100% immune
+///      to sub-millisecond same-tick in-place edits).
+///    - For large repos, executes a single non-following `@fs.ctime(abs_p, follow_symlink=false)`
+///      (`statx(AT_SYMLINK_NOFOLLOW)`, 0 `openat`s), catching edits, deletions, chmod, utimes,
+///      and symlink replacement with minimal latency.
+async fn check_snapshot_freshness(
   ws_real : String,
   snap : WorkspaceSnapshot,
   target_hints : Array[String],
-) -> Bool {
-  // Check fixed root manifest files in case one was newly created since last build
+) -> FreshnessResult {
+  // 1. Check fixed root manifest files in case one was newly created since last build
   for root_mf in [
     ".guard-policy.json", ".guard-release.json", "moon.mod", "moon.mod.json",
     "moon.pkg", "moon.pkg.json",
   ] {
-    if !snap.manifest_hashes.contains(root_mf) {
+    if !snap.manifest_records.contains(root_mf) {
       let k_opt : @fs.FileKind? = try {
         Some(@fs.kind("\{ws_real}/\{root_mf}", follow_symlink=false))
       } catch {
         _ => None
       }
       if k_opt is Some(_) {
-        return false
+        return NeedsFullDiscovery
       }
     }
   }
-  // Check O(depth) ancestor directories of target hints for newly created subdirectory manifests
+  // 2. Check O(depth) ancestor directories of target hints for newly created subdirectory manifests
   let checked_dirs : Map[String, Bool] = Map([])
   for hint in target_hints {
     let mut cur = strip_trailing_slashes(collapse_rel_path(hint))
@@ -743,14 +923,14 @@ async fn snapshot_manifests_unchanged(
         checked_dirs[cur] = true
         for mf in ["moon.pkg", "moon.pkg.json", "moon.mod", "moon.mod.json"] {
           let cand_rel = "\{cur}/\{mf}"
-          if !snap.manifest_hashes.contains(cand_rel) {
+          if !snap.manifest_records.contains(cand_rel) {
             let k_opt : @fs.FileKind? = try {
               Some(@fs.kind("\{ws_real}/\{cand_rel}", follow_symlink=false))
             } catch {
               _ => None
             }
             if k_opt is Some(_) {
-              return false
+              return NeedsFullDiscovery
             }
           }
         }
@@ -758,68 +938,115 @@ async fn snapshot_manifests_unchanged(
       cur = dirname_posix(cur)
     }
   }
-  for rel_path, expected_hash in snap.manifest_hashes {
+  // 3. Concurrent check of all tracked manifests (0 = fresh, 1 = modified, 2 = deleted)
+  let paths = snap.manifest_paths
+  let n = paths.length()
+  let states : Array[Int] = Array::make(n, 0)
+  let force_full_hash = n <= SmallRepoFullHashThreshold
+  parallel_for_indices(n, SnapshotIoWorkers, async fn(i) {
+    let rel_path = paths[i]
+    guard snap.manifest_records.get(rel_path) is Some(rec) else { return }
     let abs_p = "\{ws_real}/\{rel_path}"
-    let k_opt : @fs.FileKind? = try {
-      Some(@fs.kind(abs_p, follow_symlink=false))
-    } catch {
-      _ => None
-    }
-    match k_opt {
-      None => return false
-      Some(Regular) => {
-        if expected_hash == "<non_regular>" {
-          return false
-        }
-        if expected_hash == "<unreadable>" {
-          let ok_now : Bool = try {
-            let _ = @fs.read_text(abs_p)
-            true
-          } catch {
-            _ => false
-          }
-          if ok_now {
-            return false
-          }
-          continue
-        }
-        let raw = @fs.read_binary(abs_p) catch { _ => return false }
-        if fingerprint_bytes(raw) != expected_hash {
-          return false
-        }
+    if rec.content_hash == "<non_regular>" || rec.content_hash == "<unreadable>" {
+      let k_opt : @fs.FileKind? = try {
+        Some(@fs.kind(abs_p, follow_symlink=false))
+      } catch {
+        _ => None
       }
-      Some(_) =>
-        if expected_hash != "<non_regular>" {
-          return false
+      match k_opt {
+        None => states[i] = 2
+        Some(Regular) =>
+          if rec.content_hash == "<non_regular>" {
+            states[i] = 1
+          } else {
+            let ok_now : Bool = try {
+              let _ = @fs.read_binary(abs_p)
+              true
+            } catch {
+              _ => false
+            }
+            if ok_now {
+              states[i] = 1
+            }
+          }
+        Some(_) =>
+          if rec.content_hash != "<non_regular>" {
+            states[i] = 1
+          }
+      }
+    } else if force_full_hash || snap.recently_changed.contains(rel_path) {
+      let k_opt : @fs.FileKind? = try {
+        Some(@fs.kind(abs_p, follow_symlink=false))
+      } catch {
+        _ => None
+      }
+      match k_opt {
+        None => states[i] = 2
+        Some(Regular) => {
+          let raw_opt : Bytes? = try {
+            Some(@fs.read_binary(abs_p))
+          } catch {
+            _ => None
+          }
+          match raw_opt {
+            Some(raw) =>
+              if fingerprint_bytes(raw) != rec.content_hash {
+                states[i] = 1
+              }
+            None => states[i] = 1
+          }
         }
+        Some(_) => states[i] = 1
+      }
+    } else {
+      let ct_opt : @fs.Timestamp? = try {
+        Some(@fs.ctime(abs_p, follow_symlink=false))
+      } catch {
+        _ => None
+      }
+      match ct_opt {
+        None => states[i] = 2
+        Some(ct) =>
+          if ct.sec() != rec.ctime_sec || ct.subsec_nanos() != rec.ctime_nsec {
+            states[i] = 1
+          }
+      }
+    }
+  })
+  let modified : Array[String] = []
+  let deleted : Array[String] = []
+  for i = 0; i < n; i = i + 1 {
+    if states[i] == 1 {
+      modified.push(paths[i])
+    } else if states[i] == 2 {
+      deleted.push(paths[i])
     }
   }
-  true
+  if modified.is_empty() && deleted.is_empty() {
+    Fresh
+  } else {
+    IncrementalChanges(modified, deleted)
+  }
 }
 
 ///|
-/// Build a fresh immutable `WorkspaceSnapshot` and preload static facts
-/// (`PkgDep`, `PublicReleasePkg`, `ManifestParseError`) into a brand-new
-/// `@latticelog.Engine` with `enable_provenance=true`.
-/// (`PolicyMode` is injected per request on the forked engine so toggling `deny_only`
-/// never thrashes the snapshot cache.)
-async fn build_workspace_snapshot(
+/// Assemble a fresh immutable `WorkspaceSnapshot` + brand-new `@latticelog.Engine` purely in memory
+/// from parsed `manifest_records` and prior `last_good_*` fallback maps.
+fn assemble_workspace_snapshot(
   ws_real_norm : String,
   prev_opt : WorkspaceSnapshot?,
+  manifest_records : Map[String, ManifestRecord],
+  dir_ctimes : Map[String, (Int64, Int32)],
+  recently_changed : Map[String, Bool],
 ) -> WorkspaceSnapshot {
   let prev_rev = match prev_opt {
     Some(p) => p.snapshot_rev
     None => 0L
   }
-  let manifest_hashes : Map[String, String] = Map([])
   let last_good_deps : Map[String, Array[(String, String)]] = Map([])
   let last_good_modules : Map[String, (String, String)] = Map([])
   let last_good_auto_clean : Map[String, Array[String]] = Map([])
   let last_good_release_pkgs : Map[String, Array[String]] = Map([])
-  let pkg_by_dir : Map[String, String] = Map([])
-  let auto_clean_dirs : Array[String] = []
-  let release_pkgs : Array[String] = []
-  let corrupt_manifests : Array[(String, String)] = []
 
   // Carry over prior known-good maps so corrupting a manifest preserves old edges/policy
   match prev_opt {
@@ -840,112 +1067,73 @@ async fn build_workspace_snapshot(
     None => ()
   }
 
-  // 1. Read root policy manifests (`.guard-policy.json`, `.guard-release.json`)
-  for fname in [".guard-policy.json", ".guard-release.json"] {
-    let abs_p = "\{ws_real_norm}/\{fname}"
-    let k_opt : @fs.FileKind? = try {
-      Some(@fs.kind(abs_p, follow_symlink=false))
-    } catch {
-      _ => None
-    }
-    if k_opt is Some(_) {
-      match read_regular_manifest_text(abs_p) {
-        Ok(txt) => {
-          manifest_hashes[fname] = fingerprint_text(txt)
-          match parse_guard_policy_strict(txt) {
-            Ok((ac, rp)) => {
-              last_good_auto_clean[fname] = ac
-              last_good_release_pkgs[fname] = rp
-              for d in ac {
-                if !auto_clean_dirs.contains(d) {
-                  auto_clean_dirs.push(d)
-                }
-              }
-              for r in rp {
-                if !release_pkgs.contains(r) {
-                  release_pkgs.push(r)
-                }
-              }
-            }
-            Err(_) => {
-              corrupt_manifests.push(("", fname))
-              for d in last_good_auto_clean.get(fname).unwrap_or([]) {
-                if !auto_clean_dirs.contains(d) {
-                  auto_clean_dirs.push(d)
-                }
-              }
-              for r in last_good_release_pkgs.get(fname).unwrap_or([]) {
-                if !release_pkgs.contains(r) {
-                  release_pkgs.push(r)
-                }
-              }
-            }
-          }
-        }
-        Err(sentinel) => {
-          manifest_hashes[fname] = sentinel
-          corrupt_manifests.push(("", fname))
-          for d in last_good_auto_clean.get(fname).unwrap_or([]) {
+  let manifest_paths : Array[String] = []
+  for k, _ in manifest_records {
+    manifest_paths.push(k)
+  }
+  manifest_paths.sort()
+
+  let dir_paths : Array[String] = []
+  for k, _ in dir_ctimes {
+    dir_paths.push(k)
+  }
+  dir_paths.sort()
+
+  let pkg_by_dir : Map[String, String] = Map([])
+  let auto_clean_dirs : Array[String] = []
+  let release_pkgs : Array[String] = []
+  let corrupt_manifests : Array[(String, String)] = []
+  let modules : Array[(String, String)] = []
+  let existing_pkgs : Map[String, Bool] = Map([])
+  let valid_pkg_imports : Array[(String, String, String, Array[String])] = []
+  let corrupt_pkg_manifests : Array[(String, String)] = []
+  let active_policy_keys : Map[String, Bool] = Map([])
+  let active_mod_keys : Map[String, Bool] = Map([])
+  let active_pkg_keys : Map[String, Bool] = Map([])
+
+  for mf_rel in manifest_paths {
+    guard manifest_records.get(mf_rel) is Some(rec) else { continue }
+    let rel_dir = rec.rel_dir
+    let base = basename_posix(mf_rel)
+    if base == ".guard-policy.json" || base == ".guard-release.json" {
+      active_policy_keys[mf_rel] = true
+      match rec.parsed {
+        PolicyOk(ac, rp) => {
+          last_good_auto_clean[mf_rel] = ac
+          last_good_release_pkgs[mf_rel] = rp
+          for d in ac {
             if !auto_clean_dirs.contains(d) {
               auto_clean_dirs.push(d)
             }
           }
-          for r in last_good_release_pkgs.get(fname).unwrap_or([]) {
+          for r in rp {
+            if !release_pkgs.contains(r) {
+              release_pkgs.push(r)
+            }
+          }
+        }
+        _ => {
+          corrupt_manifests.push(("", mf_rel))
+          for d in last_good_auto_clean.get(mf_rel).unwrap_or([]) {
+            if !auto_clean_dirs.contains(d) {
+              auto_clean_dirs.push(d)
+            }
+          }
+          for r in last_good_release_pkgs.get(mf_rel).unwrap_or([]) {
             if !release_pkgs.contains(r) {
               release_pkgs.push(r)
             }
           }
         }
       }
-    } else {
-      last_good_auto_clean.remove(fname)
-      last_good_release_pkgs.remove(fname)
-    }
-  }
-
-  // 2. Discover all `moon.mod*` and `moon.pkg*` manifests (zero `.mbt` enumeration)
-  // Parse BOTH `.pkg` and `.pkg.json` (and `.mod`/`.mod.json`) if both coexist in a dir
-  // so creating an empty `moon.pkg` cannot silently shadow `moon.pkg.json`.
-  let discovered : Array[(String, String)] = []
-  discover_moon_manifests_rec(ws_real_norm, "", discovered)
-
-  let modules : Array[(String, String)] = []
-  let existing_pkgs : Map[String, Bool] = Map([])
-  // Valid parsed packages: (pkg_dir, manifest_rel, pkg_name, raw_imports)
-  let valid_pkg_imports : Array[(String, String, String, Array[String])] = []
-  // Corrupt packages whose last_good_deps must be preserved: (pkg_dir, manifest_rel)
-  let corrupt_pkg_manifests : Array[(String, String)] = []
-  let active_mod_keys : Map[String, Bool] = Map([])
-  let active_pkg_keys : Map[String, Bool] = Map([])
-
-  for pair in discovered {
-    let rel_dir = pair.0
-    let mf_rel = pair.1
-    let base = basename_posix(mf_rel)
-    let abs_p = "\{ws_real_norm}/\{mf_rel}"
-    let txt_res = read_regular_manifest_text(abs_p)
-    if base == "moon.mod" || base == "moon.mod.json" {
+    } else if base == "moon.mod" || base == "moon.mod.json" {
       active_mod_keys[mf_rel] = true
-      let is_json = base == "moon.mod.json"
-      match txt_res {
-        Ok(txt) => {
-          manifest_hashes[mf_rel] = fingerprint_text(txt)
-          match parse_moon_mod_strict(txt, is_json) {
-            Ok(mod_name) => {
-              modules.push((rel_dir, mod_name))
-              last_good_modules[mf_rel] = (rel_dir, mod_name)
-            }
-            Err(_) => {
-              corrupt_manifests.push((rel_dir, mf_rel))
-              match last_good_modules.get(mf_rel) {
-                Some(prev_mod) => modules.push(prev_mod)
-                None => ()
-              }
-            }
-          }
+      match rec.parsed {
+        ModOk(mod_name) => {
+          modules.push((rel_dir, mod_name))
+          last_good_modules[mf_rel] = (rel_dir, mod_name)
         }
-        Err(sentinel) => {
-          manifest_hashes[mf_rel] = sentinel
+        _ => {
           corrupt_manifests.push((rel_dir, mf_rel))
           match last_good_modules.get(mf_rel) {
             Some(prev_mod) => modules.push(prev_mod)
@@ -958,21 +1146,10 @@ async fn build_workspace_snapshot(
       let pkg_name = if rel_dir.is_empty() { "root" } else { rel_dir }
       pkg_by_dir[rel_dir] = pkg_name
       existing_pkgs[pkg_name] = true
-      let is_json = base == "moon.pkg.json"
-      match txt_res {
-        Ok(txt) => {
-          manifest_hashes[mf_rel] = fingerprint_text(txt)
-          match parse_moon_pkg_strict(txt, is_json) {
-            Ok(raw_imports) =>
-              valid_pkg_imports.push((rel_dir, mf_rel, pkg_name, raw_imports))
-            Err(_) => {
-              corrupt_manifests.push((rel_dir, mf_rel))
-              corrupt_pkg_manifests.push((rel_dir, mf_rel))
-            }
-          }
-        }
-        Err(sentinel) => {
-          manifest_hashes[mf_rel] = sentinel
+      match rec.parsed {
+        PkgOk(_, raw_imports) =>
+          valid_pkg_imports.push((rel_dir, mf_rel, pkg_name, raw_imports))
+        _ => {
           corrupt_manifests.push((rel_dir, mf_rel))
           corrupt_pkg_manifests.push((rel_dir, mf_rel))
         }
@@ -981,6 +1158,16 @@ async fn build_workspace_snapshot(
   }
 
   // Prune deleted manifests from last_good_* maps
+  let stale_policy_keys : Array[String] = []
+  for k, _ in last_good_auto_clean {
+    if active_policy_keys.get(k) is None {
+      stale_policy_keys.push(k)
+    }
+  }
+  for k in stale_policy_keys {
+    last_good_auto_clean.remove(k)
+    last_good_release_pkgs.remove(k)
+  }
   let stale_mod_keys : Array[String] = []
   for k, _ in last_good_modules {
     if active_mod_keys.get(k) is None {
@@ -1000,7 +1187,7 @@ async fn build_workspace_snapshot(
     last_good_deps.remove(k)
   }
 
-  // 3. Resolve PkgDep edges (valid manifests overwrite last_good_deps; corrupt keep last_good_deps!)
+  // Resolve PkgDep edges (valid manifests overwrite last_good_deps; corrupt keep last_good_deps!)
   let all_pkg_deps : Array[(String, String)] = []
   let seen_dep_edges : Map[String, Bool] = Map([])
   fn add_dep_edge(src : String, dst : String) -> Unit {
@@ -1042,7 +1229,7 @@ async fn build_workspace_snapshot(
   release_pkgs.sort()
   corrupt_manifests.sort()
 
-  // 4. Construct a fresh immutable base Engine with ONLY static manifest facts
+  // Construct a fresh immutable base Engine with ONLY static manifest facts
   let (_, _, _, cfg) = make_engine_config(None, None, None)
   let build_res : Result[@latticelog.Engine, String] = try {
     let eng = @latticelog.Engine::new(config=cfg)
@@ -1068,7 +1255,11 @@ async fn build_workspace_snapshot(
 
   {
     ws_real_norm,
-    manifest_hashes,
+    manifest_records,
+    manifest_paths,
+    dir_ctimes,
+    dir_paths,
+    recently_changed,
     last_good_deps,
     last_good_modules,
     last_good_auto_clean,
@@ -1086,6 +1277,201 @@ async fn build_workspace_snapshot(
 }
 
 ///|
+/// Full concurrent manifest discovery + concurrent manifest read/parse + immutable Engine build.
+/// Used for cold start, `refresh_mode="force"`, `audit_diff`, and newly discovered root/ancestor manifests.
+async fn build_workspace_snapshot(
+  ws_real_norm : String,
+  prev_opt : WorkspaceSnapshot?,
+) -> WorkspaceSnapshot {
+  let discovered : Array[(String, String)] = []
+  let dir_ctimes : Map[String, (Int64, Int32)] = Map([])
+
+  // 1. Check root policy manifests (`.guard-policy.json`, `.guard-release.json`)
+  for fname in [".guard-policy.json", ".guard-release.json"] {
+    let abs_p = "\{ws_real_norm}/\{fname}"
+    let k_opt : @fs.FileKind? = try {
+      Some(@fs.kind(abs_p, follow_symlink=false))
+    } catch {
+      _ => None
+    }
+    if k_opt is Some(_) {
+      discovered.push(("", fname))
+    }
+  }
+
+  // 2. Parallel BFS discovery of all `moon.mod*` and `moon.pkg*` manifests
+  discover_moon_manifests_from_frontier(
+    ws_real_norm,
+    [""],
+    None,
+    discovered,
+    dir_ctimes,
+  )
+
+  // 3. Read & parse all discovered manifests concurrently
+  let n = discovered.length()
+  let parsed_slots : Array[ManifestRecord?] = Array::make(n, None)
+  parallel_for_indices(n, SnapshotIoWorkers, async fn(i) {
+    let pair = discovered[i]
+    parsed_slots[i] = Some(
+      read_and_parse_manifest(ws_real_norm, pair.0, pair.1),
+    )
+  })
+  let manifest_records : Map[String, ManifestRecord] = Map([])
+  for slot in parsed_slots {
+    match slot {
+      Some(rec) => manifest_records[rec.rel_path] = rec
+      None => ()
+    }
+  }
+
+  assemble_workspace_snapshot(
+    ws_real_norm,
+    prev_opt,
+    manifest_records,
+    dir_ctimes,
+    Map([]),
+  )
+}
+
+///|
+/// Fast incremental metadata rebuild when one or more tracked manifests changed:
+/// 1. Checks tracked `dir_ctimes` concurrently and walks ONLY directories whose `ctime` changed
+///    (plus any brand-new subdirectories) to catch newly created manifests anywhere in the repo.
+/// 2. Reuses cached `ManifestRecord`s for all unchanged manifests (0 reads / 0 parses).
+/// 3. Re-reads & re-parses ONLY `modified_paths` + newly discovered manifests concurrently.
+/// 4. Atomically constructs a brand-new immutable `@latticelog.Engine` from the merged metadata.
+async fn rebuild_snapshot_incremental(
+  ws_real_norm : String,
+  prev : WorkspaceSnapshot,
+  modified_paths : Array[String],
+  deleted_paths : Array[String],
+) -> WorkspaceSnapshot {
+  // 1. Check tracked directory ctimes concurrently to detect any new manifests or subdirs
+  let dir_paths = prev.dir_paths
+  let dn = dir_paths.length()
+  // 0 = unchanged, 1 = changed, 2 = deleted
+  let dir_states : Array[Int] = Array::make(dn, 0)
+  let new_dir_ctimes : Map[String, (Int64, Int32)] = Map([])
+  parallel_for_indices(dn, SnapshotIoWorkers, async fn(i) {
+    let rel_dir = dir_paths[i]
+    let abs_dir = if rel_dir.is_empty() {
+      ws_real_norm
+    } else {
+      "\{ws_real_norm}/\{rel_dir}"
+    }
+    let ct_opt : @fs.Timestamp? = try {
+      Some(@fs.ctime(abs_dir, follow_symlink=false))
+    } catch {
+      _ => None
+    }
+    match ct_opt {
+      None => dir_states[i] = 2
+      Some(ct) =>
+        match prev.dir_ctimes.get(rel_dir) {
+          Some((old_s, old_ns)) if ct.sec() == old_s &&
+            ct.subsec_nanos() == old_ns => ()
+          _ => dir_states[i] = 1
+        }
+    }
+  })
+
+  let dirty_dirs : Array[String] = []
+  let removed_dirs : Map[String, Bool] = Map([])
+  for i = 0; i < dn; i = i + 1 {
+    let rel_dir = dir_paths[i]
+    if dir_states[i] == 0 {
+      match prev.dir_ctimes.get(rel_dir) {
+        Some(ct) => new_dir_ctimes[rel_dir] = ct
+        None => ()
+      }
+    } else if dir_states[i] == 1 {
+      dirty_dirs.push(rel_dir)
+    } else {
+      removed_dirs[rel_dir] = true
+    }
+  }
+
+  let newly_discovered : Array[(String, String)] = []
+  if !dirty_dirs.is_empty() {
+    discover_moon_manifests_from_frontier(
+      ws_real_norm,
+      dirty_dirs,
+      Some(prev.dir_ctimes),
+      newly_discovered,
+      new_dir_ctimes,
+    )
+  }
+
+  // 2. Start from unchanged cached ManifestRecords
+  let deleted_set : Map[String, Bool] = Map([])
+  for p in deleted_paths {
+    deleted_set[p] = true
+  }
+  let to_read_map : Map[String, String] = Map([]) // mf_rel -> rel_dir
+  for p in modified_paths {
+    match prev.manifest_records.get(p) {
+      Some(rec) => to_read_map[p] = rec.rel_dir
+      None => {
+        let d = dirname_posix(p)
+        to_read_map[p] = if d == "." { "" } else { d }
+      }
+    }
+  }
+  for pair in newly_discovered {
+    let rel_dir = pair.0
+    let mf_rel = pair.1
+    if !prev.manifest_records.contains(mf_rel) {
+      to_read_map[mf_rel] = rel_dir
+    }
+  }
+
+  let manifest_records : Map[String, ManifestRecord] = Map([])
+  for k, rec in prev.manifest_records {
+    if deleted_set.contains(k) || to_read_map.contains(k) {
+      continue
+    }
+    if removed_dirs.contains(rec.rel_dir) {
+      continue
+    }
+    manifest_records[k] = rec
+  }
+
+  // 3. Re-read & re-parse ONLY changed / newly discovered manifests
+  let to_read_list : Array[(String, String)] = []
+  for mf_rel, rel_dir in to_read_map {
+    to_read_list.push((rel_dir, mf_rel))
+  }
+  to_read_list.sort()
+  let rn = to_read_list.length()
+  let fresh_slots : Array[ManifestRecord?] = Array::make(rn, None)
+  parallel_for_indices(rn, SnapshotIoWorkers, async fn(i) {
+    let pair = to_read_list[i]
+    fresh_slots[i] = Some(
+      read_and_parse_manifest(ws_real_norm, pair.0, pair.1),
+    )
+  })
+  let recently_changed : Map[String, Bool] = Map([])
+  for slot in fresh_slots {
+    match slot {
+      Some(rec) => {
+        manifest_records[rec.rel_path] = rec
+        recently_changed[rec.rel_path] = true
+      }
+      None => ()
+    }
+  }
+
+  assemble_workspace_snapshot(
+    ws_real_norm,
+    Some(prev),
+    manifest_records,
+    new_dir_ctimes,
+    recently_changed,
+  )
+}
+
+///|
 fn WorkspaceSnapshotCache::peek(
   self : WorkspaceSnapshotCache,
   ws_real_norm : String,
@@ -1098,7 +1484,8 @@ fn WorkspaceSnapshotCache::peek(
 /// `refresh_mode`:
 /// - `"force"`: always rediscover manifests and rebuild immutable base engine.
 /// - `"cached"`: reuse existing snapshot if present & healthy, else build.
-/// - `"auto"`: verify known manifest content fingerprints, root manifests, and target ancestor dirs.
+/// - `"auto"`: fast concurrent freshness check (ctime statx for large repos, full FNV-1a hash for
+///   small repos and recently-changed manifests) + incremental metadata rebuild on edits.
 /// Returns `(snapshot, cache_hit)`.
 async fn WorkspaceSnapshotCache::get_or_refresh(
   self : WorkspaceSnapshotCache,
@@ -1112,16 +1499,28 @@ async fn WorkspaceSnapshotCache::get_or_refresh(
       self.touch(prev)
       (prev, true)
     }
-    ("auto", Some(prev)) if prev.snapshot_engine is Some(_) => {
-      if snapshot_manifests_unchanged(ws_real_norm, prev, target_hints) {
-        self.touch(prev)
-        (prev, true)
-      } else {
-        let fresh = build_workspace_snapshot(ws_real_norm, Some(prev))
-        self.put(fresh)
-        (fresh, false)
+    ("auto", Some(prev)) if prev.snapshot_engine is Some(_) =>
+      match check_snapshot_freshness(ws_real_norm, prev, target_hints) {
+        Fresh => {
+          self.touch(prev)
+          (prev, true)
+        }
+        IncrementalChanges(modified, deleted) => {
+          let fresh = rebuild_snapshot_incremental(
+            ws_real_norm,
+            prev,
+            modified,
+            deleted,
+          )
+          self.put(fresh)
+          (fresh, false)
+        }
+        NeedsFullDiscovery => {
+          let fresh = build_workspace_snapshot(ws_real_norm, Some(prev))
+          self.put(fresh)
+          (fresh, false)
+        }
       }
-    }
     _ => {
       let fresh = build_workspace_snapshot(ws_real_norm, prev_opt)
       self.put(fresh)
