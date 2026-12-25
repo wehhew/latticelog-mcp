@@ -4,17 +4,15 @@ import {
   applyHostFonts,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
+import { SvgProofDagViewer, type ProofDagData } from "./dag";
 
 type Lang = "zh" | "en";
+type ProofViewMode = "svg" | "tree" | "json";
 
-interface ProofDag {
-  version?: number;
-  root?: number;
-  total_nodes?: number;
-  kept_nodes?: number;
-  truncated?: boolean;
-  nodes?: Record<string, Record<string, unknown>>;
-}
+const APP_VERSION = "0.2.1";
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+type ProofDag = ProofDagData;
 
 interface ProofEntry {
   relation?: string;
@@ -37,6 +35,7 @@ interface SessionSummary {
 
 interface VerdictPayload {
   session?: string;
+  preset?: string;
   decision?: string;
   reason?: string;
   deny_reasons?: string[];
@@ -54,6 +53,13 @@ interface VerdictPayload {
   };
   eval_us?: number;
   collect_us?: number;
+  assurance_level?: string;
+  toctou_protected?: boolean;
+  snapshot_rev?: number;
+  snapshot_cache_hit?: boolean;
+  changed_count?: number;
+  changed_paths?: string[];
+  workspace_dir?: string;
 }
 
 interface WhatIfPayload {
@@ -84,10 +90,17 @@ interface Messages {
   btnWs: string;
   cardViolations: string;
   subEvidence: string;
+  subChangedPaths: string;
+  changedMore: (n: number) => string;
   emptyVerdict: string;
   explainBtn: string;
   zeroViolations: string;
   cardProof: string;
+  viewSvg: string;
+  viewTree: string;
+  viewJson: string;
+  camFit: string;
+  camFocus: string;
   noProofYet: string;
   proofAbsent: string;
   proofSummaryTag: string;
@@ -108,6 +121,15 @@ interface Messages {
   badgeDeny: string;
   badgeEscalate: string;
   badgeReady: string;
+  assuranceL1a: string;
+  assuranceL1b: string;
+  assuranceL3: string;
+  assuranceTitle: (level: string) => string;
+  toctouChip: string;
+  toctouTitle: string;
+  chipSnap: (rev: number, hit: boolean) => string;
+  chipChanged: (n: number) => string;
+  chipCollect: (ms: string) => string;
   chipEval: (us: number | string) => string;
   chipFacts: (n: number | string) => string;
   chipIters: (n: number | string) => string;
@@ -156,43 +178,61 @@ const I18N: Record<Lang, Messages> = {
     sessionAria: "策略会话",
     emptySessionSuffix: "空会话",
     refreshBtn: "刷新状态",
-    attachCtxBtn: "附加证明到上下文",
+    attachCtxBtn: "附加证明上下文",
     sendMsgBtn: "发送结论到对话",
     langTitle: "切换中英文 / Switch Language",
-    demoStripLabel: "一键预设演示（fork 隔离 · Wasm/Native 引擎）：",
+    demoStripLabel: "一键预设演示（fork 隔离 · Wasm/Native 引擎）",
     btnSbom: "加载 SBOM 演示",
     btnRbac: "加载 RBAC 演示",
     btnWs: "加载仓库守卫",
-    cardViolations: "违例与审查项",
+    cardViolations: "裁决与违例项",
     subEvidence: "命中证据",
+    subChangedPaths: "变更路径 (L3 audit_diff)",
+    changedMore: (n) => `+${n} 项更多`,
     emptyVerdict:
-      "尚未执行策略评估。请点击上方一键演示，或依次调用 load_policy -> ingest_json -> check_action。",
+      "尚未执行策略评估。点击上方一键演示，或调用 load_policy -> ingest_json -> check_action / scan_workspace / audit_diff。",
     explainBtn: "查看证明",
     zeroViolations: "未发现策略违例。",
-    cardProof: "因果证明树 (Proof DAG)",
-    noProofYet: "尚未加载因果证明树。",
+    cardProof: "因果证明图 (Proof DAG)",
+    viewSvg: "SVG 图谱",
+    viewTree: "树形列表",
+    viewJson: "JSON",
+    camFit: "适配",
+    camFocus: "聚焦",
+    noProofYet: "尚未加载因果证明图。",
     proofAbsent: "该元组未推导或无可用证明。",
     proofSummaryTag: "摘要",
     proofPruned: "(已裁剪)",
     cardWhatIf: "What-If 反事实模拟",
     simVex: "模拟 VEX 豁免",
-    simVexGpl: "模拟 VEX 豁免并替换 GPL",
+    simVexGpl: "模拟 VEX + 替换 GPL",
     simRetractDeny: "模拟撤销显式拒绝",
     labelAddRows: "新增事实 add_rows (JSON)",
     labelRetractKeys: "回撤主键 retract_keys (JSON)",
-    runWhatIfBtn: "运行模拟",
+    runWhatIfBtn: "运行模拟 (fork)",
     noViolationChange: "违例集合无变化。",
     cardWorkbench: "自定义规则工作台 (.dl)",
     labelSession: "会话：",
     sessionPlaceholder: "会话名称",
     loadPolicyBtn: "加载规则",
-    badgeAllow: "ALLOW · 已放行",
-    badgeDeny: "DENY · 已拦截",
-    badgeEscalate: "ESCALATE · 需复核",
+    badgeAllow: "ALLOW · 放行",
+    badgeDeny: "DENY · 拦截",
+    badgeEscalate: "ESCALATE · 复核",
     badgeReady: "READY · 就绪",
-    chipEval: (us) => `耗时 ${us} us`,
-    chipFacts: (n) => `事实数 ${n}`,
-    chipIters: (n) => `迭代轮次 ${n}`,
+    assuranceL1a: "L1a 辅助审计",
+    assuranceL1b: "L1b 宿主前置钩子",
+    assuranceL3: "L3 事后差异审计",
+    assuranceTitle: (lvl) =>
+      `保证层级: ${lvl}。纯用户态 PDP 负责确定性策略判定，内核级 TOCTOU 防护与隔离需宿主 PEP 配合。`,
+    toctouChip: "TOCTOU: 宿主 PEP",
+    toctouTitle:
+      "toctou_protected=false：纯用户态路径 PDP 无法独立消除内核级文件系统竞态，需由宿主 FD/容器 PEP 强制执行。",
+    chipSnap: (rev, hit) => `快照 #${rev} · ${hit ? "命中" : "已重建"}`,
+    chipChanged: (n) => `变更 ${n} 项`,
+    chipCollect: (ms) => `采集 ${ms} ms`,
+    chipEval: (us) => `求值 ${us} us`,
+    chipFacts: (n) => `事实 ${n}`,
+    chipIters: (n) => `迭代 ${n}`,
     chipProofs: (n) => `证明节点 ${n}`,
     chipParentIsolated: (ok) => (ok ? "父会话零污染" : "父会话已中止"),
     proofNodesMeta: (kept, total, truncated) =>
@@ -202,9 +242,9 @@ const I18N: Record<Lang, Messages> = {
     nodeRule: "规则推导",
     nodeFact: "原始事实",
     nodeNot: "否定缺失",
-    nodeJoin: "聚合计算",
-    nodeWiden: "拓宽",
-    nodeNarrow: "收窄",
+    nodeJoin: "格合并",
+    nodeWiden: "区间拓宽",
+    nodeNarrow: "区间收窄",
     stConnecting: "正在连接 MCP 宿主...",
     stConnected: "已连接 MCP 宿主。",
     stStandalone: (err) => `独立预览模式（未挂载宿主）：${err}`,
@@ -224,8 +264,8 @@ const I18N: Record<Lang, Messages> = {
     stRunningWhatIf: (s) => `正在对会话 '${s}' 执行 fork 隔离反事实模拟...`,
     stWhatIfDone: (b, a, us) =>
       `What-If 推演完成：${b.toUpperCase()} -> ${a.toUpperCase()}（父会话零污染，耗时 ${us} us）`,
-    stExplaining: (l) => `正在获取 ${l} 的因果证明树...`,
-    stExplained: (l) => `已加载 ${l} 的因果证明树。`,
+    stExplaining: (l) => `正在获取 ${l} 的因果证明图...`,
+    stExplained: (l) => `已加载 ${l} 的因果证明图。`,
     stCompiling: (s) => `正在编译自定义规则到会话 '${s}'...`,
     stCompiled: (s, rules) => `已加载自定义规则到 '${s}'（共 ${rules} 条规则）。`,
     stSentChat: "已发送裁决摘要到对话。",
@@ -238,21 +278,27 @@ const I18N: Record<Lang, Messages> = {
     sessionAria: "Policy session",
     emptySessionSuffix: "empty",
     refreshBtn: "Refresh",
-    attachCtxBtn: "Attach Proof Context",
-    sendMsgBtn: "Send Verdict to Chat",
+    attachCtxBtn: "Attach Proof",
+    sendMsgBtn: "Send to Chat",
     langTitle: "切换中英文 / Switch Language",
-    demoStripLabel:
-      "Deterministic Neuro-Symbolic Presets (fork-isolated Wasm/Native engine):",
+    demoStripLabel: "Presets (fork-isolated Wasm/Native engine)",
     btnSbom: "Load SBOM Demo",
     btnRbac: "Load RBAC Demo",
     btnWs: "Load Workspace Guard",
     cardViolations: "Verdict & Violations",
     subEvidence: "Matched Evidence",
+    subChangedPaths: "Changed Paths (L3 audit_diff)",
+    changedMore: (n) => `+${n} more`,
     emptyVerdict:
-      "No policy evaluated yet. Click a preset demo above or run load_policy -> ingest_json -> check_action.",
+      "No policy evaluated yet. Pick a preset above or call load_policy -> ingest_json -> check_action / scan_workspace / audit_diff.",
     explainBtn: "Explain ->",
     zeroViolations: "Zero violations.",
     cardProof: "Why-Provenance Proof DAG",
+    viewSvg: "SVG Graph",
+    viewTree: "Tree",
+    viewJson: "JSON",
+    camFit: "Fit",
+    camFocus: "Focus",
     noProofYet: "No Proof DAG loaded yet.",
     proofAbsent: "Tuple absent or no proof available.",
     proofSummaryTag: "summary",
@@ -273,6 +319,17 @@ const I18N: Record<Lang, Messages> = {
     badgeDeny: "DENY",
     badgeEscalate: "ESCALATE",
     badgeReady: "READY",
+    assuranceL1a: "L1a Advisory",
+    assuranceL1b: "L1b Pre-Hook",
+    assuranceL3: "L3 Post-Audit",
+    assuranceTitle: (lvl) =>
+      `Assurance level: ${lvl}. Pure user-space PDP computes deterministic verdicts; kernel TOCTOU protection requires a host PEP.`,
+    toctouChip: "TOCTOU: Host PEP",
+    toctouTitle:
+      "toctou_protected=false: user-space path PDP does not independently prevent kernel filesystem races; enforce via host FD/container PEP.",
+    chipSnap: (rev, hit) => `snap #${rev} · ${hit ? "hit" : "rebuilt"}`,
+    chipChanged: (n) => `changed ${n}`,
+    chipCollect: (ms) => `collect ${ms} ms`,
     chipEval: (us) => `eval ${us} us`,
     chipFacts: (n) => `facts ${n}`,
     chipIters: (n) => `iters ${n}`,
@@ -300,7 +357,8 @@ const I18N: Record<Lang, Messages> = {
     stLoadingSbom: "Loading SBOM CycloneDX demo...",
     stSbomReady: "SBOM Demo ready: critical CVE + GPL-3.0 conflict detected.",
     stLoadingRbac: "Loading RBAC inheritance demo...",
-    stRbacReady: "RBAC Demo ready: inherited eng grant blocked by ExplicitDeny.",
+    stRbacReady:
+      "RBAC Demo ready: inherited eng grant blocked by ExplicitDeny.",
     stLoadingWs: "Loading Workspace Guard demo...",
     stWsReady: "Workspace Guard ready: transitive release blast radius detected.",
     stInvalidJson: (err) => `Invalid JSON in What-If input: ${err}`,
@@ -310,7 +368,8 @@ const I18N: Record<Lang, Messages> = {
     stExplaining: (l) => `Explaining ${l}...`,
     stExplained: (l) => `Loaded Proof DAG for ${l}.`,
     stCompiling: (s) => `Compiling custom policy into session '${s}'...`,
-    stCompiled: (s, rules) => `Compiled custom policy into '${s}' (${rules} rules).`,
+    stCompiled: (s, rules) =>
+      `Compiled custom policy into '${s}' (${rules} rules).`,
     stSentChat: "Sent verdict summary to conversation.",
     stAttachedCtx: "Attached proof context for the next model turn.",
     stRpcFailed: (name, err) => `RPC failed (${name}): ${err}`,
@@ -363,7 +422,9 @@ const RBAC_DEMO_DATA = {
     { child: "sre", parent: "eng" },
   ],
   role_perms: [{ role: "eng", resource: "prod-db", action: "write" }],
-  explicit_denies: [{ subject: "oncall", resource: "prod-db", action: "write" }],
+  explicit_denies: [
+    { subject: "oncall", resource: "prod-db", action: "write" },
+  ],
   requests: [{ user: "alice", resource: "prod-db", action: "write" }],
   sensitive_resources: ["prod-db"],
 };
@@ -417,6 +478,7 @@ const state = {
     typeof navigator !== "undefined" ? navigator.language : "en"
   ) as Lang,
   manualLang: false,
+  proofView: "svg" as ProofViewMode,
   connected: false,
   busy: false,
   activeSession: "default",
@@ -431,6 +493,9 @@ const state = {
   canSendMessage: false,
   canUpdateContext: false,
 };
+
+let dagViewer: SvgProofDagViewer | null = null;
+let lastRenderedDagRef: ProofDag | null = null;
 
 function t(): Messages {
   return I18N[state.lang];
@@ -454,6 +519,29 @@ function el<K extends keyof HTMLElementTagNameMap>(
     }
   }
   return node;
+}
+
+function makeBrandLogoSvg(): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "brand-mark");
+  svg.setAttribute("width", "17");
+  svg.setAttribute("height", "17");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.9");
+  svg.setAttribute("aria-hidden", "true");
+
+  const shield = document.createElementNS(SVG_NS, "path");
+  shield.setAttribute(
+    "d",
+    "M12 2L4 5.5v6.2c0 5 3.4 9.3 8 10.3 4.6-1 8-5.3 8-10.3V5.5L12 2z"
+  );
+  const diamond = document.createElementNS(SVG_NS, "path");
+  diamond.setAttribute("d", "M12 6.5l4.5 4.5-4.5 4.5L7.5 11 12 6.5z");
+
+  svg.append(shield, diamond);
+  return svg;
 }
 
 function decisionClass(dec?: string): string {
@@ -486,6 +574,20 @@ function decisionText(dec?: string): string {
   }
 }
 
+function assuranceMeta(level: string): [string, string] {
+  const m = t();
+  switch (level) {
+    case "L1b_host_pre_hook":
+      return [m.assuranceL1b, "chip chip-assurance chip-l1b"];
+    case "L3_post_audit":
+      return [m.assuranceL3, "chip chip-assurance chip-l3"];
+    case "L1a_advisory_mcp":
+      return [m.assuranceL1a, "chip chip-assurance chip-l1a"];
+    default:
+      return [level, "chip chip-assurance chip-l1a"];
+  }
+}
+
 function parseTupleString(raw: string): unknown[] | null {
   try {
     const v = JSON.parse(raw);
@@ -498,7 +600,10 @@ function parseTupleString(raw: string): unknown[] | null {
 function formatViolationLabel(raw: string): string {
   const tup = parseTupleString(raw);
   if (tup && tup.length >= 2) {
-    return `${String(tup[0])}(${tup.slice(1).map((x) => String(x)).join(", ")})`;
+    return `${String(tup[0])}(${tup
+      .slice(1)
+      .map((x) => String(x))
+      .join(", ")})`;
   }
   return raw;
 }
@@ -555,11 +660,11 @@ function nodeKindBadge(kind: string): [string, string] {
     case "LatticeJoin":
       return [m.nodeJoin, "nk nk-join"];
     case "Widened":
-      return [m.nodeWiden, "nk nk-other"];
+      return [m.nodeWiden, "nk nk-widen"];
     case "Narrowed":
-      return [m.nodeNarrow, "nk nk-other"];
+      return [m.nodeNarrow, "nk nk-narrow"];
     default:
-      return [kind || "NODE", "nk nk-join"];
+      return [kind || "NODE", "nk nk-rule"];
   }
 }
 
@@ -675,7 +780,7 @@ function renderProofNode(
 }
 
 const app = new App(
-  { name: "latticelog-guard-ui", version: "0.2.0" },
+  { name: "latticelog-guard-ui", version: APP_VERSION },
   {},
   { autoResize: true }
 );
@@ -694,7 +799,42 @@ function setLang(next: Lang, manual: boolean): void {
   if (manual) state.manualLang = true;
   state.lang = next;
   document.documentElement.lang = next === "zh" ? "zh-CN" : "en";
+  if (dagViewer) dagViewer.setLang(next);
   render();
+}
+
+function setProofView(mode: ProofViewMode): void {
+  state.proofView = mode;
+  render();
+  if (mode === "svg" && dagViewer && state.activeProof?.proof?.nodes) {
+    dagViewer.fit();
+  }
+}
+
+function upsertSessionSummary(
+  name: string,
+  preset: string,
+  decision?: string
+): void {
+  if (!name) return;
+  const idx = state.sessions.findIndex((s) => s.name === name);
+  if (idx >= 0) {
+    const cur = state.sessions[idx];
+    state.sessions[idx] = {
+      ...cur,
+      preset: preset || cur.preset,
+      decision: decision || cur.decision,
+    };
+  } else {
+    state.sessions = [
+      ...state.sessions,
+      {
+        name,
+        preset,
+        decision,
+      },
+    ];
+  }
 }
 
 function ingestToolPayload(payload: Record<string, unknown>): void {
@@ -705,7 +845,22 @@ function ingestToolPayload(payload: Record<string, unknown>): void {
   }
 
   if (Array.isArray(payload.sessions)) {
-    state.sessions = payload.sessions as SessionSummary[];
+    state.sessions = (payload.sessions as SessionSummary[]).filter(
+      (s) => s && typeof s.name === "string" && s.name.length > 0
+    );
+  }
+
+  if (
+    typeof payload.session === "string" &&
+    payload.session &&
+    typeof payload.preset === "string" &&
+    payload.preset
+  ) {
+    upsertSessionSummary(
+      payload.session,
+      payload.preset,
+      typeof payload.decision === "string" ? payload.decision : undefined
+    );
   }
 
   if (payload.verdict && typeof payload.verdict === "object") {
@@ -725,10 +880,12 @@ function ingestToolPayload(payload: Record<string, unknown>): void {
       summary: typeof payload.summary === "string" ? payload.summary : undefined,
       proof: (payload.proof as ProofDag | null) ?? null,
     };
+    lastRenderedDagRef = null;
   } else if (Array.isArray(payload.proofs)) {
     const entries = payload.proofs as ProofEntry[];
     if (entries.length > 0) {
       state.activeProof = entries[0];
+      lastRenderedDagRef = null;
     }
     if (state.verdict) {
       state.verdict.proofs = entries;
@@ -741,9 +898,28 @@ function ingestToolPayload(payload: Record<string, unknown>): void {
 }
 
 function applyVerdict(v: VerdictPayload): void {
+  const prevSession = state.verdict?.session || state.activeSession;
+  const nextSession = v.session || state.activeSession;
+  if (
+    prevSession !== nextSession ||
+    state.verdict?.assurance_level !== v.assurance_level ||
+    state.verdict?.preset !== v.preset
+  ) {
+    state.whatIf = null;
+  }
   state.verdict = v;
   if (v.session) state.activeSession = v.session;
+  if (nextSession) {
+    const inferredPreset =
+      v.preset ||
+      (v.assurance_level === "L3_post_audit" ||
+      v.assurance_level === "L1b_host_pre_hook"
+        ? "workspace_guard"
+        : "");
+    upsertSessionSummary(nextSession, inferredPreset, v.decision);
+  }
   state.activeViolationKey = "";
+  lastRenderedDagRef = null;
   if (Array.isArray(v.proofs) && v.proofs.length > 0) {
     state.activeProof = v.proofs[0];
   } else if (v.proof_summary) {
@@ -759,7 +935,7 @@ function applyHostContext(
         locale?: string;
         theme?: "light" | "dark";
         styles?: {
-          variables?: Record<string, string | undefined>;
+          variables?: Parameters<typeof applyHostStyleVariables>[0];
           css?: { fonts?: string };
         };
       }
@@ -1003,7 +1179,8 @@ async function loadCustomPolicy(): Promise<void> {
     "dl-session"
   ) as HTMLInputElement | null;
   const program = progEl ? progEl.value : "";
-  const session = sessEl && sessEl.value.trim() ? sessEl.value.trim() : "custom";
+  const session =
+    sessEl && sessEl.value.trim() ? sessEl.value.trim() : "custom";
   setStatus((m) => m.stCompiling(session));
   const sc = await callServer("load_policy", { session, program });
   if (sc) {
@@ -1020,6 +1197,11 @@ async function sendVerdictToChat(): Promise<void> {
   const lines = [
     `LatticeLog Guard (${state.activeSession}): **${(v.decision || "unknown").toUpperCase()}**`,
   ];
+  if (v.assurance_level) {
+    lines.push(
+      `- Assurance: \`${v.assurance_level}\` (\`toctou_protected=${String(v.toctou_protected ?? false)}\`)`
+    );
+  }
   if (v.reason) lines.push(`- ${v.reason}`);
   if (v.proof_summary)
     lines.push(`\n\`\`\`\n${v.proof_summary.slice(0, 1800)}\n\`\`\``);
@@ -1038,13 +1220,14 @@ async function sendVerdictToChat(): Promise<void> {
 async function attachProofContext(): Promise<void> {
   const v = state.verdict;
   if (!v || !state.canUpdateContext) return;
-  const summary = state.activeProof?.summary || v.proof_summary || v.reason || "";
+  const summary =
+    state.activeProof?.summary || v.proof_summary || v.reason || "";
   try {
     await app.updateModelContext({
       content: [
         {
           type: "text",
-          text: `LatticeLog Guard (${state.activeSession}) decision=${v.decision ?? "unknown"}\n${summary.slice(0, 2400)}`,
+          text: `LatticeLog Guard (${state.activeSession}) decision=${v.decision ?? "unknown"} assurance=${v.assurance_level ?? "L1a_advisory_mcp"}\n${summary.slice(0, 2400)}`,
         },
       ],
     });
@@ -1085,8 +1268,14 @@ function render(): void {
   setTextById("btn-demo-rbac", m.btnRbac);
   setTextById("btn-demo-ws", m.btnWs);
   setTextById("title-violations", m.cardViolations);
+  setTextById("label-changed-paths", m.subChangedPaths);
   setTextById("label-evidence", m.subEvidence);
   setTextById("title-proof", m.cardProof);
+  setTextById("btn-view-svg", m.viewSvg);
+  setTextById("btn-view-tree", m.viewTree);
+  setTextById("btn-view-json", m.viewJson);
+  setTextById("btn-dag-fit", m.camFit);
+  setTextById("btn-dag-focus", m.camFocus);
   setTextById("title-whatif", m.cardWhatIf);
   setTextById("label-wif-add", m.labelAddRows);
   setTextById("label-wif-retract", m.labelRetractKeys);
@@ -1124,24 +1313,85 @@ function render(): void {
   if (sessSelect) {
     sessSelect.setAttribute("aria-label", m.sessionAria);
     sessSelect.replaceChildren();
-    const names = state.sessions.map((s) => s.name);
-    if (!names.includes(state.activeSession)) {
+    const names = state.sessions
+      .map((s) => s.name)
+      .filter((n): n is string => typeof n === "string" && n.length > 0);
+    if (state.activeSession && !names.includes(state.activeSession)) {
       names.unshift(state.activeSession);
     }
     for (const n of names) {
       const info = state.sessions.find((s) => s.name === n);
-      const opt = el("option", { value: n }, [
-        info ? `${n} (${info.preset})` : `${n} (${m.emptySessionSuffix})`,
-      ]);
+      const label =
+        info && info.preset
+          ? `${n} (${info.preset})`
+          : `${n} (${m.emptySessionSuffix})`;
+      const opt = el("option", { value: n }, [label]);
       if (n === state.activeSession) opt.selected = true;
       sessSelect.append(opt);
     }
   }
 
+  // Telemetry strip: assurance level, TOCTOU boundary, snapshot_rev, changed_count, timings & stats
   const metricsEl = document.getElementById("metrics-row");
   if (metricsEl) {
     metricsEl.replaceChildren();
     const v = state.verdict;
+    if (v?.assurance_level) {
+      const [alLabel, alCls] = assuranceMeta(v.assurance_level);
+      metricsEl.append(
+        el(
+          "span",
+          {
+            id: "assurance-badge",
+            "data-testid": "assurance-badge",
+            class: alCls,
+            title: m.assuranceTitle(v.assurance_level),
+          },
+          [alLabel]
+        )
+      );
+    }
+    if (v && v.toctou_protected === false) {
+      metricsEl.append(
+        el(
+          "span",
+          {
+            "data-testid": "toctou-chip",
+            class: "chip chip-toctou",
+            title: m.toctouTitle,
+          },
+          [m.toctouChip]
+        )
+      );
+    }
+    if (v?.snapshot_rev !== undefined) {
+      const hit = Boolean(v.snapshot_cache_hit);
+      metricsEl.append(
+        el(
+          "span",
+          {
+            id: "snapshot-chip",
+            "data-testid": "snapshot-chip",
+            class: hit ? "chip chip-snap-hit" : "chip chip-snap-rebuilt",
+          },
+          [m.chipSnap(v.snapshot_rev, hit)]
+        )
+      );
+    }
+    if (v?.changed_count !== undefined) {
+      metricsEl.append(
+        el("span", { "data-testid": "changed-count-chip", class: "chip" }, [
+          m.chipChanged(v.changed_count),
+        ])
+      );
+    }
+    if (v?.collect_us !== undefined) {
+      metricsEl.append(
+        el("span", { class: "chip" }, [
+          m.chipCollect((v.collect_us / 1000).toFixed(2)),
+        ])
+      );
+    }
     if (v?.eval_us !== undefined) {
       metricsEl.append(el("span", { class: "chip" }, [m.chipEval(v.eval_us)]));
     }
@@ -1172,20 +1422,53 @@ function render(): void {
       !state.canUpdateContext || !state.verdict
     );
 
-  // Verdict, evidence & violations card
+  // Verdict, audit_diff changed_paths, evidence & violations pane
   const reasonEl = document.getElementById("verdict-reason");
+  const changedWrap = document.getElementById("changed-paths-wrap");
+  const changedList = document.getElementById("changed-paths-list");
   const evidenceWrap = document.getElementById("verdict-evidence-wrap");
   const evidenceEl = document.getElementById("verdict-evidence");
   const violEl = document.getElementById("violations-list");
-  if (reasonEl && evidenceWrap && evidenceEl && violEl) {
+  if (
+    reasonEl &&
+    changedWrap &&
+    changedList &&
+    evidenceWrap &&
+    evidenceEl &&
+    violEl
+  ) {
     const v = state.verdict;
+    changedList.replaceChildren();
     evidenceEl.replaceChildren();
     if (!v) {
       reasonEl.textContent = m.emptyVerdict;
+      changedWrap.classList.add("hidden");
       evidenceWrap.classList.add("hidden");
       violEl.replaceChildren();
     } else {
       reasonEl.textContent = v.reason || `Decision: ${v.decision || "unknown"}`;
+
+      // Render audit_diff changed_paths chips when present
+      const cPaths = Array.isArray(v.changed_paths) ? v.changed_paths : [];
+      if (cPaths.length > 0) {
+        const shown = cPaths.slice(0, 14);
+        for (const p of shown) {
+          changedList.append(el("span", { class: "evidence-chip" }, [p]));
+        }
+        const totalChanged = v.changed_count ?? cPaths.length;
+        if (totalChanged > shown.length) {
+          changedList.append(
+            el("span", { class: "chip" }, [
+              m.changedMore(totalChanged - shown.length),
+            ])
+          );
+        }
+        changedWrap.classList.remove("hidden");
+      } else {
+        changedWrap.classList.add("hidden");
+      }
+
+      // Render queried evidence chips
       const qEntries = v.queried ? Object.entries(v.queried) : [];
       let chipCount = 0;
       for (const [rel, rows] of qEntries) {
@@ -1224,7 +1507,7 @@ function render(): void {
           },
           [
             el("span", undefined, [formatViolationLabel(d)]),
-            el("span", { class: "muted" }, [m.explainBtn]),
+            el("span", undefined, [m.explainBtn]),
           ]
         );
         btn.addEventListener("click", () => {
@@ -1243,7 +1526,7 @@ function render(): void {
           },
           [
             el("span", undefined, [formatViolationLabel(e)]),
-            el("span", { class: "muted" }, [m.explainBtn]),
+            el("span", undefined, [m.explainBtn]),
           ]
         );
         btn.addEventListener("click", () => {
@@ -1257,37 +1540,95 @@ function render(): void {
     }
   }
 
-  // Proof DAG tree
-  const proofEl = document.getElementById("proof-tree");
+  // Proof DAG viewer (SVG Graph | Tree | JSON)
   const proofMetaEl = document.getElementById("proof-meta");
-  if (proofEl && proofMetaEl) {
-    proofEl.replaceChildren();
+  const viewSwitchEl = document.getElementById("proof-view-switch");
+  const svgWrapEl = document.getElementById("proof-svg-wrap");
+  const proofTreeEl = document.getElementById("proof-tree");
+  const proofJsonEl = document.getElementById("proof-json");
+  const proofEmptyEl = document.getElementById("proof-empty");
+
+  const btnViewSvg = document.getElementById("btn-view-svg");
+  const btnViewTree = document.getElementById("btn-view-tree");
+  const btnViewJson = document.getElementById("btn-view-json");
+  if (btnViewSvg) btnViewSvg.classList.toggle("active", state.proofView === "svg");
+  if (btnViewTree)
+    btnViewTree.classList.toggle("active", state.proofView === "tree");
+  if (btnViewJson)
+    btnViewJson.classList.toggle("active", state.proofView === "json");
+
+  if (
+    proofMetaEl &&
+    viewSwitchEl &&
+    svgWrapEl &&
+    proofTreeEl &&
+    proofJsonEl &&
+    proofEmptyEl
+  ) {
     const entry = state.activeProof;
+    const hasDag = Boolean(
+      entry?.proof && entry.proof.nodes && typeof entry.proof.root === "number"
+    );
+
     if (!entry) {
       proofMetaEl.textContent = "";
-      proofEl.append(el("div", { class: "muted" }, [m.noProofYet]));
-    } else if (
-      entry.proof &&
-      entry.proof.nodes &&
-      typeof entry.proof.root === "number"
-    ) {
+      proofMetaEl.classList.add("hidden");
+      viewSwitchEl.classList.add("hidden");
+      svgWrapEl.classList.add("hidden");
+      proofTreeEl.classList.add("hidden");
+      proofJsonEl.classList.add("hidden");
+      proofEmptyEl.classList.remove("hidden");
+      proofEmptyEl.replaceChildren(el("div", { class: "muted" }, [m.noProofYet]));
+    } else if (hasDag && entry.proof && entry.proof.nodes) {
       const p = entry.proof;
-      const kept = p.kept_nodes ?? Object.keys(p.nodes).length;
-      const total = p.total_nodes ?? Object.keys(p.nodes).length;
+      const nodes = entry.proof.nodes;
+      const kept = p.kept_nodes ?? Object.keys(nodes).length;
+      const total = p.total_nodes ?? Object.keys(nodes).length;
       proofMetaEl.textContent = m.proofNodesMeta(
         kept,
         total,
         Boolean(p.truncated)
       );
-      proofEl.append(renderProofNode(p.nodes, p.root, 0, new Set()));
+      proofMetaEl.classList.remove("hidden");
+      viewSwitchEl.classList.remove("hidden");
+      proofEmptyEl.classList.add("hidden");
+
+      svgWrapEl.classList.toggle("hidden", state.proofView !== "svg");
+      proofTreeEl.classList.toggle("hidden", state.proofView !== "tree");
+      proofJsonEl.classList.toggle("hidden", state.proofView !== "json");
+
+      if (state.proofView === "svg" && dagViewer) {
+        if (lastRenderedDagRef !== p) {
+          lastRenderedDagRef = p;
+          dagViewer.render(p);
+        }
+      } else if (state.proofView === "tree") {
+        proofTreeEl.replaceChildren(
+          renderProofNode(nodes, p.root as number, 0, new Set())
+        );
+      } else if (state.proofView === "json") {
+        proofJsonEl.textContent = JSON.stringify(p, null, 2);
+      }
     } else if (entry.summary) {
       proofMetaEl.textContent = m.proofSummaryTag;
-      proofEl.append(
-        el("pre", { style: "margin:0;white-space:pre-wrap" }, [entry.summary])
+      proofMetaEl.classList.remove("hidden");
+      viewSwitchEl.classList.add("hidden");
+      svgWrapEl.classList.add("hidden");
+      proofTreeEl.classList.add("hidden");
+      proofJsonEl.classList.add("hidden");
+      proofEmptyEl.classList.remove("hidden");
+      proofEmptyEl.replaceChildren(
+        el("pre", { class: "proof-json" }, [entry.summary])
       );
     } else {
       proofMetaEl.textContent = "";
-      proofEl.append(el("div", { class: "muted" }, [m.proofAbsent]));
+      proofMetaEl.classList.add("hidden");
+      viewSwitchEl.classList.add("hidden");
+      svgWrapEl.classList.add("hidden");
+      proofTreeEl.classList.add("hidden");
+      proofJsonEl.classList.add("hidden");
+      proofEmptyEl.classList.remove("hidden");
+      proofEmptyEl.replaceChildren(el("div", { class: "muted" }, [m.proofAbsent]));
     }
   }
 
@@ -1357,7 +1698,7 @@ function render(): void {
         el("span", { class: decisionClass(w.after_decision) }, [
           decisionText(w.after_decision),
         ]),
-        el("span", { class: "chip" }, [
+        el("span", { class: "chip", "data-testid": "parent-isolated-chip" }, [
           m.chipParentIsolated(w.parent_isolated ?? true),
         ]),
         ...(w.eval_us !== undefined
@@ -1425,15 +1766,7 @@ function mountShell(): void {
   if (!root) return;
   root.replaceChildren();
 
-  const logoSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  logoSvg.setAttribute("width", "18");
-  logoSvg.setAttribute("height", "18");
-  logoSvg.setAttribute("viewBox", "0 0 24 24");
-  logoSvg.setAttribute("fill", "none");
-  logoSvg.setAttribute("stroke", "currentColor");
-  logoSvg.setAttribute("stroke-width", "2");
-  logoSvg.innerHTML =
-    '<path d="M12 2L4 5.5v6.2c0 5 3.4 9.3 8 10.3 4.6-1 8-5.3 8-10.3V5.5L12 2z"/><path d="M12 6.5l4.5 4.5-4.5 4.5L7.5 11 12 6.5z"/>';
+  const logoSvg = makeBrandLogoSvg();
 
   const sessSelect = el("select", { id: "session-select" });
   sessSelect.addEventListener("change", () => {
@@ -1471,6 +1804,7 @@ function mountShell(): void {
     id: "btn-lang",
     type: "button",
     class: "lang-toggle",
+    "data-testid": "lang-toggle",
   });
   langBtn.addEventListener("click", () => {
     setLang(state.lang === "zh" ? "en" : "zh", true);
@@ -1481,9 +1815,9 @@ function mountShell(): void {
       logoSvg,
       el("span", { class: "brand-title" }, ["LatticeLog Guard"]),
       el("span", { id: "brand-sub", class: "brand-sub" }),
-      el("span", { class: "ver-tag" }, ["v0.2.0"]),
-      el("span", { id: "decision-badge", class: "badge badge-ready" }),
-      el("div", { id: "metrics-row", class: "metrics-row" }),
+      el("span", { class: "ver-tag", "data-testid": "ver-tag" }, [
+        `v${APP_VERSION}`,
+      ]),
     ]),
     el("div", { class: "controls" }, [
       sessSelect,
@@ -1494,10 +1828,18 @@ function mountShell(): void {
     ]),
   ]);
 
+  const telemetryStrip = el("section", { class: "telemetry-strip" }, [
+    el("span", {
+      id: "decision-badge",
+      "data-testid": "decision-badge",
+      class: "badge badge-ready",
+    }),
+    el("div", { id: "metrics-row", class: "metrics-row" }),
+  ]);
+
   const btnSbom = el("button", {
     id: "btn-demo-sbom",
     type: "button",
-    class: "primary",
     "data-rpc": "1",
   });
   btnSbom.addEventListener("click", () => void runPresetDemo("sbom"));
@@ -1521,11 +1863,15 @@ function mountShell(): void {
     el("div", { class: "controls" }, [btnSbom, btnRbac, btnWs]),
   ]);
 
-  const verdictCard = el("section", { class: "card" }, [
-    el("div", { class: "card-head" }, [
-      el("span", { id: "title-violations", class: "card-title" }),
+  const verdictPane = el("section", { class: "pane" }, [
+    el("div", { class: "pane-head" }, [
+      el("span", { id: "title-violations", class: "pane-title" }),
     ]),
     el("div", { id: "verdict-reason", class: "reason-box" }),
+    el("div", { id: "changed-paths-wrap", class: "hidden" }, [
+      el("div", { id: "label-changed-paths", class: "form-label" }),
+      el("div", { id: "changed-paths-list", class: "evidence-list" }),
+    ]),
     el("div", { id: "verdict-evidence-wrap", class: "hidden" }, [
       el("div", { id: "label-evidence", class: "form-label" }),
       el("div", { id: "verdict-evidence", class: "evidence-list" }),
@@ -1533,12 +1879,126 @@ function mountShell(): void {
     el("div", { id: "violations-list", class: "viol-list" }),
   ]);
 
-  const proofCard = el("section", { class: "card" }, [
-    el("div", { class: "card-head" }, [
-      el("span", { id: "title-proof", class: "card-title" }),
-      el("span", { id: "proof-meta", class: "chip" }),
+  // Proof DAG pane with SVG | Tree | JSON switcher + Fit/Focus/+/- camera bar
+  const btnViewSvg = el("button", {
+    id: "btn-view-svg",
+    type: "button",
+    class: "seg-btn active",
+    "data-testid": "view-svg",
+  });
+  btnViewSvg.addEventListener("click", () => setProofView("svg"));
+
+  const btnViewTree = el("button", {
+    id: "btn-view-tree",
+    type: "button",
+    class: "seg-btn",
+    "data-testid": "view-tree",
+  });
+  btnViewTree.addEventListener("click", () => setProofView("tree"));
+
+  const btnViewJson = el("button", {
+    id: "btn-view-json",
+    type: "button",
+    class: "seg-btn",
+    "data-testid": "view-json",
+  });
+  btnViewJson.addEventListener("click", () => setProofView("json"));
+
+  const btnFit = el("button", {
+    id: "btn-dag-fit",
+    type: "button",
+    class: "dag-cam-btn",
+    "data-testid": "dag-fit",
+  });
+  btnFit.addEventListener("click", () => dagViewer?.fit());
+
+  const btnFocus = el("button", {
+    id: "btn-dag-focus",
+    type: "button",
+    class: "dag-cam-btn",
+    "data-testid": "dag-focus",
+  });
+  btnFocus.addEventListener("click", () => dagViewer?.focusSelected());
+
+  const btnZoomIn = el(
+    "button",
+    {
+      id: "btn-dag-zoom-in",
+      type: "button",
+      class: "dag-cam-btn",
+      "data-testid": "dag-zoom-in",
+      "aria-label": "Zoom in",
+    },
+    ["+"]
+  );
+  btnZoomIn.addEventListener("click", () => dagViewer?.zoomBy(1.18));
+
+  const btnZoomOut = el(
+    "button",
+    {
+      id: "btn-dag-zoom-out",
+      type: "button",
+      class: "dag-cam-btn",
+      "data-testid": "dag-zoom-out",
+      "aria-label": "Zoom out",
+    },
+    ["-"]
+  );
+  btnZoomOut.addEventListener("click", () => dagViewer?.zoomBy(0.84));
+
+  const dagLegendEl = el("div", { id: "dag-legend", class: "dag-legend" });
+  const dagStageEl = el("div", { id: "dag-stage", class: "dag-stage" });
+  const dagInspectorEl = el("div", {
+    id: "dag-inspector",
+    class: "dag-inspector",
+    "data-testid": "dag-inspector",
+  });
+
+  dagViewer = new SvgProofDagViewer(
+    dagStageEl,
+    dagLegendEl,
+    dagInspectorEl,
+    state.lang
+  );
+
+  const proofSvgWrap = el(
+    "div",
+    {
+      id: "proof-svg-wrap",
+      class: "hidden",
+      style: "display:flex;flex-direction:column;gap:7px",
+    },
+    [
+      el("div", { class: "dag-toolbar" }, [
+        dagLegendEl,
+        el("div", { class: "dag-cam-btns" }, [
+          btnFit,
+          btnFocus,
+          btnZoomIn,
+          btnZoomOut,
+        ]),
+      ]),
+      dagStageEl,
+      dagInspectorEl,
+    ]
+  );
+
+  const proofPane = el("section", { class: "pane" }, [
+    el("div", { class: "pane-head" }, [
+      el("div", { class: "controls" }, [
+        el("span", { id: "title-proof", class: "pane-title" }),
+        el("span", { id: "proof-meta", class: "chip hidden" }),
+      ]),
+      el("div", { id: "proof-view-switch", class: "seg-group hidden" }, [
+        btnViewSvg,
+        btnViewTree,
+        btnViewJson,
+      ]),
     ]),
-    el("div", { id: "proof-tree", class: "proof-tree" }),
+    el("div", { id: "proof-empty" }),
+    proofSvgWrap,
+    el("div", { id: "proof-tree", class: "proof-tree hidden" }),
+    el("pre", { id: "proof-json", class: "proof-json hidden" }),
   ]);
 
   const runWifBtn = el("button", {
@@ -1549,13 +2009,17 @@ function mountShell(): void {
   });
   runWifBtn.addEventListener("click", () => void runWhatIfFromForm());
 
-  const wifCard = el("section", { class: "card" }, [
-    el("div", { class: "card-head" }, [
-      el("span", { id: "title-whatif", class: "card-title" }),
+  const wifPane = el("section", { class: "pane" }, [
+    el("div", { class: "pane-head" }, [
+      el("span", { id: "title-whatif", class: "pane-title" }),
       el("div", { id: "wif-shortcuts", class: "controls" }),
     ]),
     el("div", undefined, [
-      el("label", { id: "label-wif-add", class: "form-label", for: "wif-add" }),
+      el("label", {
+        id: "label-wif-add",
+        class: "form-label",
+        for: "wif-add",
+      }),
       el("textarea", {
         id: "wif-add",
         class: "code",
@@ -1581,7 +2045,6 @@ function mountShell(): void {
   const loadCustomBtn = el("button", {
     id: "btn-load-policy",
     type: "button",
-    class: "primary",
     "data-rpc": "1",
   });
   loadCustomBtn.addEventListener("click", () => void loadCustomPolicy());
@@ -1622,19 +2085,25 @@ function mountShell(): void {
     workbenchDetails.open = true;
   }
 
-  const workbenchCard = el("section", { class: "card" }, [
+  const workbenchPane = el("section", { class: "pane" }, [
     workbenchDetails,
     el("div", { id: "policy-diag", class: "diag-box hidden" }),
   ]);
 
   const grid = el("main", { class: "grid" }, [
-    el("div", { class: "col" }, [verdictCard, proofCard]),
-    el("div", { class: "col" }, [wifCard, workbenchCard]),
+    el("div", { class: "col" }, [verdictPane, proofPane]),
+    el("div", { class: "col" }, [wifPane, workbenchPane]),
   ]);
 
   const statusBar = el("footer", { id: "status-bar", class: "status-bar" });
   root.append(
-    el("div", { class: "shell" }, [topbar, demoStrip, grid, statusBar])
+    el("div", { class: "shell" }, [
+      topbar,
+      telemetryStrip,
+      demoStrip,
+      grid,
+      statusBar,
+    ])
   );
 }
 

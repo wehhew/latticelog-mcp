@@ -1,6 +1,6 @@
 # LatticeLog Guard — Antigravity UI Plugin
 
-Interactive MCP App (SEP-1865) plugin for Antigravity backed by `wehhew/latticelog_mcp@0.2.0`.
+Interactive MCP App (SEP-1865) plugin for Antigravity backed by `wehhew/latticelog_mcp@0.2.1` (Carbon Graphite & Swiss Editorial panel with pure-SVG Proof DAG, immutable snapshot cache, and L3 `audit_diff`).
 
 ## Quick Install
 
@@ -20,7 +20,7 @@ Copy-Item -Recurse -Force "examples\antigravity-plugin\latticelog-guard" "$env:U
 
 ## Local Development / Pre-Publish Testing
 
-Before `0.2.0` is published to `mooncakes.io` (or on Windows when `moonx` is not on the GUI `PATH`), point `mcp_config.json` directly at your locally built release binary using an **absolute path**:
+Before `0.2.1` is published to `mooncakes.io` (currently `0.2.0` is published on `mooncakes.io`; or on Windows when `moonx` is not on the GUI `PATH`), point `mcp_config.json` directly at your locally built release binary using an **absolute path** (or temporarily pin `wehhew/latticelog_mcp@0.2.0`):
 
 ### Option A: Native binary (fastest startup, ~2 ms)
 

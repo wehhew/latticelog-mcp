@@ -230,7 +230,7 @@ def run_suite(
         r, dt = p.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
         assert r["result"]["protocolVersion"] == "2025-11-25"
         assert "resources" in r["result"]["capabilities"]
-        assert r["result"]["serverInfo"]["version"] == "0.2.0"
+        assert r["result"]["serverInfo"]["version"] == "0.2.1"
         metrics["init_ms"] = round(dt, 2)
         transcript.append(("legacy.initialize", canonicalize_tool_resp(r)))
 
@@ -279,7 +279,7 @@ def run_suite(
         assert r["result"]["resultType"] == "complete"
         assert r["result"]["supportedVersions"] == ["2026-07-28"]
         assert "resources" in r["result"]["capabilities"]
-        assert r["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["version"] == "0.2.0"
+        assert r["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["version"] == "0.2.1"
         metrics["discover_ms"] = round(dt, 2)
         transcript.append(("modern.discover", canonicalize_tool_resp(r)))
 
