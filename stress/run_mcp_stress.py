@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Archival M1-M7 brutal stress-test harness for wehhew/latticelog_mcp v0.2.0.
+Archival M1-M7 brutal stress-test harness for wehhew/latticelog_mcp v0.2.1.
 Pure Python standard library (Playwright imported lazily only with --with-ui).
 All temporary large fixtures/screenshots live strictly under /tmp/latticelog-mcp-stress/.
 """
@@ -236,10 +236,10 @@ class McpClient:
             {
                 "protocolVersion": "2025-11-25",
                 "capabilities": {},
-                "clientInfo": {"name": "latticelog-mcp-stress", "version": "0.2.0"},
+                "clientInfo": {"name": "latticelog-mcp-stress", "version": "0.2.1"},
             },
         )
-        assert resp["result"]["serverInfo"]["version"] == "0.2.0"
+        assert resp["result"]["serverInfo"]["version"] == "0.2.1"
         self.notify("notifications/initialized", {})
         return dt_ms
 
@@ -1747,7 +1747,7 @@ def main() -> int:
 
     report: dict[str, Any] = {
         "schema": "latticelog_mcp.stress.v1",
-        "version": "0.2.0",
+        "version": "0.2.1",
         "mode": "quick" if args.quick else "full",
         "fingerprint": collect_fingerprint(),
         "results": {},

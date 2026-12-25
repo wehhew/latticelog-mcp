@@ -10,7 +10,7 @@
 const ServerName = "latticelog_mcp"
 
 ///|
-const ServerVersion = "0.2.0"
+const ServerVersion = "0.2.1"
 
 ///|
 const ModernProtocolVersion = "2026-07-28"
