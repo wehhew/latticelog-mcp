@@ -5,13 +5,15 @@
   "type": "module",
   "description": "Self-contained zero-CDN MCP Apps (SEP-1865) UI bundle for wehhew/latticelog_mcp",
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "build": "node build.mjs",
-    "check": "node build.mjs --check"
+    "check": "tsc --noEmit && node build.mjs --check"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^2.2.0"
   },
   "devDependencies": {
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "typescript": "5.8.3"
   }
 }

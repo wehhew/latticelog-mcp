@@ -35,6 +35,7 @@ interface SessionSummary {
 
 interface VerdictPayload {
   session?: string;
+  preset?: string;
   decision?: string;
   reason?: string;
   deny_reasons?: string[];
@@ -810,6 +811,32 @@ function setProofView(mode: ProofViewMode): void {
   }
 }
 
+function upsertSessionSummary(
+  name: string,
+  preset: string,
+  decision?: string
+): void {
+  if (!name) return;
+  const idx = state.sessions.findIndex((s) => s.name === name);
+  if (idx >= 0) {
+    const cur = state.sessions[idx];
+    state.sessions[idx] = {
+      ...cur,
+      preset: preset || cur.preset,
+      decision: decision || cur.decision,
+    };
+  } else {
+    state.sessions = [
+      ...state.sessions,
+      {
+        name,
+        preset,
+        decision,
+      },
+    ];
+  }
+}
+
 function ingestToolPayload(payload: Record<string, unknown>): void {
   if (typeof payload.active_session === "string" && payload.active_session) {
     state.activeSession = payload.active_session;
@@ -818,7 +845,22 @@ function ingestToolPayload(payload: Record<string, unknown>): void {
   }
 
   if (Array.isArray(payload.sessions)) {
-    state.sessions = payload.sessions as SessionSummary[];
+    state.sessions = (payload.sessions as SessionSummary[]).filter(
+      (s) => s && typeof s.name === "string" && s.name.length > 0
+    );
+  }
+
+  if (
+    typeof payload.session === "string" &&
+    payload.session &&
+    typeof payload.preset === "string" &&
+    payload.preset
+  ) {
+    upsertSessionSummary(
+      payload.session,
+      payload.preset,
+      typeof payload.decision === "string" ? payload.decision : undefined
+    );
   }
 
   if (payload.verdict && typeof payload.verdict === "object") {
@@ -874,24 +916,7 @@ function applyVerdict(v: VerdictPayload): void {
       v.assurance_level === "L1b_host_pre_hook"
         ? "workspace_guard"
         : "");
-    const idx = state.sessions.findIndex((s) => s.session === nextSession);
-    if (idx >= 0) {
-      const cur = state.sessions[idx];
-      state.sessions[idx] = {
-        ...cur,
-        preset: inferredPreset || cur.preset,
-        decision: v.decision || cur.decision,
-      };
-    } else {
-      state.sessions = [
-        ...state.sessions,
-        {
-          session: nextSession,
-          preset: inferredPreset,
-          decision: v.decision,
-        },
-      ];
-    }
+    upsertSessionSummary(nextSession, inferredPreset, v.decision);
   }
   state.activeViolationKey = "";
   lastRenderedDagRef = null;
@@ -910,7 +935,7 @@ function applyHostContext(
         locale?: string;
         theme?: "light" | "dark";
         styles?: {
-          variables?: Record<string, string | undefined>;
+          variables?: Parameters<typeof applyHostStyleVariables>[0];
           css?: { fonts?: string };
         };
       }
@@ -1288,15 +1313,19 @@ function render(): void {
   if (sessSelect) {
     sessSelect.setAttribute("aria-label", m.sessionAria);
     sessSelect.replaceChildren();
-    const names = state.sessions.map((s) => s.name);
-    if (!names.includes(state.activeSession)) {
+    const names = state.sessions
+      .map((s) => s.name)
+      .filter((n): n is string => typeof n === "string" && n.length > 0);
+    if (state.activeSession && !names.includes(state.activeSession)) {
       names.unshift(state.activeSession);
     }
     for (const n of names) {
       const info = state.sessions.find((s) => s.name === n);
-      const opt = el("option", { value: n }, [
-        info ? `${n} (${info.preset})` : `${n} (${m.emptySessionSuffix})`,
-      ]);
+      const label =
+        info && info.preset
+          ? `${n} (${info.preset})`
+          : `${n} (${m.emptySessionSuffix})`;
+      const opt = el("option", { value: n }, [label]);
       if (n === state.activeSession) opt.selected = true;
       sessSelect.append(opt);
     }
@@ -1552,8 +1581,9 @@ function render(): void {
       proofEmptyEl.replaceChildren(el("div", { class: "muted" }, [m.noProofYet]));
     } else if (hasDag && entry.proof && entry.proof.nodes) {
       const p = entry.proof;
-      const kept = p.kept_nodes ?? Object.keys(p.nodes).length;
-      const total = p.total_nodes ?? Object.keys(p.nodes).length;
+      const nodes = entry.proof.nodes;
+      const kept = p.kept_nodes ?? Object.keys(nodes).length;
+      const total = p.total_nodes ?? Object.keys(nodes).length;
       proofMetaEl.textContent = m.proofNodesMeta(
         kept,
         total,
@@ -1574,7 +1604,7 @@ function render(): void {
         }
       } else if (state.proofView === "tree") {
         proofTreeEl.replaceChildren(
-          renderProofNode(p.nodes, p.root as number, 0, new Set())
+          renderProofNode(nodes, p.root as number, 0, new Set())
         );
       } else if (state.proofView === "json") {
         proofJsonEl.textContent = JSON.stringify(p, null, 2);

@@ -81,8 +81,8 @@ cp -R examples/openseek-skill/latticelog-guard ~/.openseek/skills/latticelog-gua
 ## `v0.2.1` 更新内容
 
 - **Carbon Graphite 深色 & Swiss Editorial 浅色 SEP-1865 UI + 纯 SVG Proof DAG（`ui://latticelog/guard.html`）**：
-  - 使用官方 `@modelcontextprotocol/ext-apps` SDK 构建的单文件、零外链 CDN、**100% 零 `innerHTML`** HTML 资产（`332,659 B` / `324.9 KiB` raw，`89,901 B` / `87.8 KiB` gzip-9）并内嵌在 `ui_html_generated.mbt` 中。
-  - `moonc v1.0.0-rc2` 未 strip 发布产物实测：**`latticelog_mcp.wasm`** 为 **`1,933.6 KiB`（`1,979,962 B`）raw / `603.5 KiB`（`618,022 B`）gzip-9**；**`latticelog_mcp.exe`** 为 **`3,668.6 KiB`（`3,756,632 B`）raw / `1,292.9 KiB`（`1,323,941 B`）gzip-9**（核心裸引擎 `wehhew/latticelog` `wasm-gc --release --strip` 为 **`473.9 KB` raw / `182.2 KB` gzip**）。
+  - 使用官方 `@modelcontextprotocol/ext-apps` SDK 构建的单文件、零外链 CDN、**100% 零 `innerHTML`** HTML 资产（`332,975 B` / `325.2 KiB` raw，`90,008 B` / `87.9 KiB` gzip-9，强制接入严格 `tsc --noEmit` + 零漂移校验）并内嵌在 `ui_html_generated.mbt` 中。
+  - `moonc v1.0.0-rc2` 未 strip 发布产物实测：**`latticelog_mcp.wasm`** 为 **`1,934.2 KiB`（`1,980,594 B`）raw / `603.6 KiB`（`618,122 B`）gzip-9**；**`latticelog_mcp.exe`** 为 **`3,668.6 KiB`（`3,756,632 B`）raw / `1,293.1 KiB`（`1,324,145 B`）gzip-9**（核心裸引擎 `wehhew/latticelog` `wasm-gc --release --strip` 为 **`473.9 KB` raw / `182.2 KB` gzip**）。
   - 严格遵守 Antigravity 默认 CSP（`default-src 'none'`，零外链脚本/样式/字体、零 `localStorage`/`IndexedDB`），原生继承宿主明暗主题变量（双主题正文对比度均 `>= 15.5:1`），零渐变细线分栏、`tabular-nums` 遥测排版与实时 `中 / EN` 热切换。
   - **纯 SVG 分层拓扑 Proof DAG 图谱**：支持 `SVG 图谱 | 树形列表 | JSON` 切换、宽窄屏自适应横向/纵向拓扑排版、鼠标拖拽平移与滚轮缩放、`适配` / `聚焦` / `+` / `-` 控制、全部 6 类 `ProofNode` 语义节点、点击高亮因果链与底部节点检查器（含上游一键跳转）。
   - **`v0.2.1` 后端遥测与 `audit_diff` 展示**：顶栏 `v0.2.1` 徽章、分级 `assurance_level` 标签（`L1a 辅助建议` / `L1b 宿主前钩子` / `L3 事后差异审计`）、诚实 `TOCTOU: 宿主 PEP` 标识、`快照 #rev`（`命中` / `已重建`）、`采集耗时` 与 `变更路径 (L3 audit_diff)`，同时保留一键 SBOM / RBAC / 仓库守卫演示、`fork()` 隔离 What-If 模拟与自定义 `.dl` 规则试炼台（`E006` `^~~~` 诊断高亮）。
