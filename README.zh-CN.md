@@ -81,7 +81,7 @@ cp -R examples/openseek-skill/latticelog-guard ~/.openseek/skills/latticelog-gua
 ## `v0.2.0` 核心能力
 
 - **自包含交互式 MCP Apps（SEP-1865）UI（`ui://latticelog/guard.html`，面向 Antigravity 插件）**：
-  - 使用官方 `@modelcontextprotocol/ext-apps` SDK 构建，经 `esbuild` 打包为单文件零外部 CDN HTML（`299.3 KB` raw）并内嵌在 `ui_html_generated.mbt` 中（`moonc v1.0.0-rc3` 未 strip `moon build --target wasm --release` 实测 **`1,587.7 KB` raw / `475.7 KB` gzip**；核心裸引擎 `wehhew/latticelog` `wasm-gc --release --strip` 为 **`473.9 KB` raw / `182.2 KB` gzip**）。
+  - 使用官方 `@modelcontextprotocol/ext-apps` SDK 构建，经 `esbuild` 打包为单文件零外部 CDN HTML（`299.3 KB` raw）并内嵌在 `ui_html_generated.mbt` 中（`moonc v1.0.0-rc2` 未 strip `moon build --target wasm --release` 实测 **`1,867.9 KB` raw / `592.0 KB` gzip**，`latticelog_mcp.exe` 为 `3,603.8 KB` raw / `1,277.8 KB` gzip；核心裸引擎 `wehhew/latticelog` `wasm-gc --release --strip` 为 **`473.9 KB` raw / `182.2 KB` gzip**）。
   - 严格遵守 Antigravity 默认 CSP（`default-src 'none'`，零外链脚本/样式/字体、零 `localStorage`/`IndexedDB`），原生适配宿主明暗主题变量与中英双语自动识别，并依据宿主能力动态显隐「发送结论到对话 / 附加证明上下文」按钮。
   - 提供 **Verdict 状态徽章**、**点击违例实时展开的 Proof DAG 因果树**、**一键 SBOM / RBAC / Workspace Guard 演示**、**`fork()` 隔离 What-If 反事实模拟器**与 **自定义 `.dl` 规则试炼台**（带 `^~~~` 诊断高亮）。
   - 支持环境变量 `LATTICELOG_MCP_APP_HTML` 热覆盖本地 HTML 快速调试。
@@ -90,10 +90,10 @@ cp -R examples/openseek-skill/latticelog-guard ~/.openseek/skills/latticelog-gua
   - 为 `check_action`、`explain_verdict`、`simulate_what_if`、`scan_workspace`、`audit_diff` 与 `open_guard_panel` 挂载内联 `_meta.ui.resourceUri`。
   - 新增 **`open_guard_panel`**（全可选参数，支持 `{}` 空参从侧栏 `+` 菜单与左侧全局导航打开）与 **`app_state`**（`visibility: ["app"]`，对模型不可见、零 Prompt 膨胀）。
 - **不可变快照护栏与 L3 `audit_diff` 事后审计** *（详见 [`docs/PEP_INTEGRATION_GUIDE.md`](docs/PEP_INTEGRATION_GUIDE.md)）*：
-  - **不可变 Manifest 快照缓存（`WorkspaceSnapshotCache`，LRU 8 槽）**：仅跟踪 `moon.mod*`、`moon.pkg*`、`.guard-policy.json` 与 `.guard-release.json`，支持 `refresh_mode`（`"auto"` | `"cached"` | `"force"`）。清单变更时原子重建干净 Base `Engine` 并整体替换旧实例（409 包 `moonbitlang/openseek` 实测连续 500 次热查 Native `VmRSS` 0 KB 增长；`cached` 热查 P50 **`0.81 ms`** Native / **`1.66 ms`** Wasm）。
+  - **不可变 Manifest 快照缓存（`WorkspaceSnapshotCache`，LRU 8 槽）**：仅跟踪 `moon.mod*`、`moon.pkg*`、`.guard-policy.json` 与 `.guard-release.json`，支持 `refresh_mode`（`"auto"` | `"cached"` | `"force"`）。清单变更时仅增量重解析变动清单并原子替换全新干净 Base `Engine`（409 包 `moonbitlang/openseek` 实测：默认 **`auto`** 热查 P50 **`8.37 ms`** Native / **`14.57 ms`** Wasm、仓内 `0` 次 `openat`；**`cached`** 热查 P50 **`1.46 ms`** Native / **`3.48 ms`** Wasm；单清单增量重建 **`32.11 ms`** Native / **`59.67 ms`** Wasm；连续 500 次热查 Native `VmRSS` 0 KB 增长）。
   - **Fail-Closed `corrupt_manifest` 毒化语义**：任意 `moon.pkg` / `moon.mod` / `.guard-policy.json` 语法损坏时保留 `last_good_deps` 与 `last_good_release_pkgs`，同时注入 `DenyReason("corrupt_manifest", path)` 与完整 Proof DAG。
-  - **需求驱动局部热路径与路径加固**：只读请求 0 次 `git` 子进程；写/删请求仅在未命中静态红线时运行加固单路径 `git status -z`（严禁用 `.git/index` mtime 缓存脏状态）；32 跳全路径重写软链展开，捕获中间目录软链、悬空逃逸与软链环（`symlink_cycle`）；对称路径语法校验拦截 NUL/控制字符、NTFS ADS `:`、尾点/尾空格、DOS 保留名与 Win 8.3 高危短名（`invalid_path_syntax`）。
-  - **L3 `audit_diff` 工具与诚实分层保证契约**：强制刷新清单快照，审计宿主 OverlayFS `changed_paths`（零宿主 `git`）或加固 `git status -z --ignored=matching`；`check_action`、`scan_workspace` 与 `audit_diff` 统一返回 `"assurance_level"`（`L1a_advisory_mcp` / `L1b_host_pre_hook` / `L3_post_audit`）与 `"toctou_protected": false`。
+  - **需求驱动局部热路径与路径加固**：只读请求 0 次 `git` 子进程；写/删请求单目标严格 `<= 2` 次加固 `git` 子进程（严禁用 `.git/index` mtime 缓存脏状态）；32 跳全路径重写软链展开，捕获中间目录软链、悬空逃逸与软链环（`symlink_cycle`）；对称路径语法校验拦截 NUL/控制字符、NTFS ADS `:`、尾点/尾空格、DOS 保留名与 Win 8.3 高危短名（`invalid_path_syntax`）。
+  - **L3 `audit_diff` 工具与诚实分层保证契约**：强制刷新清单快照，冷进程亦防删/清空 `moon.pkg` 绕过（`deleted_manifest` / `unverified_manifest_change` + 只读 `HEAD` 基线恢复），支持宿主 OverlayFS `changed_paths`（零宿主 `git`）或加固 `git status -z --ignored=matching`；`check_action`、`scan_workspace` 与 `audit_diff` 统一返回 `"assurance_level"`（`L1a_advisory_mcp` / `L1b_host_pre_hook` / `L3_post_audit`）与 `"toctou_protected": false`。
 
 ## 核心保障
 
