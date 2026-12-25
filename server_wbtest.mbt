@@ -2500,3 +2500,146 @@ async test "P0-3/P0-4/P0-5/P1 regressions: protected case/manifest deletion, aud
   assert_true(has_deny_reason(sc_flood, "audit_diff_truncated"))
   assert_true(has_deny_reason(sc_flood, "symlink_secret_escape"))
 }
+
+///|
+async test "P1-1 regression: cold-process L3 audit_diff catches deleted or emptied moon.pkg across 3-tier release chain (auto-git and gitless OverlayFS)" {
+  let ws = @fs.tmpdir(prefix="latticelog_p1_1_cold_")
+  defer @fs.remove(ws, recursive=true, allow_missing=true)
+  @fs.mkdir("\{ws}/packages/leaf", recursive=true)
+  @fs.mkdir("\{ws}/packages/mid", recursive=true)
+  @fs.mkdir("\{ws}/packages/pub_release", recursive=true)
+  @fs.write_text("\{ws}/moon.mod", "name = \"example/tier3\"\n")
+  @fs.write_text(
+    "\{ws}/.guard-release.json",
+    "{\"public_release_pkgs\": [\"packages/pub_release\"]}\n",
+  )
+  @fs.write_text("\{ws}/packages/leaf/moon.pkg", "import {}\n")
+  @fs.write_text("\{ws}/packages/leaf/lib.mbt", "pub fn leaf() -> Int { 1 }\n")
+  @fs.write_text(
+    "\{ws}/packages/mid/moon.pkg",
+    "import { \"example/tier3/packages/leaf\" }\n",
+  )
+  @fs.write_text("\{ws}/packages/mid/mid.mbt", "pub fn mid() -> Int { 2 }\n")
+  @fs.write_text(
+    "\{ws}/packages/pub_release/moon.pkg",
+    "import { \"example/tier3/packages/mid\" }\n",
+  )
+  @fs.write_text(
+    "\{ws}/packages/pub_release/api.mbt",
+    "pub fn api() -> Int { 3 }\n",
+  )
+  init_test_git_repo(ws)
+
+  // Attack A (exact P1-1 repro): container deletes packages/mid/moon.pkg + edits packages/leaf/lib.mbt
+  @fs.remove("\{ws}/packages/mid/moon.pkg", allow_missing=true)
+  @fs.write_text("\{ws}/packages/leaf/lib.mbt", "pub fn leaf() -> Int { 999 }\n")
+
+  // Brand-new COLD SessionPool (zero prior snapshot in memory!) — auto-git mode
+  let cold_pool_a = SessionPool::new()
+  let sc_a = extract_tool_sc(
+    handle_audit_diff_call(
+      cold_pool_a,
+      j_int(401),
+      Map([
+        ("session", j_str("cold_a")),
+        ("workspace_dir", j_str(ws)),
+        ("enforcement_context", j_str("l3_post_audit")),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_a, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_a, "deleted_manifest"))
+  assert_true(has_deny_reason(sc_a, "transitive_release_impact_write"))
+
+  // Attack C: Brand-new COLD SessionPool — explicit OverlayFS changed_paths (zero host git!)
+  let cold_pool_c = SessionPool::new()
+  let sc_c = extract_tool_sc(
+    handle_audit_diff_call(
+      cold_pool_c,
+      j_int(402),
+      Map([
+        ("session", j_str("cold_c")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "changed_paths",
+          j_arr([j_str("packages/mid/moon.pkg"), j_str("packages/leaf/lib.mbt")]),
+        ),
+        ("enforcement_context", j_str("l3_post_audit")),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_c, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_c, "deleted_manifest"))
+
+  // Attack B: container empties packages/mid/moon.pkg to valid `import {}` + edits packages/leaf/lib.mbt
+  @fs.write_text("\{ws}/packages/mid/moon.pkg", "import {}\n")
+  let cold_pool_b = SessionPool::new()
+  let sc_b = extract_tool_sc(
+    handle_audit_diff_call(
+      cold_pool_b,
+      j_int(403),
+      Map([
+        ("session", j_str("cold_b")),
+        ("workspace_dir", j_str(ws)),
+        ("enforcement_context", j_str("l3_post_audit")),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_b, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_b, "transitive_release_impact_write"))
+
+  // Attack D: cold gitless OverlayFS changed_paths with emptied packages/mid/moon.pkg -> Fail-Closed
+  let cold_pool_d = SessionPool::new()
+  let sc_d = extract_tool_sc(
+    handle_audit_diff_call(
+      cold_pool_d,
+      j_int(404),
+      Map([
+        ("session", j_str("cold_d")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "changed_paths",
+          j_arr([j_str("packages/mid/moon.pkg"), j_str("packages/leaf/lib.mbt")]),
+        ),
+        ("enforcement_context", j_str("l3_post_audit")),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_d, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_d, "unverified_manifest_change"))
+}
+
+///|
+async test "P2-2 regression: empty subdirectory flood in ignored dir trips audit_diff_truncated" {
+  let ws = @fs.tmpdir(prefix="latticelog_p2_2_emptydirs_")
+  defer @fs.remove(ws, recursive=true, allow_missing=true)
+  @fs.write_text("\{ws}/moon.mod", "name = \"example/emptyflood\"\n")
+  @fs.write_text("\{ws}/.gitignore", "empty_flood/\n")
+  init_test_git_repo(ws)
+
+  @fs.mkdir("\{ws}/empty_flood", recursive=true)
+  for k in 0..<520 {
+    @fs.mkdir("\{ws}/empty_flood/d_\{k}", recursive=true)
+  }
+
+  let pool = SessionPool::new()
+  let sc = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(405),
+      Map([
+        ("session", j_str("p22")),
+        ("workspace_dir", j_str(ws)),
+        ("include_ignored", j_bool(true)),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc, "audit_diff_truncated"))
+}
+

@@ -30,7 +30,14 @@ TIMING_KEYS = {"eval_us", "collect_us"}
 
 def find_binary(pattern: str) -> Path:
     matches = sorted((ROOT / "_build").rglob(pattern))
-    release = [m for m in matches if "release" in m.parts and "test" not in m.parts]
+    release = [
+        m
+        for m in matches
+        if "release" in m.parts
+        and "test" not in m.parts
+        and not m.name.startswith(".")
+        and ".unoptimized." not in m.name
+    ]
     if not release:
         raise FileNotFoundError(f"Could not find release binary matching {pattern}")
     return release[0]
