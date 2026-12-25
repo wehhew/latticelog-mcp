@@ -28,7 +28,7 @@ const GuardUiMimeType = "text/html;profile=mcp-app"
 const MaxUiHtmlBytes : Int32 = 10 * 1024 * 1024
 
 ///|
-const ServerInstructions = "Neuro-symbolic policy & guardrail server powered by wehhew/latticelog. Use load_policy -> ingest_json -> check_action / explain_verdict / simulate_what_if, or open_guard_panel for the interactive UI. Pure in-memory tools are 100% fork-isolated; scan_workspace performs read-only git + moon.pkg collection."
+const ServerInstructions = "Neuro-symbolic policy & guardrail server powered by wehhew/latticelog. Use load_policy -> ingest_json -> check_action / explain_verdict / simulate_what_if, or open_guard_panel for the interactive UI. Pure in-memory tools are 100% fork-isolated; scan_workspace uses an immutable manifest snapshot cache with demand-driven local collection, and audit_diff performs L3 post-execution workspace diff auditing."
 
 ///|
 fn is_supported_legacy_version(v : String) -> Bool {
@@ -209,7 +209,7 @@ fn build_tools_list() -> Json {
       (
         "description",
         j_str(
-          "Evaluate an action against a session on an isolated fork() copy. Returns Decision, violations, risk summary, stats, and optional pruned proof summary. Only updates the live session when commit=true and evaluation succeeds.",
+          "Evaluate an action against a session on an isolated fork() copy. Returns Decision, violations, risk summary, stats, assurance_level, toctou_protected=false, and optional pruned proof summary. Only updates the live session when commit=true and evaluation succeeds.",
         ),
       ),
       (
@@ -226,6 +226,14 @@ fn build_tools_list() -> Json {
               ("commit", j_obj([("type", j_str("boolean"))])),
               ("query_relations", j_obj([("type", j_str("array")), ("items", j_obj([("type", j_str("string"))]))])),
               ("include_proof_summary", j_obj([("type", j_str("boolean"))])),
+              (
+                "enforcement_context",
+                j_obj([
+                  ("type", j_str("string")),
+                  ("enum", j_arr([j_str("mcp"), j_str("pre_hook"), j_str("l3_post_audit")])),
+                  ("description", j_str("Caller enforcement context for honest assurance_level reporting (default: mcp -> L1a_advisory_mcp).")),
+                ]),
+              ),
             ]),
           ),
         ]),
@@ -301,7 +309,7 @@ fn build_tools_list() -> Json {
       (
         "description",
         j_str(
-          "Read-only single-hop git + moon.pkg workspace collector feeding workspace_guard. Gracefully returns isError=true if the path is invalid or process/filesystem access is restricted in the current sandbox.",
+          "Immutable manifest-snapshot + demand-driven local workspace collector feeding workspace_guard. Spawns zero git subprocesses on read-only ops, runs hardened single-path git checks on destructive ops, and fails closed on corrupt manifests.",
         ),
       ),
       (
@@ -318,6 +326,68 @@ fn build_tools_list() -> Json {
               ("deny_only", j_obj([("type", j_str("boolean"))])),
               ("auto_load_preset", j_obj([("type", j_str("boolean"))])),
               ("auto_check", j_obj([("type", j_str("boolean"))])),
+              (
+                "refresh_mode",
+                j_obj([
+                  ("type", j_str("string")),
+                  ("enum", j_arr([j_str("auto"), j_str("force"), j_str("cached")])),
+                  ("description", j_str("Manifest snapshot cache policy: auto (verify tracked manifests, root policies, and target ancestor dirs; default), force (full manifest rescan), or cached (reuse in-memory snapshot).")),
+                ]),
+              ),
+              (
+                "enforcement_context",
+                j_obj([
+                  ("type", j_str("string")),
+                  ("enum", j_arr([j_str("mcp"), j_str("pre_hook"), j_str("l3_post_audit")])),
+                  ("description", j_str("Caller enforcement context for honest assurance_level reporting (default: mcp -> L1a_advisory_mcp).")),
+                ]),
+              ),
+            ]),
+          ),
+        ]),
+      ),
+      (
+        "_meta",
+        j_obj([("ui", j_obj([("resourceUri", j_str(GuardUiResourceUri))]))]),
+      ),
+    ]),
+    j_obj([
+      ("name", j_str("audit_diff")),
+      (
+        "description",
+        j_str(
+          "L3 post-execution workspace diff auditor. Force-refreshes the manifest snapshot (catching new/corrupted moon.pkg/moon.mod/policy files), audits caller-supplied OverlayFS changed_paths or hardened git status -z [--ignored=matching], and returns deterministic violations with Proof DAGs.",
+        ),
+      ),
+      (
+        "inputSchema",
+        j_obj([
+          ("type", j_str("object")),
+          ("required", j_arr([j_str("workspace_dir")])),
+          (
+            "properties",
+            j_obj([
+              ("session", session_prop),
+              ("workspace_dir", j_obj([("type", j_str("string"))])),
+              (
+                "changed_paths",
+                j_obj([
+                  ("type", j_str("array")),
+                  ("items", j_obj([("type", j_str("string"))])),
+                  ("description", j_str("Optional exact changed paths (e.g. from L3 OverlayFS upperdir) bypassing host git invocation.")),
+                ]),
+              ),
+              ("git_dir", j_obj([("type", j_str("string")), ("description", j_str("Optional trusted --git-dir override when collecting diffs via git."))])),
+              ("include_ignored", j_obj([("type", j_str("boolean")), ("description", j_str("Include .gitignore-matched paths via --ignored=matching when collecting diffs via git (default: true)."))])),
+              ("deny_only", j_obj([("type", j_str("boolean")), ("description", j_str("Evaluate in deny_only mode (default: true)."))])),
+              (
+                "enforcement_context",
+                j_obj([
+                  ("type", j_str("string")),
+                  ("enum", j_arr([j_str("mcp"), j_str("pre_hook"), j_str("l3_post_audit")])),
+                  ("description", j_str("Caller enforcement context for honest assurance_level reporting (default: mcp -> L1a_advisory_mcp; pass l3_post_audit from an L3 container host).")),
+                ]),
+              ),
             ]),
           ),
         ]),
@@ -768,10 +838,21 @@ fn tool_check_action(
     include_proof_summary,
   )
   let eval_us = round2(@bench.monotonic_clock_end(t0))
+  let assurance_level = assurance_level_for_context(
+    j_get_str(args, "enforcement_context"),
+  )
   let structured = attach_field(
-    attach_field(base_structured, "committed", j_bool(commit)),
-    "eval_us",
-    Json::number(eval_us),
+    attach_field(
+      attach_field(
+        attach_field(base_structured, "committed", j_bool(commit)),
+        "eval_us",
+        Json::number(eval_us),
+      ),
+      "assurance_level",
+      j_str(assurance_level),
+    ),
+    "toctou_protected",
+    j_bool(false),
   )
   sess.last_checked_engine = Some(eng)
   sess.last_verdict = Some(structured)

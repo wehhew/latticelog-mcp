@@ -28,7 +28,7 @@ const HardMaxProofNodes : Int32 = 500000
 struct PolicySession {
   name : String
   preset_name : String?
-  deny_only : Bool
+  mut deny_only : Bool
   base_engine : @latticelog.Engine
   mut live_engine : @latticelog.Engine
   mut last_checked_engine : @latticelog.Engine?
@@ -40,12 +40,13 @@ struct PolicySession {
 ///|
 struct SessionPool {
   sessions : Map[String, PolicySession]
+  snapshot_cache : WorkspaceSnapshotCache
   mut seq : Int64
 }
 
 ///|
 fn SessionPool::new() -> SessionPool {
-  { sessions: Map([]), seq: 0L }
+  { sessions: Map([]), snapshot_cache: WorkspaceSnapshotCache::new(), seq: 0L }
 }
 
 ///|

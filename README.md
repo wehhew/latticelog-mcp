@@ -81,14 +81,19 @@ cp -R examples/openseek-skill/latticelog-guard ~/.openseek/skills/latticelog-gua
 ## What's New in `v0.2.0`
 
 - **Interactive MCP Apps (SEP-1865) UI (`ui://latticelog/guard.html`, Antigravity Plugin)**:
-  - Self-contained, zero-CDN single-file HTML (`299.3 KB` raw) embedded directly inside the Wasm/Native binary via `ui_html_generated.mbt` (full unstripped `moon build --target wasm --release` binary under `moonc v1.0.0-rc3`: **`1,587.7 KB` raw / `475.7 KB` gzip**; compare bare `wehhew/latticelog` engine under `wasm-gc --release --strip` at **`473.9 KB` raw / `182.2 KB` gzip**), built with `@modelcontextprotocol/ext-apps`.
+  - Self-contained, zero-CDN single-file HTML (`299.3 KB` raw) embedded directly inside the Wasm/Native binary via `ui_html_generated.mbt` (full unstripped `moon build --target wasm --release` binary under `moonc v1.0.0-rc2`: **`1,867.9 KB` raw / `592.0 KB` gzip**; `latticelog_mcp.exe`: `3,603.8 KB` raw / `1,277.8 KB` gzip; compare bare `wehhew/latticelog` engine under `wasm-gc --release --strip` at **`473.9 KB` raw / `182.2 KB` gzip**), built with `@modelcontextprotocol/ext-apps`.
   - Strict Antigravity CSP compliance (`default-src 'none'`, zero external scripts/styles/fonts, zero `localStorage`/`IndexedDB`), native host light/dark theme variables, bilingual `中 / EN` auto-detection, and capability-gated buttons (`sendMessage`, `updateModelContext`).
   - Interactive **Verdict badge**, **clickable Violations → Why-Provenance Proof DAG tree**, **1-click Preset Demos** (SBOM / RBAC / Workspace Guard), **fork-isolated Counterfactual What-If Simulator**, and **Custom `.dl` Rule Workbench** with `^~~~` diagnostics.
   - Optional hot-reload override via `LATTICELOG_MCP_APP_HTML=/path/to/guard.html`.
 - **MCP Resources & Antigravity Entrypoints**:
   - Declares `"capabilities": { "tools": {}, "resources": {} }`, serving `resources/list` and `resources/read` (`mimeType: "text/html;profile=mcp-app"`).
-  - Attaches `_meta.ui.resourceUri` to `check_action`, `explain_verdict`, `simulate_what_if`, and `scan_workspace`.
+  - Attaches `_meta.ui.resourceUri` to `check_action`, `explain_verdict`, `simulate_what_if`, `scan_workspace`, `audit_diff`, and `open_guard_panel`.
   - Adds **`open_guard_panel`** (zero-arg `{}` entrypoint for Antigravity `aux_pane` & `global` navigation) and **`app_state`** (`visibility: ["app"]`, zero prompt bloat).
+- **Immutable Snapshot Guard & L3 `audit_diff` Post-Audit** *(see [`docs/PEP_INTEGRATION_GUIDE.md`](docs/PEP_INTEGRATION_GUIDE.md))*:
+  - **Immutable Manifest Snapshot Cache (`WorkspaceSnapshotCache`, LRU 8)**: tracks only `moon.mod*`, `moon.pkg*`, `.guard-policy.json`, and `.guard-release.json` with configurable `refresh_mode` (`"auto"` | `"cached"` | `"force"`). Reuses parsed metadata on single-manifest edits and swaps in a fresh immutable base `Engine` atomically (on 409-package `moonbitlang/openseek`: default **`auto`** P50 **`8.37 ms`** Native / **`14.57 ms`** Wasm with `0` workspace `openat`s; **`cached`** P50 **`1.46 ms`** Native / **`3.48 ms`** Wasm; 1-manifest incremental rebuild **`32.11 ms`** Native / **`59.67 ms`** Wasm; `0 KB` Native RSS growth across 500 consecutive warm checks).
+  - **Fail-Closed `corrupt_manifest` poison**: syntax errors in `moon.pkg` / `moon.mod` / `.guard-policy.json` preserve `last_good_deps` and `last_good_release_pkgs` while injecting `DenyReason("corrupt_manifest", path)` with Proof DAGs.
+  - **Demand-driven local collection & path hardening**: 0 `git` subprocesses on read-only ops; `<= 2` hardened single-path `git` subprocesses on destructive ops (never `.git/index` mtime caching); 32-hop full-path symlink rewrite catching intermediate directory symlinks, dangling escapes, and `ELOOP` cycles (`symlink_cycle`); strict user-path validation (`invalid_path_syntax` for NUL/control, NTFS ADS `:`, trailing `.`/space, DOS reserved names, Win 8.3 short names).
+  - **L3 `audit_diff` tool & honest assurance contract**: force-refreshes manifests, defends even cold processes against deleted/emptied `moon.pkg` via `deleted_manifest` / `unverified_manifest_change` and read-only `HEAD` recovery, and audits caller-supplied OverlayFS `changed_paths` (zero host `git`) or hardened `git status -z --ignored=matching`. `check_action`, `scan_workspace`, and `audit_diff` emit explicit `"assurance_level"` (`L1a_advisory_mcp` / `L1b_host_pre_hook` / `L3_post_audit`) and `"toctou_protected": false`.
 
 ## Core Guarantees
 
@@ -97,7 +102,7 @@ cp -R examples/openseek-skill/latticelog-guard ~/.openseek/skills/latticelog-gua
   - Modern stateless MCP `2026-07-28` (`server/discover` + `resultType: "complete"`, compatible with OpenSeek with zero downgrade).
   - Standard legacy MCP (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`).
 - **Strict `stdout` purity**: single-line JSON-RPC 2.0 only; notifications stay silent; lines over `4 MiB` return `-32600`; invalid UTF-8 / JSON return `-32700`; diagnostics never leak to `stdout`.
-- **Pure in-memory core decoupled from local scanning**: Datalog kernel evaluation performs zero filesystem or subprocess IO (native `M4` RBAC `0.61 ms`, `M2` 5,000× What-If P50 `1.27 ms` in [`STRESS_REPORT_v020.md`](results/stress_v020/STRESS_REPORT_v020.md)); optional read-only `scan_workspace` git/fs fact collection (`M5` Linux real-repo native `38.5–48.5 ms`) degrades gracefully inside zero-permission Wasm sandboxes.
+- **Pure in-memory core decoupled from local scanning**: Datalog kernel evaluation performs zero filesystem or subprocess IO (native `M4` RBAC `0.61 ms`, `M2` 5,000× What-If P50 `1.27 ms` in [`STRESS_REPORT_v020.md`](results/stress_v020/STRESS_REPORT_v020.md)); optional read-only `scan_workspace` and `audit_diff` degrade gracefully inside zero-permission Wasm sandboxes.
 - **Fork-isolated safety**: all checks, ingest transactions, and counterfactual `simulate_what_if` evaluations run on `Engine::fork()` copies so syntax errors, `E006` violations, `DivisionByZero`, or resource limits never contaminate parent sessions.
 
 ## Quick Start (CLI & Local Build)
@@ -115,16 +120,17 @@ moonrun _build/wasm/release/build/latticelog_mcp.wasm -- --version
 _build/native/release/build/latticelog_mcp.exe --version
 ```
 
-## MCP Tools & Resources
+## MCP Tools & Resources (9 Tools + 1 UI Resource)
 
 | Tool / Resource | Visibility | Pure In-Memory | Description |
 | --- | :---: | :---: | --- |
 | `load_policy` | model + app | Yes | Load a built-in preset (`workspace_guard` / `sbom_audit` / `rbac_audit`) or custom `.dl` program into a named session (max 16 LRU slots). |
 | `ingest_json` | model + app | Yes | Atomically ingest facts via `rows` (object or positional array), `json_data` (+ optional `shred_rules`), or schema-less `doc_json`. |
-| `check_action` *(UI)* | model + app | Yes | Evaluate against an isolated `fork()` copy; returns `decision`, violations, risk tags/scores, proof summary, and stats (`commit=true` to persist). |
+| `check_action` *(UI)* | model + app | Yes | Evaluate against an isolated `fork()` copy; returns `decision`, violations, risk tags/scores, `assurance_level`, `toctou_protected=false`, proof summary, and stats (`commit=true` to persist). |
 | `explain_verdict` *(UI)* | model + app | Yes | Export BFS-pruned Proof DAG JSON (`max_nodes` default 64, cap 256) and concise causal text for a target tuple or all violations. |
 | `simulate_what_if` *(UI)* | model + app | Yes | Counterfactual diff (`add_rows`, `ingest_json`, `retract_rows`, `retract_keys`) on a `fork()` with exact added/resolved violation diffs. |
-| `scan_workspace` *(UI)* | model + app | No (read-only) | Single-hop read-only `git` + `moon.pkg` collector feeding `workspace_guard`; returns `isError: true` gracefully if restricted. |
+| `scan_workspace` *(UI)* | model + app | No (read-only) | Immutable manifest-snapshot + demand-driven local collector (`refresh_mode: auto\|cached\|force`, 0 `git` on reads, Fail-Closed `corrupt_manifest`) feeding `workspace_guard`. |
+| `audit_diff` *(UI)* | model + app | No (read-only) | L3 post-execution diff gate: force-refreshes manifests and audits explicit OverlayFS `changed_paths` or hardened `git status -z --ignored=matching`, returning deterministic Proof DAGs. |
 | `open_guard_panel` *(UI)* | model + app | Yes | Open the LatticeLog Guard interactive UI (`aux_pane` + `global` entrypoints, works with `{}`). |
 | `app_state` | **app only** | Yes | Internal live session & verdict snapshot fetched by the UI (hidden from model prompt). |
 | `ui://latticelog/guard.html` | MCP resource | Yes | Self-contained `text/html;profile=mcp-app` UI bundle (`LATTICELOG_MCP_APP_HTML` hot-reload override supported). |
@@ -146,6 +152,7 @@ python3 tests/test_mcp_e2e.py
 moon package --list
 ```
 
+Architecture & host enforcement guide (L1a / L1b / L2 / L3 & real `moonbitlang/openseek` benchmarks): [`docs/PEP_INTEGRATION_GUIDE.md`](docs/PEP_INTEGRATION_GUIDE.md).
 Archival stress report (`M1`–`M7`): [`results/stress_v020/STRESS_REPORT_v020.md`](results/stress_v020/STRESS_REPORT_v020.md).
 
 ## License
