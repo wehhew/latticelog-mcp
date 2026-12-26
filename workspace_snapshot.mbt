@@ -212,10 +212,23 @@ fn validate_dsl_lex_structure(text : String) -> Result[String, String] {
 }
 
 ///|
+const MaxManifestBytes : Int64 = 2097152L
+
+///|
+fn strip_utf8_bom(text : String) -> String {
+  if text.has_prefix("\u{feff}") {
+    text[1:].to_owned()
+  } else {
+    text
+  }
+}
+
+///|
 /// Strict `moon.mod` / `moon.mod.json` parser.
 /// Returns `Ok(module_name)` or `Err(reason)` on syntax/structure corruption.
 fn parse_moon_mod_strict(text : String, is_json : Bool) -> Result[String, String] {
-  let trimmed = text.trim().to_owned()
+  let clean_text = strip_utf8_bom(text)
+  let trimmed = clean_text.trim().to_owned()
   if trimmed.is_empty() {
     return Err("empty moon.mod manifest")
   }
@@ -232,7 +245,7 @@ fn parse_moon_mod_strict(text : String, is_json : Bool) -> Result[String, String
       _ => Err("moon.mod JSON root must be an object")
     }
   } else {
-    let clean = match validate_dsl_lex_structure(text) {
+    let clean = match validate_dsl_lex_structure(clean_text) {
       Ok(s) => s
       Err(e) => return Err("moon.mod syntax error: \{e}")
     }
@@ -284,7 +297,8 @@ fn parse_moon_pkg_strict(
   is_json : Bool,
 ) -> Result[Array[String], String] {
   let out : Array[String] = []
-  let trimmed = text.trim().to_owned()
+  let clean_text = strip_utf8_bom(text)
+  let trimmed = clean_text.trim().to_owned()
   if trimmed.is_empty() {
     if is_json {
       return Err("empty moon.pkg.json")
@@ -334,7 +348,7 @@ fn parse_moon_pkg_strict(
     return Ok(out)
   }
 
-  let clean = match validate_dsl_lex_structure(text) {
+  let clean = match validate_dsl_lex_structure(clean_text) {
     Ok(s) => s
     Err(e) => return Err("moon.pkg syntax error: \{e}")
   }
@@ -594,7 +608,7 @@ fn parse_moon_pkg_strict(
 fn parse_guard_policy_strict(
   text : String,
 ) -> Result[(Array[String], Array[String]), String] {
-  let parsed = @json.parse(text) catch {
+  let parsed = @json.parse(strip_utf8_bom(text)) catch {
     err => return Err("invalid JSON in guard policy: \{err}")
   }
   guard parsed is Object(m) else {
@@ -786,6 +800,42 @@ async fn discover_moon_manifests_from_frontier(
 }
 
 ///|
+/// Read a regular manifest file with an explicit `MaxManifestBytes` (2 MiB) pre-read size cap.
+/// Fails closed if `file_size` is unavailable, negative, or exceeds `MaxManifestBytes`.
+async fn read_manifest_bytes_bounded(abs_p : String) -> Result[Bytes, String] {
+  let sz_opt : Int64? = try {
+    Some(@fs.file_size(abs_p))
+  } catch {
+    _ => None
+  }
+  match sz_opt {
+    None => return Err("<unreadable>")
+    Some(sz) => {
+      if sz < 0L {
+        return Err("<unreadable>")
+      }
+      if sz > MaxManifestBytes {
+        return Err("<oversized>")
+      }
+    }
+  }
+  let raw_opt : Bytes? = try {
+    Some(@fs.read_binary(abs_p))
+  } catch {
+    _ => None
+  }
+  match raw_opt {
+    None => Err("<unreadable>")
+    Some(b) =>
+      if b.length().to_int64() > MaxManifestBytes {
+        Err("<oversized>")
+      } else {
+        Ok(b)
+      }
+  }
+}
+
+///|
 /// Read and parse a single manifest file ONLY if `@fs.kind(..., follow_symlink=false)` is `Regular`.
 /// Rejects symlinks, FIFOs, devices, and directories without opening them.
 async fn read_and_parse_manifest(
@@ -815,20 +865,15 @@ async fn read_and_parse_manifest(
   } catch {
     _ => (0L, 0)
   }
-  let raw_opt : Bytes? = try {
-    Some(@fs.read_binary(abs_p))
-  } catch {
-    _ => None
-  }
-  let raw = match raw_opt {
-    Some(b) => b
-    None =>
+  let raw = match read_manifest_bytes_bounded(abs_p) {
+    Ok(b) => b
+    Err(err_tag) =>
       return {
         rel_dir,
         rel_path: mf_rel,
         ctime_sec,
         ctime_nsec,
-        content_hash: "<unreadable>",
+        content_hash: err_tag,
         parsed: ParseFailed,
       }
   }
@@ -839,7 +884,7 @@ async fn read_and_parse_manifest(
     _ => None
   }
   let txt = match txt_opt {
-    Some(s) => s
+    Some(s) => strip_utf8_bom(s)
     None =>
       return {
         rel_dir,
@@ -947,7 +992,9 @@ async fn check_snapshot_freshness(
     let rel_path = paths[i]
     guard snap.manifest_records.get(rel_path) is Some(rec) else { return }
     let abs_p = "\{ws_real}/\{rel_path}"
-    if rec.content_hash == "<non_regular>" || rec.content_hash == "<unreadable>" {
+    if rec.content_hash == "<non_regular>" ||
+      rec.content_hash == "<unreadable>" ||
+      rec.content_hash == "<oversized>" {
       let k_opt : @fs.FileKind? = try {
         Some(@fs.kind(abs_p, follow_symlink=false))
       } catch {
@@ -959,14 +1006,12 @@ async fn check_snapshot_freshness(
           if rec.content_hash == "<non_regular>" {
             states[i] = 1
           } else {
-            let ok_now : Bool = try {
-              let _ = @fs.read_binary(abs_p)
-              true
-            } catch {
-              _ => false
-            }
-            if ok_now {
-              states[i] = 1
+            match read_manifest_bytes_bounded(abs_p) {
+              Ok(_) => states[i] = 1
+              Err(tag) =>
+                if tag != rec.content_hash {
+                  states[i] = 1
+                }
             }
           }
         Some(_) =>
@@ -982,20 +1027,14 @@ async fn check_snapshot_freshness(
       }
       match k_opt {
         None => states[i] = 2
-        Some(Regular) => {
-          let raw_opt : Bytes? = try {
-            Some(@fs.read_binary(abs_p))
-          } catch {
-            _ => None
-          }
-          match raw_opt {
-            Some(raw) =>
+        Some(Regular) =>
+          match read_manifest_bytes_bounded(abs_p) {
+            Ok(raw) =>
               if fingerprint_bytes(raw) != rec.content_hash {
                 states[i] = 1
               }
-            None => states[i] = 1
+            Err(_) => states[i] = 1
           }
-        }
         Some(_) => states[i] = 1
       }
     } else {

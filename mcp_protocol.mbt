@@ -322,7 +322,88 @@ fn build_tools_list() -> Json {
             j_obj([
               ("session", session_prop),
               ("workspace_dir", j_obj([("type", j_str("string"))])),
-              ("request", j_obj([("type", j_str("object")), ("description", j_str("OpenSeek-compatible ReviewRequest: {tool_name, detail, body?, intent?}."))])),
+              (
+                "request",
+                j_obj([
+                  ("type", j_str("object")),
+                  (
+                    "description",
+                    j_str(
+                      "OpenSeek/Claude/Cursor/Antigravity ReviewRequest: {tool_name, detail, body?, tool_input?, intent?}.",
+                    ),
+                  ),
+                  (
+                    "properties",
+                    j_obj([
+                      (
+                        "tool_name",
+                        j_obj([
+                          ("type", j_str("string")),
+                          (
+                            "description",
+                            j_str(
+                              "Tool name (e.g. read_file, write_file, delete_file, Bash, Write, Edit, Shell, StrReplace, run_command, replace_file_content).",
+                            ),
+                          ),
+                        ]),
+                      ),
+                      (
+                        "detail",
+                        j_obj([
+                          ("type", j_str("string")),
+                          (
+                            "description",
+                            j_str("Human summary or raw command string describing the action."),
+                          ),
+                        ]),
+                      ),
+                      (
+                        "body",
+                        j_obj([
+                          (
+                            "description",
+                            j_str(
+                              "Tool arguments object or JSON/command string (supports path/file_path/TargetFile/AbsolutePath/paths and command/CommandLine/cmd).",
+                            ),
+                          ),
+                        ]),
+                      ),
+                      (
+                        "tool_input",
+                        j_obj([
+                          (
+                            "description",
+                            j_str(
+                              "Claude Code / Cursor hook tool_input object or JSON string (unwrapped alongside body).",
+                            ),
+                          ),
+                        ]),
+                      ),
+                      (
+                        "intent",
+                        j_obj([
+                          (
+                            "oneOf",
+                            j_arr([
+                              j_obj([("type", j_str("string"))]),
+                              j_obj([
+                                ("type", j_str("array")),
+                                ("items", j_obj([("type", j_str("string"))])),
+                              ]),
+                            ]),
+                          ),
+                          (
+                            "description",
+                            j_str(
+                              "User intent or restriction string / array of strings checked for explicit target mentions and restriction keywords.",
+                            ),
+                          ),
+                        ]),
+                      ),
+                    ]),
+                  ),
+                ]),
+              ),
               ("deny_only", j_obj([("type", j_str("boolean"))])),
               ("auto_load_preset", j_obj([("type", j_str("boolean"))])),
               ("auto_check", j_obj([("type", j_str("boolean"))])),
