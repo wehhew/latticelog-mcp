@@ -109,10 +109,11 @@ async fn handle_scan_workspace_call(
     ])
     return jsonrpc_result(
       id,
-      mcp_tool_ok(
+      mcp_tool_ok_for_session(
         "Scanned workspace '\{ws_dir}' (\{prep.facts_loaded} dynamic facts loaded, snapshot_rev=\{prep.snapshot_rev}, cache_hit=\{prep.snapshot_cache_hit}).",
         structured,
         is_modern,
+        pool.supports_compact_tool_text(is_modern),
       ),
     )
   }
@@ -168,7 +169,15 @@ async fn handle_scan_workspace_call(
   )
   sess.last_checked_engine = Some(eval_eng)
   sess.last_verdict = Some(structured)
-  jsonrpc_result(id, mcp_tool_ok(summary, structured, is_modern))
+  jsonrpc_result(
+    id,
+    mcp_tool_ok_for_session(
+      summary,
+      structured,
+      is_modern,
+      pool.supports_compact_tool_text(is_modern),
+    ),
+  )
 }
 
 ///|
@@ -344,7 +353,15 @@ async fn handle_audit_diff_call(
   )
   sess.last_checked_engine = Some(eval_eng)
   sess.last_verdict = Some(structured)
-  jsonrpc_result(id, mcp_tool_ok(summary, structured, is_modern))
+  jsonrpc_result(
+    id,
+    mcp_tool_ok_for_session(
+      summary,
+      structured,
+      is_modern,
+      pool.supports_compact_tool_text(is_modern),
+    ),
+  )
 }
 
 ///|

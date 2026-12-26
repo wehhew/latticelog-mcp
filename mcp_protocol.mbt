@@ -122,6 +122,20 @@ fn mcp_tool_ok_compact(
 }
 
 ///|
+fn mcp_tool_ok_for_session(
+  summary : String,
+  structured : Json,
+  is_modern : Bool,
+  compact : Bool,
+) -> Json {
+  if compact {
+    mcp_tool_ok_compact(summary, structured, is_modern)
+  } else {
+    mcp_tool_ok(summary, structured, is_modern)
+  }
+}
+
+///|
 fn mcp_tool_err(message : String, is_modern : Bool) -> Json {
   let base = j_obj([
     (
@@ -131,6 +145,46 @@ fn mcp_tool_err(message : String, is_modern : Bool) -> Json {
     ("isError", j_bool(true)),
   ])
   with_modern_complete(base, is_modern)
+}
+
+///|
+fn tool_annotations(
+  read_only~ : Bool,
+  destructive~ : Bool,
+  idempotent~ : Bool,
+  open_world~ : Bool,
+) -> Json {
+  j_obj([
+    ("readOnlyHint", j_bool(read_only)),
+    ("destructiveHint", j_bool(destructive)),
+    ("idempotentHint", j_bool(idempotent)),
+    ("openWorldHint", j_bool(open_world)),
+  ])
+}
+
+///|
+fn ui_bound_tool_meta() -> Json {
+  j_obj([
+    ("ui", j_obj([("resourceUri", j_str(GuardUiResourceUri))])),
+    ("ui/resourceUri", j_str(GuardUiResourceUri)),
+  ])
+}
+
+///|
+fn guard_ui_resource_meta() -> Json {
+  j_obj([
+    (
+      "ui",
+      j_obj([
+        ("prefersBorder", j_bool(false)),
+        ("csp", j_obj([])),
+        (
+          "availableDisplayModes",
+          j_arr([j_str("inline"), j_str("fullscreen")]),
+        ),
+      ]),
+    ),
+  ])
 }
 
 ///|
@@ -154,6 +208,15 @@ fn build_tools_list() -> Json {
         "description",
         j_str(
           "编译并加载神经符号 Datalog 策略（内置 workspace_guard / sbom_audit / rbac_audit 预设或自定义 .dl） | Compile and load a neuro-symbolic Datalog policy into a session from a built-in preset (workspace_guard | sbom_audit | rbac_audit) or custom .dl program. Provenance is always enabled; invalid programs return formatted diagnostics without disturbing existing sessions.",
+        ),
+      ),
+      (
+        "annotations",
+        tool_annotations(
+          read_only=false,
+          destructive=false,
+          idempotent=true,
+          open_world=false,
         ),
       ),
       (
@@ -190,6 +253,15 @@ fn build_tools_list() -> Json {
         ),
       ),
       (
+        "annotations",
+        tool_annotations(
+          read_only=false,
+          destructive=false,
+          idempotent=false,
+          open_world=false,
+        ),
+      ),
+      (
         "inputSchema",
         j_obj([
           ("type", j_str("object")),
@@ -218,6 +290,15 @@ fn build_tools_list() -> Json {
         ),
       ),
       (
+        "annotations",
+        tool_annotations(
+          read_only=false,
+          destructive=false,
+          idempotent=false,
+          open_world=false,
+        ),
+      ),
+      (
         "inputSchema",
         j_obj([
           ("type", j_str("object")),
@@ -243,10 +324,7 @@ fn build_tools_list() -> Json {
           ),
         ]),
       ),
-      (
-        "_meta",
-        j_obj([("ui", j_obj([("resourceUri", j_str(GuardUiResourceUri))]))]),
-      ),
+      ("_meta", ui_bound_tool_meta()),
     ]),
     j_obj([
       ("name", j_str("explain_verdict")),
@@ -254,6 +332,15 @@ fn build_tools_list() -> Json {
         "description",
         j_str(
           "导出指定元组或全部违例/裁决的 BFS 裁剪因果证明图（Proof DAG JSON）与简明推导链 | Export a BFS-pruned Proof DAG JSON and concise causal chain explanation for a specific (relation, tuple) or automatically for all DenyReason/EscalateReason/Decision facts from the last check_action or live session.",
+        ),
+      ),
+      (
+        "annotations",
+        tool_annotations(
+          read_only=true,
+          destructive=false,
+          idempotent=true,
+          open_world=false,
         ),
       ),
       (
@@ -272,10 +359,7 @@ fn build_tools_list() -> Json {
           ),
         ]),
       ),
-      (
-        "_meta",
-        j_obj([("ui", j_obj([("resourceUri", j_str(GuardUiResourceUri))]))]),
-      ),
+      ("_meta", ui_bound_tool_meta()),
     ]),
     j_obj([
       ("name", j_str("simulate_what_if")),
@@ -283,6 +367,15 @@ fn build_tools_list() -> Json {
         "description",
         j_str(
           "在完全隔离的 fork() 分支上执行 What-If 反事实模拟，对比增删事实前后的裁决与违例变化且零污染父会话 | Counterfactual diff strictly isolated via fork(): compare before vs after decision, added/resolved violations (with proofs), and relation diffs without mutating or tainting the parent session even if a rule aborts.",
+        ),
+      ),
+      (
+        "annotations",
+        tool_annotations(
+          read_only=true,
+          destructive=false,
+          idempotent=true,
+          open_world=false,
         ),
       ),
       (
@@ -304,17 +397,23 @@ fn build_tools_list() -> Json {
           ),
         ]),
       ),
-      (
-        "_meta",
-        j_obj([("ui", j_obj([("resourceUri", j_str(GuardUiResourceUri))]))]),
-      ),
+      ("_meta", ui_bound_tool_meta()),
     ]),
     j_obj([
       ("name", j_str("scan_workspace")),
       (
         "description",
         j_str(
-          "基于不可变清单快照缓存与按需采集审计工作区操作（拦截越界软链接、受保护文件与跨包发布半径波及） | Immutable manifest-snapshot + demand-driven local workspace collector feeding workspace_guard. Spawns zero git subprocesses on read-only ops, runs hardened single-path git checks on destructive ops, and fails closed on corrupt manifests.",
+          "只读审计工作区操作（不修改工作区文件，仅更新内存快照缓存与最近裁决；拦截越界软链接、受保护文件与跨包发布半径波及） | Read-only workspace auditor (never modifies workspace files; updates in-memory manifest snapshot cache and latest verdict). Uses an immutable manifest-snapshot + demand-driven local collector feeding workspace_guard, spawns zero git subprocesses on read-only ops, runs hardened single-path git checks on destructive ops, and fails closed on corrupt manifests.",
+        ),
+      ),
+      (
+        "annotations",
+        tool_annotations(
+          read_only=true,
+          destructive=false,
+          idempotent=true,
+          open_world=false,
         ),
       ),
       (
@@ -432,17 +531,23 @@ fn build_tools_list() -> Json {
           ),
         ]),
       ),
-      (
-        "_meta",
-        j_obj([("ui", j_obj([("resourceUri", j_str(GuardUiResourceUri))]))]),
-      ),
+      ("_meta", ui_bound_tool_meta()),
     ]),
     j_obj([
       ("name", j_str("audit_diff")),
       (
         "description",
         j_str(
-          "L3 事后工作区差异审计器：强制刷新清单快照并审计变更路径（OverlayFS 或 hardened git status），返回确定性违例与因果图 | L3 post-execution workspace diff auditor. Force-refreshes the manifest snapshot (catching new/corrupted moon.pkg/moon.mod/policy files), audits caller-supplied OverlayFS changed_paths or hardened git status -z [--ignored=matching], and returns deterministic violations with Proof DAGs.",
+          "L3 事后只读工作区差异审计器（不修改工作区文件，仅刷新内存快照缓存与最近裁决；审计 OverlayFS 或 hardened git status 变更路径） | Read-only L3 post-execution workspace diff auditor (never modifies workspace files; updates in-memory manifest snapshot cache and latest verdict). Force-refreshes the manifest snapshot (catching new/corrupted moon.pkg/moon.mod/policy files), audits caller-supplied OverlayFS changed_paths or hardened git status -z [--ignored=matching], and returns deterministic violations with Proof DAGs.",
+        ),
+      ),
+      (
+        "annotations",
+        tool_annotations(
+          read_only=true,
+          destructive=false,
+          idempotent=true,
+          open_world=false,
         ),
       ),
       (
@@ -479,10 +584,7 @@ fn build_tools_list() -> Json {
           ),
         ]),
       ),
-      (
-        "_meta",
-        j_obj([("ui", j_obj([("resourceUri", j_str(GuardUiResourceUri))]))]),
-      ),
+      ("_meta", ui_bound_tool_meta()),
     ]),
     j_obj([
       ("name", j_str("open_guard_panel")),
@@ -490,6 +592,15 @@ fn build_tools_list() -> Json {
         "description",
         j_str(
           "打开 LatticeLog Guard 交互式安全护栏面板（支持会话切换、裁决展示、SVG 因果证明图与 What-If 反事实模拟，可选 lang='zh'|'en'） | Open the interactive LatticeLog Guard UI panel showing live policy sessions, latest Verdict, Why-Provenance Proof DAG, and fork-isolated What-If simulator. All parameters are optional so side-pane and global entrypoints work with {}.",
+        ),
+      ),
+      (
+        "annotations",
+        tool_annotations(
+          read_only=true,
+          destructive=false,
+          idempotent=true,
+          open_world=false,
         ),
       ),
       (
@@ -532,7 +643,20 @@ fn build_tools_list() -> Json {
       (
         "_meta",
         j_obj([
-          ("ui", j_obj([("resourceUri", j_str(GuardUiResourceUri))])),
+          (
+            "ui",
+            j_obj([
+              ("resourceUri", j_str(GuardUiResourceUri)),
+              (
+                "entrypoints",
+                j_arr([
+                  j_obj([("type", j_str("global"))]),
+                  j_obj([("type", j_str("thread"))]),
+                ]),
+              ),
+            ]),
+          ),
+          ("ui/resourceUri", j_str(GuardUiResourceUri)),
           (
             "com.google.antigravity/ui",
             j_obj([
@@ -561,6 +685,15 @@ fn build_tools_list() -> Json {
         "description",
         j_str(
           "App-internal snapshot of active policy sessions and the latest verdict/proof state for the LatticeLog Guard UI.",
+        ),
+      ),
+      (
+        "annotations",
+        tool_annotations(
+          read_only=true,
+          destructive=false,
+          idempotent=true,
+          open_world=false,
         ),
       ),
       (
@@ -1391,7 +1524,7 @@ fn build_resources_list() -> Json {
         ),
       ),
       ("mimeType", j_str(GuardUiMimeType)),
-      ("_meta", j_obj([("ui", j_obj([("prefersBorder", j_bool(false))]))])),
+      ("_meta", guard_ui_resource_meta()),
     ]),
   ])
 }
@@ -1425,7 +1558,7 @@ fn handle_resources_read(
           ("uri", j_str(GuardUiResourceUri)),
           ("mimeType", j_str(GuardUiMimeType)),
           ("text", j_str(html)),
-          ("_meta", j_obj([("ui", j_obj([("prefersBorder", j_bool(false))]))])),
+          ("_meta", guard_ui_resource_meta()),
         ]),
       ]),
     ),
@@ -1439,36 +1572,15 @@ fn dispatch_pure_tool(
   pool : SessionPool,
   name : String,
   args : Map[String, Json],
-) -> (String, Json, Bool) raise McpToolError {
+) -> (String, Json) raise McpToolError {
   match name {
-    "load_policy" => {
-      let (s, j) = tool_load_policy(pool, args)
-      (s, j, false)
-    }
-    "ingest_json" => {
-      let (s, j) = tool_ingest_json(pool, args)
-      (s, j, false)
-    }
-    "check_action" => {
-      let (s, j) = tool_check_action(pool, args)
-      (s, j, false)
-    }
-    "explain_verdict" => {
-      let (s, j) = tool_explain_verdict(pool, args)
-      (s, j, false)
-    }
-    "simulate_what_if" => {
-      let (s, j) = tool_simulate_what_if(pool, args)
-      (s, j, false)
-    }
-    "open_guard_panel" => {
-      let (s, j) = tool_open_guard_panel(pool, args)
-      (s, j, true)
-    }
-    "app_state" => {
-      let (s, j) = tool_app_state(pool, args)
-      (s, j, true)
-    }
+    "load_policy" => tool_load_policy(pool, args)
+    "ingest_json" => tool_ingest_json(pool, args)
+    "check_action" => tool_check_action(pool, args)
+    "explain_verdict" => tool_explain_verdict(pool, args)
+    "simulate_what_if" => tool_simulate_what_if(pool, args)
+    "open_guard_panel" => tool_open_guard_panel(pool, args)
+    "app_state" => tool_app_state(pool, args)
     _ => raise ToolError("Unknown tool '\{name}'")
   }
 }
@@ -1523,6 +1635,7 @@ fn handle_pure_request(
       } else {
         PreferredLegacyVersion
       }
+      pool.negotiated_protocol_version = Some(ver)
       Some(
         jsonrpc_result(
           id,
@@ -1575,11 +1688,8 @@ fn handle_pure_request(
       let res = dispatch_pure_tool(pool, tool_name, args) catch {
         ToolError(err_msg) => return Some(jsonrpc_result(id, mcp_tool_err(err_msg, is_modern)))
       }
-      let tool_res = if res.2 {
-        mcp_tool_ok_compact(res.0, res.1, is_modern)
-      } else {
-        mcp_tool_ok(res.0, res.1, is_modern)
-      }
+      let use_compact = pool.supports_compact_tool_text(is_modern)
+      let tool_res = mcp_tool_ok_for_session(res.0, res.1, is_modern, use_compact)
       Some(jsonrpc_result(id, tool_res))
     }
     _ => Some(jsonrpc_error(id, -32601, "Method not found: \{method_name}"))

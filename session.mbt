@@ -42,11 +42,31 @@ struct SessionPool {
   sessions : Map[String, PolicySession]
   snapshot_cache : WorkspaceSnapshotCache
   mut seq : Int64
+  mut negotiated_protocol_version : String?
 }
 
 ///|
 fn SessionPool::new() -> SessionPool {
-  { sessions: Map([]), snapshot_cache: WorkspaceSnapshotCache::new(), seq: 0L }
+  {
+    sessions: Map([]),
+    snapshot_cache: WorkspaceSnapshotCache::new(),
+    seq: 0L,
+    negotiated_protocol_version: None,
+  }
+}
+
+///|
+fn SessionPool::supports_compact_tool_text(
+  self : SessionPool,
+  is_modern : Bool,
+) -> Bool {
+  if is_modern {
+    return true
+  }
+  match self.negotiated_protocol_version {
+    Some("2025-11-25") | Some("2025-06-18") | Some("2026-07-28") => true
+    _ => false
+  }
 }
 
 ///|
