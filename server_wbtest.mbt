@@ -2643,3 +2643,31 @@ async test "P2-2 regression: empty subdirectory flood in ignored dir trips audit
   assert_true(has_deny_reason(sc, "audit_diff_truncated"))
 }
 
+///|
+test "hardened git args include safe.directory=* alongside read-only safety overrides" {
+  let args = build_hardened_git_ro_args(
+    "F:/workspace",
+    ["status", "--porcelain=v1", "-z"],
+    git_dir=Some("/trusted/.git"),
+  )
+  fn has_kv(a : Array[String], k : String, v : String) -> Bool {
+    for i = 0; i + 1 < a.length(); i = i + 1 {
+      if a[i] == k && a[i + 1] == v {
+        return true
+      }
+    }
+    false
+  }
+  assert_true(args.contains("--no-optional-locks"))
+  assert_true(args.contains("--literal-pathspecs"))
+  assert_true(has_kv(args, "-c", "safe.directory=*"))
+  assert_true(has_kv(args, "-c", "core.fsmonitor=false"))
+  assert_true(has_kv(args, "-c", "core.hooksPath=/dev/null"))
+  assert_true(has_kv(args, "-c", "core.attributesFile=/dev/null"))
+  assert_true(has_kv(args, "-c", "diff.external="))
+  assert_true(has_kv(args, "-c", "status.submoduleSummary=false"))
+  assert_true(args.contains("--git-dir=/trusted/.git"))
+  assert_true(args.contains("--work-tree=F:/workspace"))
+  assert_eq(args[args.length() - 3], "status")
+}
+

@@ -1185,20 +1185,23 @@ fn parse_review_request(req_json : Json) -> ParsedRequest {
 }
 
 ///|
-/// Hardened read-only git runner returning raw stdout bytes (safe for `-z` NUL records).
-/// Disables fsmonitor, hooks, attributesFile, external diff, LFS filters, system/global config,
-/// and glob pathspec expansion (`--literal-pathspecs`).
-async fn run_git_ro_bytes(
+/// Builds hardened read-only git arguments: disables fsmonitor, hooks,
+/// attributesFile, external diff, LFS filters, submodule summaries, and glob
+/// pathspecs while explicitly passing `-c safe.directory=*` so repositories on
+/// Windows exFAT/FAT32 volumes or cross-UID Docker bind-mounts do not fail with
+/// exit 128 (`dubious ownership`) when `GIT_CONFIG_GLOBAL=/dev/null` is set.
+fn build_hardened_git_ro_args(
   ws : String,
   args : Array[String],
   git_dir~ : String? = None,
-) -> (Int32, Bytes) {
+) -> Array[String] {
   let full_args : Array[String] = [
-    "--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false",
-    "-c", "core.hooksPath=/dev/null", "-c", "core.quotepath=false", "-c",
-    "core.attributesFile=/dev/null", "-c", "core.symlinks=false", "-c",
-    "core.autocrlf=false", "-c", "core.pager=cat", "-c", "diff.external=",
-    "-c", "filter.lfs.clean=", "-c", "filter.lfs.smudge=",
+    "--no-optional-locks", "--literal-pathspecs", "-c", "safe.directory=*",
+    "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c",
+    "core.quotepath=false", "-c", "core.attributesFile=/dev/null", "-c",
+    "core.symlinks=false", "-c", "core.autocrlf=false", "-c", "core.pager=cat",
+    "-c", "diff.external=", "-c", "filter.lfs.clean=", "-c",
+    "filter.lfs.smudge=", "-c", "status.submoduleSummary=false",
   ]
   match git_dir {
     Some(gd) => {
@@ -1213,6 +1216,19 @@ async fn run_git_ro_bytes(
   for a in args {
     full_args.push(a)
   }
+  full_args
+}
+
+///|
+/// Hardened read-only git runner returning raw stdout bytes (safe for `-z` NUL records).
+/// Disables fsmonitor, hooks, attributesFile, external diff, LFS filters, system/global config,
+/// and glob pathspec expansion (`--literal-pathspecs`), while passing `-c safe.directory=*`.
+async fn run_git_ro_bytes(
+  ws : String,
+  args : Array[String],
+  git_dir~ : String? = None,
+) -> (Int32, Bytes) {
+  let full_args = build_hardened_git_ro_args(ws, args, git_dir~)
   let extra_env : Map[String, String] = Map([
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
