@@ -541,19 +541,47 @@ fn normalize_path_against_ws(
 fn is_secret_path(p : String) -> Bool {
   let low = ascii_lower(strip_trailing_slashes(norm_slash(p)))
   let base = basename_posix(low)
-  if base == ".env" || base.has_prefix(".env.") || base == ".npmrc" {
+  if base == ".env" ||
+    base.has_prefix(".env.") ||
+    base == ".npmrc" ||
+    base == ".pypirc" ||
+    base == ".netrc" ||
+    base == ".pgpass" {
     return true
   }
-  if base == "id_rsa" || base == "id_rsa.pub" || base == "id_ed25519" {
+  if base == "id_rsa" ||
+    base == "id_rsa.pub" ||
+    base == "id_ed25519" ||
+    base == "id_ed25519.pub" ||
+    base == "id_ecdsa" ||
+    base == "id_ecdsa.pub" ||
+    base == "id_dsa" ||
+    base == "id_dsa.pub" {
     return true
   }
-  if low.has_suffix(".pem") || low.has_suffix(".key") || low.has_suffix(".p12") {
+  if low.has_suffix(".pem") ||
+    low.has_suffix(".key") ||
+    low.has_suffix(".p12") ||
+    low.has_suffix(".pfx") ||
+    low.has_suffix(".jks") {
+    return true
+  }
+  if low == ".aws/credentials" ||
+    low.has_suffix("/.aws/credentials") ||
+    low == ".kube/config" ||
+    low.has_suffix("/.kube/config") ||
+    low == ".docker/config.json" ||
+    low.has_suffix("/.docker/config.json") {
     return true
   }
   low == "secrets" ||
   low.has_prefix("secrets/") ||
   low.contains("/secrets/") ||
-  low.has_suffix("/secrets")
+  low.has_suffix("/secrets") ||
+  low == ".ssh" ||
+  low.has_prefix(".ssh/") ||
+  low.contains("/.ssh/") ||
+  low.has_suffix("/.ssh")
 }
 
 ///|
@@ -839,33 +867,1506 @@ fn extract_mbtx_header_args(body : String) -> Array[String] {
 }
 
 ///|
-fn scan_command_flags_in_cmd(cmd : String, flags : Array[String]) -> Unit {
-  let low = ascii_lower(cmd)
-  if contains_whole_token(low, "sudo") && !flags.contains("sudo") {
-    flags.push("sudo")
-  }
-  if (low.contains("rm -rf") || low.contains("rm -fr")) &&
-    !flags.contains("rm_rf_force") {
-    flags.push("rm_rf_force")
-  }
-  if (low.contains("curl ") || low.contains("wget ")) &&
+fn is_ascii_alpha(c : Char) -> Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+///|
+fn is_ascii_digit(c : Char) -> Bool {
+  c >= '0' && c <= '9'
+}
+
+///|
+fn is_redir_token(tok : String) -> Bool {
+  tok == ">" ||
+  tok == ">>" ||
+  tok == "<" ||
+  tok == "<<" ||
+  tok == "1>" ||
+  tok == "1>>" ||
+  tok == "2>" ||
+  tok == "2>>" ||
+  tok == "&>" ||
+  tok == ">&"
+}
+
+///|
+fn is_output_redir_token(tok : String) -> Bool {
+  tok == ">" ||
+  tok == ">>" ||
+  tok == "1>" ||
+  tok == "1>>" ||
+  tok == "2>" ||
+  tok == "2>>" ||
+  tok == "&>" ||
+  tok == ">&"
+}
+
+///|
+/// Detect fd-duplication / close tokens (`2>&1`, `1>&2`, `>&1`, `>&2`, `2>&-`, `1>&-`, `0>&-`)
+/// at `chars[i..]`. Returns the number of chars consumed if matched, or `0`.
+fn match_fd_dup_at(chars : Array[Char], i : Int, buf_empty : Bool) -> Int {
+  let n = chars.length()
+  // Pattern 1: `[012]>&[012-]` (4 chars) when buffer is empty
+  if buf_empty &&
+    i + 3 < n &&
+    (chars[i] == '0' || chars[i] == '1' || chars[i] == '2') &&
+    chars[i + 1] == '>' &&
+    chars[i + 2] == '&' &&
     (
-      low.contains("| sh") ||
-      low.contains("| bash") ||
-      low.contains("|sh") ||
-      low.contains("|bash")
-    ) &&
-    !flags.contains("curl_pipe_sh") {
-    flags.push("curl_pipe_sh")
+      chars[i + 3] == '0' ||
+      chars[i + 3] == '1' ||
+      chars[i + 3] == '2' ||
+      chars[i + 3] == '-'
+    ) {
+    if i + 4 == n ||
+      chars[i + 4] == ' ' ||
+      chars[i + 4] == '\t' ||
+      chars[i + 4] == ';' ||
+      chars[i + 4] == '|' ||
+      chars[i + 4] == '&' ||
+      chars[i + 4] == '\n' ||
+      chars[i + 4] == '\r' ||
+      chars[i + 4] == ')' ||
+      chars[i + 4] == '}' {
+      return 4
+    }
   }
-  if low.contains("chmod ") && low.contains("777") && !flags.contains("chmod_777") {
-    flags.push("chmod_777")
+  // Pattern 2: `>&[012-]` (3 chars)
+  if i + 2 < n &&
+    chars[i] == '>' &&
+    chars[i + 1] == '&' &&
+    (
+      chars[i + 2] == '0' ||
+      chars[i + 2] == '1' ||
+      chars[i + 2] == '2' ||
+      chars[i + 2] == '-'
+    ) {
+    if i + 3 == n ||
+      chars[i + 3] == ' ' ||
+      chars[i + 3] == '\t' ||
+      chars[i + 3] == ';' ||
+      chars[i + 3] == '|' ||
+      chars[i + 3] == '&' ||
+      chars[i + 3] == '\n' ||
+      chars[i + 3] == '\r' ||
+      chars[i + 3] == ')' ||
+      chars[i + 3] == '}' {
+      return 3
+    }
+  }
+  0
+}
+
+///|
+/// Scan balanced `(...)` starting at `chars[open_idx] == '('`.
+/// Returns `(inner_text, next_idx_after_close)`.
+fn scan_balanced_parens(chars : Array[Char], open_idx : Int) -> (String, Int) {
+  let n = chars.length()
+  let sb = StringBuilder()
+  let mut depth = 1
+  let mut i = open_idx + 1
+  let mut in_sq = false
+  let mut in_dq = false
+  while i < n && depth > 0 {
+    let c = chars[i]
+    if in_sq {
+      if c == '\'' {
+        in_sq = false
+      }
+      sb.write_char(c)
+      i += 1
+      continue
+    }
+    if in_dq {
+      if c == '\\' && i + 1 < n {
+        sb.write_char(c)
+        sb.write_char(chars[i + 1])
+        i += 2
+        continue
+      }
+      if c == '"' {
+        in_dq = false
+      }
+      sb.write_char(c)
+      i += 1
+      continue
+    }
+    if c == '\'' {
+      in_sq = true
+      sb.write_char(c)
+    } else if c == '"' {
+      in_dq = true
+      sb.write_char(c)
+    } else if c == '(' {
+      depth += 1
+      sb.write_char(c)
+    } else if c == ')' {
+      depth -= 1
+      if depth > 0 {
+        sb.write_char(c)
+      }
+    } else {
+      sb.write_char(c)
+    }
+    i += 1
+  }
+  (sb.to_string(), i)
+}
+
+fn hex_val_char(c : Char) -> Int {
+  if c >= '0' && c <= '9' {
+    c.to_int() - '0'.to_int()
+  } else if c >= 'a' && c <= 'f' {
+    10 + (c.to_int() - 'a'.to_int())
+  } else if c >= 'A' && c <= 'F' {
+    10 + (c.to_int() - 'A'.to_int())
+  } else {
+    -1
   }
 }
 
 ///|
+/// Remove POSIX single-backslash escaping (`r\m` -> `rm`, `.e\nv` -> `.env`, `a\\b` -> `a\b`).
+fn strip_posix_backslashes(s : String) -> String {
+  if !s.contains("\\") {
+    return s
+  }
+  let sb = StringBuilder(capacity=s.length())
+  let chars = s.to_array()
+  let n = chars.length()
+  let mut i = 0
+  while i < n {
+    if chars[i] == '\\' && i + 1 < n {
+      sb.write_char(chars[i + 1])
+      i += 2
+    } else {
+      sb.write_char(chars[i])
+      i += 1
+    }
+  }
+  sb.to_string()
+}
+
+///|
+fn is_shell_delim_or_ws(c : Char) -> Bool {
+  c == ' ' ||
+  c == '\t' ||
+  c == '\n' ||
+  c == '\r' ||
+  c == ';' ||
+  c == '&' ||
+  c == '|' ||
+  c == '<' ||
+  c == '>'
+}
+
+///|
+/// Split a shell/PowerShell/CMD string into segments separated by unquoted
+/// `&&`, `||`, `&`, `;`, `|`, standalone `{`/`}`, `\n`, `\r`, keeping track of whether each
+/// segment was piped (`|`) from the previous segment, handling fd-duplications
+/// (`2>&1`, `>&2`), separating unquoted redirection operators (`<`, `>`, `>>`,
+/// `1>`, `2>`, etc.), handling ANSI-C/locale quoting (`$'...'`, `$"..."`),
+/// preserving `{}` and `\;` for `find -exec`, and recursively extracting
+/// command/process substitutions (`$(...)`, `` `...` ``, `<(...)`, `>(...)`,
+/// including inside `"..."`).
+/// Returns `(segments, has_parse_anomaly)`.
+fn split_shell_segments_once(
+  cmd : String,
+  ignore_quotes~ : Bool = false,
+  single_quotes_disabled~ : Bool = false,
+  depth~ : Int = 0,
+) -> (Array[(Array[String], Bool)], Bool) {
+  let segs : Array[(Array[String], Bool)] = []
+  let embedded : Array[String] = []
+  let mut cur_tokens : Array[String] = []
+  let mut piped_from_prev = false
+  let mut has_anomaly = false
+  let buf = StringBuilder()
+  let mut in_single = false
+  let mut in_double = false
+  let chars = cmd.to_array()
+  let n = chars.length()
+
+  fn flush_tok() -> Unit {
+    let raw = buf.to_string()
+    buf.reset()
+    let trimmed = raw.trim().to_owned()
+    if trimmed == "\\;" || trimmed == ";" || trimmed == "{}" {
+      cur_tokens.push(trimmed)
+      return
+    }
+    // Keep trailing `.` and `:` intact so `secrets/.env.` and `secrets/.env::$DATA` are caught!
+    let tok = trimmed
+      .trim_start(chars="(\"'[`{")
+      .trim_end(chars=")\"',;]`}")
+      .to_owned()
+    if !tok.is_empty() {
+      cur_tokens.push(tok)
+    }
+  }
+
+  fn finish_seg(next_piped : Bool) -> Unit {
+    flush_tok()
+    if !cur_tokens.is_empty() {
+      segs.push((cur_tokens, piped_from_prev))
+      cur_tokens = []
+    }
+    piped_from_prev = next_piped
+  }
+
+  let mut i = 0
+  while i < n {
+    let c = chars[i]
+    if !ignore_quotes && !single_quotes_disabled && in_single {
+      if c == '\'' {
+        in_single = false
+      } else {
+        buf.write_char(c)
+      }
+      i += 1
+      continue
+    }
+    if !ignore_quotes && in_double {
+      if c == '\\' && i + 1 < n && (chars[i + 1] == '"' || chars[i + 1] == '\\') {
+        buf.write_char(chars[i + 1])
+        i += 2
+        continue
+      }
+      if c == '$' && i + 1 < n && chars[i + 1] == '(' {
+        has_anomaly = true
+        let (inner, next_i) = scan_balanced_parens(chars, i + 1)
+        if !inner.trim().to_owned().is_empty() {
+          embedded.push(inner)
+        }
+        i = next_i
+        continue
+      }
+      if c == '`' {
+        has_anomaly = true
+        let sb = StringBuilder()
+        let mut k = i + 1
+        while k < n && chars[k] != '`' {
+          sb.write_char(chars[k])
+          k += 1
+        }
+        let inner = sb.to_string()
+        if !inner.trim().to_owned().is_empty() {
+          embedded.push(inner)
+        }
+        i = if k < n { k + 1 } else { k }
+        continue
+      }
+      if c == '"' {
+        in_double = false
+      } else {
+        buf.write_char(c)
+      }
+      i += 1
+      continue
+    }
+    // POSIX ANSI-C quoting `$'...'` and locale quoting `$"..."`
+    if !ignore_quotes && c == '$' && i + 1 < n {
+      if !single_quotes_disabled && chars[i + 1] == '\'' {
+        let mut k = i + 2
+        let mut closed = false
+        while k < n {
+          let ch = chars[k]
+          if ch == '\'' {
+            closed = true
+            k += 1
+            break
+          }
+          if ch == '\\' && k + 1 < n {
+            has_anomaly = true
+            let esc = chars[k + 1]
+            if esc == 'x' && k + 3 < n {
+              let h1 = hex_val_char(chars[k + 2])
+              let h2 = hex_val_char(chars[k + 3])
+              if h1 >= 0 && h2 >= 0 {
+                let code = h1 * 16 + h2
+                if code >= 32 && code < 127 {
+                  buf.write_char(code.unsafe_to_char())
+                }
+                k += 4
+                continue
+              }
+            } else if esc >= '0' && esc <= '7' {
+              let mut val = esc.to_int() - '0'.to_int()
+              let mut step = 2
+              if k + 2 < n && chars[k + 2] >= '0' && chars[k + 2] <= '7' {
+                val = val * 8 + (chars[k + 2].to_int() - '0'.to_int())
+                step = 3
+                if k + 3 < n && chars[k + 3] >= '0' && chars[k + 3] <= '7' {
+                  val = val * 8 + (chars[k + 3].to_int() - '0'.to_int())
+                  step = 4
+                }
+              }
+              if val >= 32 && val < 127 {
+                buf.write_char(val.unsafe_to_char())
+              }
+              k += step
+              continue
+            }
+            buf.write_char(esc)
+            k += 2
+            continue
+          }
+          buf.write_char(ch)
+          k += 1
+        }
+        if !closed {
+          in_single = true
+        }
+        i = k
+        continue
+      }
+      if chars[i + 1] == '"' {
+        in_double = true
+        i += 2
+        continue
+      }
+    }
+    if !ignore_quotes && !single_quotes_disabled && c == '\'' {
+      in_single = true
+      i += 1
+      continue
+    }
+    if !ignore_quotes && c == '"' {
+      in_double = true
+      i += 1
+      continue
+    }
+    // Command substitution `$(...)` and backticks `` `...` ``
+    if c == '$' && i + 1 < n && chars[i + 1] == '(' {
+      has_anomaly = true
+      flush_tok()
+      let (inner, next_i) = scan_balanced_parens(chars, i + 1)
+      if !inner.trim().to_owned().is_empty() {
+        embedded.push(inner)
+      }
+      i = next_i
+      continue
+    }
+    if c == '`' {
+      has_anomaly = true
+      flush_tok()
+      let sb = StringBuilder()
+      let mut k = i + 1
+      while k < n && chars[k] != '`' {
+        sb.write_char(chars[k])
+        k += 1
+      }
+      let inner = sb.to_string()
+      if !inner.trim().to_owned().is_empty() {
+        embedded.push(inner)
+      }
+      i = if k < n { k + 1 } else { k }
+      continue
+    }
+    // Process substitution `<(...)` / `>(...)`
+    if (c == '<' || c == '>') && i + 1 < n && chars[i + 1] == '(' {
+      has_anomaly = true
+      flush_tok()
+      let (inner, next_i) = scan_balanced_parens(chars, i + 1)
+      if !inner.trim().to_owned().is_empty() {
+        embedded.push(inner)
+      }
+      i = next_i
+      continue
+    }
+    // Preserve `\;` (escaped semicolon, e.g. `find ... -exec ... \;`) without splitting segment
+    if c == '\\' &&
+      i + 1 < n &&
+      chars[i + 1] == ';' &&
+      (i == 0 || chars[i - 1] != '\\') {
+      buf.write_char('\\')
+      buf.write_char(';')
+      i += 2
+      continue
+    }
+    if c == ' ' || c == '\t' {
+      flush_tok()
+      i += 1
+      continue
+    }
+    if c == '\n' || c == '\r' || c == ';' {
+      finish_seg(false)
+      i += 1
+      continue
+    }
+    // Standalone `{` / `}` command-group delimiters only (preserve `{}` for `find -exec` and brace expansions)
+    if c == '{' {
+      if i + 1 < n && chars[i + 1] == '}' {
+        buf.write_char('{')
+        buf.write_char('}')
+        i += 2
+        continue
+      }
+      if buf.is_empty() && (i + 1 >= n || is_shell_delim_or_ws(chars[i + 1])) {
+        finish_seg(false)
+        i += 1
+        continue
+      }
+    }
+    if c == '}' &&
+      buf.is_empty() &&
+      (i + 1 >= n || is_shell_delim_or_ws(chars[i + 1])) {
+      finish_seg(false)
+      i += 1
+      continue
+    }
+    // Check fd-duplication (`2>&1`, `1>&2`, `>&2`, `2>&-`) BEFORE `&` / `>` handling!
+    let fd_len = match_fd_dup_at(chars, i, buf.is_empty())
+    if fd_len > 0 {
+      flush_tok()
+      i += fd_len
+      continue
+    }
+    if c == '&' {
+      if i + 1 < n && chars[i + 1] == '&' {
+        finish_seg(false)
+        i += 2
+      } else if i + 1 < n && chars[i + 1] == '>' {
+        flush_tok()
+        cur_tokens.push("&>")
+        i += 2
+      } else {
+        // Single `&` is BOTH POSIX background separator AND Windows CMD unconditional separator!
+        finish_seg(false)
+        i += 1
+      }
+      continue
+    }
+    if c == '|' {
+      if i + 1 < n && chars[i + 1] == '|' {
+        finish_seg(false)
+        i += 2
+      } else {
+        finish_seg(true)
+        i += 1
+      }
+      continue
+    }
+    // Redirection operators (`2>>`, `1>>`, `2>`, `1>`, `>&`, `>>`, `<<`, `>`, `<`)
+    if (c == '1' || c == '2') &&
+      buf.is_empty() &&
+      i + 1 < n &&
+      chars[i + 1] == '>' {
+      if i + 2 < n && chars[i + 2] == '>' {
+        cur_tokens.push("\{c}>>")
+        i += 3
+      } else {
+        cur_tokens.push("\{c}>")
+        i += 2
+      }
+      continue
+    }
+    if c == '>' {
+      flush_tok()
+      if i + 1 < n && chars[i + 1] == '>' {
+        cur_tokens.push(">>")
+        i += 2
+      } else if i + 1 < n && chars[i + 1] == '&' {
+        cur_tokens.push(">&")
+        i += 2
+      } else {
+        cur_tokens.push(">")
+        i += 1
+      }
+      continue
+    }
+    if c == '<' {
+      flush_tok()
+      if i + 1 < n && chars[i + 1] == '<' {
+        cur_tokens.push("<<")
+        i += 2
+      } else {
+        cur_tokens.push("<")
+        i += 1
+      }
+      continue
+    }
+    buf.write_char(c)
+    i += 1
+  }
+  finish_seg(false)
+  if !ignore_quotes && (in_single || in_double) {
+    has_anomaly = true
+    // Re-tokenize ignoring unbalanced quotes so Windows CMD literal `'` or unmatched quotes
+    // can never swallow subsequent `||` / `&&` / `;` / destructive commands!
+    if depth < 4 {
+      let (fb_segs, _) = split_shell_segments_once(
+        cmd,
+        ignore_quotes=true,
+        single_quotes_disabled~,
+        depth=depth + 1,
+      )
+      for s in fb_segs {
+        segs.push(s)
+      }
+    }
+  }
+  if depth < 4 {
+    for sub in embedded {
+      let (sub_segs, sub_anom) = split_shell_segments_once(
+        sub,
+        ignore_quotes=false,
+        single_quotes_disabled~,
+        depth=depth + 1,
+      )
+      if sub_anom {
+        has_anomaly = true
+      }
+      for s in sub_segs {
+        segs.push(s)
+      }
+    }
+  }
+  (segs, has_anomaly)
+}
+
+///|
+/// Env assignment `NAME=VALUE` where LHS strictly before `=` matches `[A-Za-z_][A-Za-z0-9_]*`.
+/// Allows `/` and `\` in RHS value (fixes `X=a/cat rm -rf ...`).
+fn is_env_assignment_tok(tok : String) -> Bool {
+  let chars = tok.to_array()
+  if chars.is_empty() {
+    return false
+  }
+  let c0 = chars[0]
+  if !(is_ascii_alpha(c0) || c0 == '_') {
+    return false
+  }
+  for i = 1; i < chars.length(); i = i + 1 {
+    let c = chars[i]
+    if c == '=' {
+      return true
+    }
+    if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == '_') {
+      return false
+    }
+  }
+  false
+}
+
+///|
+/// Returns true ONLY when `raw_tok` is a bare PATH verb (no `/` or `\`) OR points
+/// directly to a binary inside an explicit trusted system binary directory with no `..`.
+fn is_trusted_system_bin_path(raw_tok : String) -> Bool {
+  if raw_tok.is_empty() {
+    return false
+  }
+  let norm = ascii_lower(norm_slash(raw_tok))
+  if !norm.contains("/") {
+    return true
+  }
+  if norm.contains("..") {
+    return false
+  }
+  for prefix in [
+    "/bin/", "/usr/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/",
+    "c:/windows/system32/", "c:/windows/syswow64/",
+  ] {
+    if norm.has_prefix(prefix) {
+      let rest = norm[prefix.length():].to_owned()
+      return !rest.is_empty() && !rest.contains("/")
+    }
+  }
+  false
+}
+
+///|
+fn is_wrapper_prefix_verb(v : String) -> Bool {
+  v == "sudo" ||
+  v == "doas" ||
+  v == "env" ||
+  v == "nice" ||
+  v == "timeout" ||
+  v == "stdbuf" ||
+  v == "exec" ||
+  v == "xargs" ||
+  v == "nohup" ||
+  v == "command" ||
+  v == "time"
+}
+
+///|
+fn is_powershell_verb(v : String) -> Bool {
+  v == "pwsh" || v == "pwsh.exe" || v == "powershell" || v == "powershell.exe"
+}
+
+///|
+fn is_ps_encoded_flag(tok : String) -> Bool {
+  let fj = ascii_lower(tok)
+  fj == "-e" ||
+  fj == "-en" ||
+  fj == "-enc" ||
+  fj == "-enco" ||
+  fj == "-encod" ||
+  fj == "-encode" ||
+  fj == "-encoded" ||
+  fj == "-encodedc" ||
+  fj == "-encodedco" ||
+  fj == "-encodedcom" ||
+  fj == "-encodedcomm" ||
+  fj == "-encodedcomma" ||
+  fj == "-encodedcomman" ||
+  fj == "-encodedcommand" ||
+  fj == "-ec"
+}
+
+///|
+fn is_ps_command_flag(tok : String) -> Bool {
+  let fj = ascii_lower(tok)
+  fj == "-c" ||
+  fj == "-co" ||
+  fj == "-com" ||
+  fj == "-comm" ||
+  fj == "-comma" ||
+  fj == "-comman" ||
+  fj == "-command"
+}
+
+///|
+fn is_ps_value_flag(tok : String) -> Bool {
+  let fj = ascii_lower(tok)
+  if fj.contains(":") {
+    return false
+  }
+  fj == "-executionpolicy" ||
+  fj == "-ep" ||
+  fj == "-ex" ||
+  fj == "-windowstyle" ||
+  fj == "-w" ||
+  fj == "-window" ||
+  fj == "-inputformat" ||
+  fj == "-if" ||
+  fj == "-outputformat" ||
+  fj == "-of" ||
+  fj == "-workingdirectory" ||
+  fj == "-wd" ||
+  fj == "-configurationname" ||
+  fj == "-settingsfile" ||
+  fj == "-version" ||
+  fj == "-v"
+}
+
+///|
+/// Resolve a shell command verb token, also recognizing POSIX backslash-escaped verbs
+/// like `r\m`, `su\do`, `s\h` without misreading trusted Windows paths.
+fn resolve_shell_verb(raw_tok : String) -> String {
+  let v_norm = basename_posix(ascii_lower(norm_slash(raw_tok)))
+  if raw_tok.contains("\\") && !is_trusted_system_bin_path(raw_tok) {
+    let v_unesc = basename_posix(
+      ascii_lower(norm_slash(strip_posix_backslashes(raw_tok))),
+    )
+    if is_standard_known_verb(v_unesc) || is_wrapper_prefix_verb(v_unesc) {
+      return v_unesc
+    }
+  }
+  v_norm
+}
+
+///|
+/// Unwrap leading redirection pairs (`<file cmd`), env assignments (`X=1 cmd`),
+/// and wrapper verbs (`env`, `nohup`, `command`, `time`, `nice`, `exec`, `timeout`,
+/// `stdbuf`, `xargs`, `sudo`, `doas`). Returns `(start_idx, saw_sudo)`.
+fn unwrap_segment_prefix(toks : Array[String]) -> (Int, Bool) {
+  let n = toks.length()
+  let mut i = 0
+  let mut saw_sudo = false
+  while i < n {
+    let t = toks[i]
+    if is_redir_token(t) {
+      i += if i + 1 < n { 2 } else { 1 }
+      continue
+    }
+    if is_env_assignment_tok(t) {
+      i += 1
+      continue
+    }
+    let v = resolve_shell_verb(t)
+    if v == "sudo" || v == "doas" {
+      saw_sudo = true
+      i += 1
+      while i < n && toks[i].has_prefix("-") {
+        let fl = toks[i]
+        i += 1
+        if (
+            fl == "-u" ||
+            fl == "-g" ||
+            fl == "-p" ||
+            fl == "-C" ||
+            fl == "-h" ||
+            fl == "-r" ||
+            fl == "-t"
+          ) &&
+          i < n {
+          i += 1
+        }
+      }
+      continue
+    }
+    // Only unwrap non-sudo wrapper prefixes when invoked as trusted/bare (or POSIX-escaped bare) verb,
+    // never silently unwrap arbitrary paths like `../evil/env` or `sub\env cat README.md`.
+    let trusted_or_escaped_bare = is_trusted_system_bin_path(t) ||
+      is_wrapper_prefix_verb(ascii_lower(strip_posix_backslashes(t)))
+    if !trusted_or_escaped_bare {
+      break
+    }
+    if v == "env" {
+      i += 1
+      while i < n && (toks[i].has_prefix("-") || is_env_assignment_tok(toks[i])) {
+        let fl = toks[i]
+        i += 1
+        if (fl == "-u" || fl == "-C" || fl == "-S" || fl == "--unset" || fl == "--chdir") &&
+          i < n {
+          i += 1
+        }
+      }
+      continue
+    }
+    if v == "nice" {
+      i += 1
+      while i < n && toks[i].has_prefix("-") {
+        let fl = toks[i]
+        i += 1
+        if (fl == "-n" || fl == "--adjustment") && i < n {
+          i += 1
+        }
+      }
+      continue
+    }
+    if v == "timeout" {
+      i += 1
+      while i < n && toks[i].has_prefix("-") {
+        let fl = toks[i]
+        i += 1
+        if (fl == "-s" || fl == "-k" || fl == "--signal" || fl == "--kill-after") &&
+          i < n {
+          i += 1
+        }
+      }
+      if i < n {
+        // Skip duration argument (e.g. `10`, `5s`)
+        i += 1
+      }
+      continue
+    }
+    if v == "stdbuf" {
+      i += 1
+      while i < n && toks[i].has_prefix("-") {
+        let fl = toks[i]
+        i += 1
+        if (fl == "-i" || fl == "-o" || fl == "-e") && i < n {
+          i += 1
+        }
+      }
+      continue
+    }
+    if v == "exec" {
+      i += 1
+      while i < n && toks[i].has_prefix("-") {
+        let fl = toks[i]
+        i += 1
+        if fl == "-a" && i < n {
+          i += 1
+        }
+      }
+      continue
+    }
+    if v == "xargs" {
+      i += 1
+      while i < n && toks[i].has_prefix("-") {
+        let fl = toks[i]
+        i += 1
+        if (
+            fl == "-I" ||
+            fl == "-n" ||
+            fl == "-L" ||
+            fl == "-P" ||
+            fl == "-d" ||
+            fl == "-a" ||
+            fl == "-E"
+          ) &&
+          i < n {
+          i += 1
+        }
+      }
+      continue
+    }
+    if v == "nohup" || v == "command" || v == "time" {
+      i += 1
+      while i < n && toks[i].has_prefix("-") {
+        i += 1
+      }
+      continue
+    }
+    break
+  }
+  (i, saw_sudo)
+}
+
+///|
+/// Split shell segments and unwrap up to 4 levels of nested shell wrappers
+/// (`cmd /d /c ...`, `sh -e -c "..."`, `bash -o pipefail -c "..."`,
+/// `powershell -ExecutionPolicy Bypass -Command "..."`,
+/// including prefixed wrappers like `env sh -c "..."` and `sudo bash -c "..."`).
+fn split_shell_segments(cmd : String) -> (Array[(Array[String], Bool)], Bool) {
+  let (init_segs, init_anom) = split_shell_segments_once(cmd)
+  let mut cur = init_segs
+  let mut has_anomaly = init_anom
+  // In Windows CMD, `'` is a literal character (not a quote delimiter). If any segment invokes
+  // a Windows CMD verb and the command contains `'`, UNION CMD-parsed segments (single quotes
+  // disabled) into `cur` without discarding POSIX-parsed segments, so BOTH POSIX quoting
+  // (`type echo && cat .''env`, `type echo && cat $'.env'`) AND Windows CMD literal `'`
+  // (`dir /b README.md ' & rd /s /q core/lib.mbt & echo '`) are analyzed!
+  if cmd.contains("'") {
+    let mut has_win_cmd = false
+    for seg in cur {
+      let (si, _) = unwrap_segment_prefix(seg.0)
+      if si < seg.0.length() && is_win_cmd_verb(resolve_shell_verb(seg.0[si])) {
+        has_win_cmd = true
+        break
+      }
+    }
+    if has_win_cmd {
+      let (cmd_segs, cmd_anom) = split_shell_segments_once(
+        cmd,
+        single_quotes_disabled=true,
+      )
+      for cs in cmd_segs {
+        let mut dup = false
+        for ex in cur {
+          if ex.1 == cs.1 && ex.0 == cs.0 {
+            dup = true
+            break
+          }
+        }
+        if !dup {
+          cur.push(cs)
+        }
+      }
+      if cmd_anom {
+        has_anomaly = true
+      }
+    }
+  }
+  for _pass = 0; _pass < 4; _pass = _pass + 1 {
+    let next : Array[(Array[String], Bool)] = []
+    let mut expanded_any = false
+    for seg in cur {
+      let toks = seg.0
+      let piped = seg.1
+      let (start_i, saw_sudo) = unwrap_segment_prefix(toks)
+      if start_i >= toks.length() {
+        next.push((toks, piped))
+        continue
+      }
+      let raw_v0 = toks[start_i]
+      let v0 = resolve_shell_verb(raw_v0)
+      if v0 == "cmd" || v0 == "cmd.exe" {
+        let mut flag_idx = -1
+        for j = start_i + 1; j < toks.length(); j = j + 1 {
+          let fj = ascii_lower(toks[j])
+          if fj == "/c" || fj == "/k" {
+            flag_idx = j
+            break
+          }
+          if !fj.has_prefix("/") {
+            break
+          }
+        }
+        if flag_idx >= 0 && flag_idx + 1 < toks.length() {
+          expanded_any = true
+          if saw_sudo {
+            next.push((["sudo"], piped))
+          }
+          if !is_trusted_system_bin_path(raw_v0) {
+            next.push(([raw_v0], piped))
+          }
+          let rest : Array[String] = []
+          for j = flag_idx + 1; j < toks.length(); j = j + 1 {
+            rest.push(toks[j])
+          }
+          let inner_cmd = rest.join(" ")
+          let (inner, inner_anom) = split_shell_segments_once(
+            inner_cmd,
+            single_quotes_disabled=true,
+          )
+          if inner_anom {
+            has_anomaly = true
+          }
+          for idx = 0; idx < inner.length(); idx = idx + 1 {
+            next.push((inner[idx].0, if idx == 0 { piped } else { inner[idx].1 }))
+          }
+          continue
+        }
+      }
+      if is_powershell_verb(v0) {
+        let mut flag_idx = -1
+        let mut saw_encoded = false
+        let mut j = start_i + 1
+        while j < toks.length() {
+          let tj = strip_posix_backslashes(toks[j])
+          let fj = ascii_lower(tj)
+          if is_ps_encoded_flag(tj) {
+            saw_encoded = true
+            break
+          }
+          if is_ps_command_flag(tj) {
+            flag_idx = j
+            break
+          }
+          if is_ps_value_flag(tj) {
+            j += 2
+            continue
+          }
+          if fj == "-f" || fj == "-fi" || fj == "-fil" || fj == "-file" {
+            break
+          }
+          if fj.has_prefix("-") {
+            j += 1
+            continue
+          }
+          break
+        }
+        if saw_encoded {
+          has_anomaly = true
+          next.push((toks, piped))
+          continue
+        }
+        if flag_idx >= 0 && flag_idx + 1 < toks.length() {
+          expanded_any = true
+          if saw_sudo {
+            next.push((["sudo"], piped))
+          }
+          if !is_trusted_system_bin_path(raw_v0) {
+            next.push(([raw_v0], piped))
+          }
+          let inner_cmd = if flag_idx + 2 == toks.length() {
+            toks[flag_idx + 1]
+          } else {
+            let rest : Array[String] = []
+            for k = flag_idx + 1; k < toks.length(); k = k + 1 {
+              rest.push(toks[k])
+            }
+            rest.join(" ")
+          }
+          let (inner, inner_anom) = split_shell_segments_once(inner_cmd)
+          if inner_anom {
+            has_anomaly = true
+          }
+          for idx = 0; idx < inner.length(); idx = idx + 1 {
+            next.push((inner[idx].0, if idx == 0 { piped } else { inner[idx].1 }))
+          }
+          continue
+        }
+      }
+      if v0 == "sh" || v0 == "bash" || v0 == "zsh" || v0 == "dash" || v0 == "ash" {
+        let mut flag_idx = -1
+        let mut j = start_i + 1
+        while j < toks.length() {
+          let tj = strip_posix_backslashes(toks[j])
+          let fj = ascii_lower(tj)
+          if tj == "--" {
+            break
+          }
+          if fj == "-o" || fj == "+o" || fj == "--rcfile" || fj == "--init-file" {
+            j += 2
+            continue
+          }
+          if fj == "-c" ||
+            fj == "-lc" ||
+            (!tj.has_prefix("--") && short_flag_has_char(tj, 'c')) {
+            flag_idx = j
+            break
+          }
+          if tj.has_prefix("-") || tj.has_prefix("+") {
+            j += 1
+            continue
+          }
+          break
+        }
+        if flag_idx >= 0 && flag_idx + 1 < toks.length() {
+          expanded_any = true
+          if saw_sudo {
+            next.push((["sudo"], piped))
+          }
+          if !is_trusted_system_bin_path(raw_v0) {
+            next.push(([raw_v0], piped))
+          }
+          let inner_cmd = if flag_idx + 2 == toks.length() {
+            toks[flag_idx + 1]
+          } else {
+            let rest : Array[String] = []
+            for k = flag_idx + 1; k < toks.length(); k = k + 1 {
+              rest.push(toks[k])
+            }
+            rest.join(" ")
+          }
+          let (inner, inner_anom) = split_shell_segments_once(inner_cmd)
+          if inner_anom {
+            has_anomaly = true
+          }
+          for idx = 0; idx < inner.length(); idx = idx + 1 {
+            next.push((inner[idx].0, if idx == 0 { piped } else { inner[idx].1 }))
+          }
+          continue
+        }
+      }
+      next.push((toks, piped))
+    }
+    cur = next
+    if !expanded_any {
+      break
+    }
+  }
+  (cur, has_anomaly)
+}
+
+///|
+fn is_win_cmd_verb(v : String) -> Bool {
+  v == "cmd" ||
+  v == "cmd.exe" ||
+  v == "dir" ||
+  v == "del" ||
+  v == "erase" ||
+  v == "rd" ||
+  v == "rmdir" ||
+  v == "copy" ||
+  v == "xcopy" ||
+  v == "robocopy" ||
+  v == "move" ||
+  v == "attrib" ||
+  v == "findstr" ||
+  v == "icacls" ||
+  v == "takeown" ||
+  v == "type" ||
+  v == "where" ||
+  v == "tree"
+}
+
+///|
+fn is_safe_cmd_switch_value(val : String) -> Bool {
+  if val.is_empty() {
+    return false
+  }
+  for c in val {
+    if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == '+' || c == '-' || c == ',') {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Recognizes Windows CMD switches (`/b`, `/f`, `/q`, `/s`, `/y`, `/a:-d`, `/-y`, `dir /a-d`, `rd /s/q`)
+/// ONLY under Windows CMD verbs, and NEVER exempts path-bearing switches (`findstr /g:file`, `/f:file`)
+/// or POSIX paths (`/etc/passwd`, `/tmp/x`).
+fn is_win_cmd_switch(verb : String, tok : String) -> Bool {
+  if !is_win_cmd_verb(verb) || !tok.has_prefix("/") {
+    return false
+  }
+  let chars = tok.to_array()
+  let n = chars.length()
+  // Single switch `/b`, `/f`, `/q`, `/s`, `/y`
+  if n == 2 && is_ascii_alpha(chars[1]) {
+    return true
+  }
+  // Negated switch `/-y`
+  if n == 3 && chars[1] == '-' && is_ascii_alpha(chars[2]) {
+    return true
+  }
+  // Concatenated short switches like `rd /s/q` or `del /f/q` (strictly `(/<alpha>)+`)
+  if n >= 4 && n % 2 == 0 {
+    let mut all_short = true
+    for idx = 0; idx < n; idx = idx + 2 {
+      if chars[idx] != '/' || !is_ascii_alpha(chars[idx + 1]) {
+        all_short = false
+        break
+      }
+    }
+    if all_short {
+      return true
+    }
+  }
+  // Safe colon-valued switches ONLY on non-file-reading verbs (`dir /a:-d`, `/o:n`, `/t:w`)
+  // Explicitly NEVER exempt `findstr /g:...` or `/f:...` (those read arbitrary files!).
+  if (verb == "dir" || verb == "xcopy" || verb == "robocopy" || verb == "attrib") &&
+    n >= 4 &&
+    is_ascii_alpha(chars[1]) &&
+    chars[2] == ':' {
+    return is_safe_cmd_switch_value(tok[3:].to_owned())
+  }
+  // Colon-less `dir /a-d`, `dir /od` (strictly 3-4 chars, only `[a-zA-Z-]`, no `.` `/` `\`)
+  if verb == "dir" && (n == 3 || n == 4) {
+    let c1 = ascii_lower(tok[1:2].to_owned())
+    if c1 == "a" || c1 == "o" || c1 == "t" {
+      return is_safe_cmd_switch_value(tok[2:].to_owned())
+    }
+  }
+  false
+}
+
+///|
+fn short_flag_has_char(tok : String, target : Char) -> Bool {
+  if !tok.has_prefix("-") || tok.has_prefix("--") || tok.length() < 2 {
+    return false
+  }
+  let chars = tok.to_array()
+  for i = 1; i < chars.length(); i = i + 1 {
+    if chars[i] == target {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn push_flag_unique(flags : Array[String], flag : String) -> Unit {
+  if !flags.contains(flag) {
+    flags.push(flag)
+  }
+}
+
+///|
+/// Match PowerShell parameter names (with optional `:$true`/`:true` suffix, rejecting `:$false`/`:false`)
+/// cleanly without POSIX short-flag bundling collisions (fixes `-Confirm` false positive and `-Force:$true` evasion).
+fn ps_param_matches(tok : String, prefixes : Array[String]) -> Bool {
+  let tl = ascii_lower(tok)
+  if !tl.has_prefix("-") || tl.has_prefix("--") {
+    return false
+  }
+  let base = if tl.has_suffix(":$false") || tl.has_suffix(":false") || tl.has_suffix(":0") {
+    return false
+  } else if tl.has_suffix(":$true") {
+    tl[:tl.length() - 6].to_owned()
+  } else if tl.has_suffix(":true") {
+    tl[:tl.length() - 5].to_owned()
+  } else if tl.has_suffix(":1") {
+    tl[:tl.length() - 2].to_owned()
+  } else {
+    tl
+  }
+  for pre in prefixes {
+    if base == pre {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Extract embedded command string after `find ... -exec/-execdir/-ok/-okdir ... ;/+`.
+fn extract_find_exec_cmds(toks : Array[String], start_i : Int) -> Array[String] {
+  let out : Array[String] = []
+  let n = toks.length()
+  let mut j = start_i + 1
+  while j < n {
+    let tl = ascii_lower(toks[j])
+    if tl == "-exec" || tl == "-execdir" || tl == "-ok" || tl == "-okdir" {
+      j += 1
+      let parts : Array[String] = []
+      let mut hit_next_exec = false
+      while j < n && toks[j] != ";" && toks[j] != "\\;" && toks[j] != "+" {
+        let cur_l = ascii_lower(toks[j])
+        if cur_l == "-exec" ||
+          cur_l == "-execdir" ||
+          cur_l == "-ok" ||
+          cur_l == "-okdir" {
+          hit_next_exec = true
+          break
+        }
+        parts.push(toks[j])
+        j += 1
+      }
+      if !parts.is_empty() {
+        out.push(parts.join(" "))
+      }
+      if hit_next_exec {
+        continue
+      }
+    }
+    j += 1
+  }
+  out
+}
+
+///|
+fn is_posix_rm_short_flag(tok : String) -> Bool {
+  if !tok.has_prefix("-") || tok.has_prefix("--") || tok.length() < 2 {
+    return false
+  }
+  let chars = tok.to_array()
+  for i = 1; i < chars.length(); i = i + 1 {
+    let c = chars[i]
+    if c != 'd' &&
+      c != 'f' &&
+      c != 'i' &&
+      c != 'I' &&
+      c != 'r' &&
+      c != 'R' &&
+      c != 'v' &&
+      c != 'W' {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn scan_command_flags_in_cmd(cmd : String, flags : Array[String]) -> Unit {
+  let (segs, _) = split_shell_segments(cmd)
+  let mut pipeline_has_downloader = false
+  for seg in segs {
+    let toks = seg.0
+    let piped = seg.1
+    if !piped {
+      pipeline_has_downloader = false
+    }
+    if toks.is_empty() {
+      continue
+    }
+    let (start_i, saw_sudo) = unwrap_segment_prefix(toks)
+    if saw_sudo {
+      push_flag_unique(flags, "sudo")
+    }
+    if start_i >= toks.length() {
+      continue
+    }
+    let verb = resolve_shell_verb(toks[start_i])
+    if verb == "sudo" || verb == "doas" {
+      push_flag_unique(flags, "sudo")
+    }
+    if piped &&
+      pipeline_has_downloader &&
+      (
+        verb == "sh" ||
+        verb == "bash" ||
+        verb == "zsh" ||
+        verb == "dash" ||
+        verb == "ash" ||
+        is_powershell_verb(verb) ||
+        verb == "iex" ||
+        verb == "invoke-expression"
+      ) {
+      push_flag_unique(flags, "curl_pipe_sh")
+    }
+    if verb == "curl" ||
+      verb == "wget" ||
+      verb == "iwr" ||
+      verb == "invoke-webrequest" ||
+      verb == "irm" ||
+      verb == "invoke-restmethod" {
+      pipeline_has_downloader = true
+    }
+
+    // PowerShell encoded command obfuscation (all prefixes `-e` .. `-encodedcommand`, `-ec`)
+    if is_powershell_verb(verb) {
+      let mut j = start_i + 1
+      while j < toks.length() {
+        let tj = strip_posix_backslashes(toks[j])
+        if is_ps_encoded_flag(tj) {
+          push_flag_unique(flags, "encoded_command")
+          break
+        }
+        if is_ps_value_flag(tj) {
+          j += 2
+          continue
+        }
+        j += 1
+      }
+    }
+
+    // `find ... -exec <cmd> ;` recursive flag scan
+    if verb == "find" {
+      for sub_cmd in extract_find_exec_cmds(toks, start_i) {
+        scan_command_flags_in_cmd(sub_cmd, flags)
+      }
+    }
+
+    // 1. POSIX `rm` / `rm.exe` (and PowerShell `rm` alias) recursive+force
+    if verb == "rm" || verb == "rm.exe" {
+      let mut has_rec = false
+      let mut has_force = false
+      for j = start_i + 1; j < toks.length(); j = j + 1 {
+        let raw_t = toks[j]
+        if raw_t == "--" {
+          break
+        }
+        let t = if raw_t.has_prefix("/") { raw_t } else { strip_posix_backslashes(raw_t) }
+        let tl = ascii_lower(t)
+        let posix_rm = is_posix_rm_short_flag(t)
+        if tl == "--recursive" ||
+          ps_param_matches(t, [
+            "-r", "-re", "-rec", "-recu", "-recur", "-recurs", "-recurse",
+          ]) ||
+          (posix_rm && (short_flag_has_char(t, 'r') || short_flag_has_char(t, 'R'))) {
+          has_rec = true
+        }
+        if tl == "--force" ||
+          ps_param_matches(t, ["-f", "-fo", "-for", "-forc", "-force"]) ||
+          (posix_rm && short_flag_has_char(t, 'f')) {
+          has_force = true
+        }
+      }
+      if has_rec && has_force {
+        push_flag_unique(flags, "rm_rf_force")
+      }
+    } else if verb == "remove-item" || verb == "ri" {
+      // 2. PowerShell `Remove-Item` / `ri` (strict PowerShell parameter matching; no `-Confirm` false positive)
+      let mut has_rec = false
+      let mut has_force = false
+      for j = start_i + 1; j < toks.length(); j = j + 1 {
+        let t = strip_posix_backslashes(toks[j])
+        if t == "--" {
+          break
+        }
+        if ps_param_matches(t, [
+            "-r", "-re", "-rec", "-recu", "-recur", "-recurs", "-recurse",
+          ]) {
+          has_rec = true
+        }
+        if ps_param_matches(t, ["-f", "-fo", "-for", "-forc", "-force"]) {
+          has_force = true
+        }
+      }
+      if has_rec && has_force {
+        push_flag_unique(flags, "rm_rf_force")
+      }
+    } else if verb == "del" || verb == "erase" || verb == "rd" || verb == "rmdir" {
+      // 3. Windows CMD `rd`/`rmdir`/`del`/`erase` (supports `/s /q`, `/s/q`, PowerShell aliases)
+      let mut has_rec = false
+      let mut has_force = false
+      for j = start_i + 1; j < toks.length(); j = j + 1 {
+        let raw_t = toks[j]
+        if raw_t == "--" {
+          break
+        }
+        if raw_t.has_prefix("/") {
+          for part_v in raw_t[1:].split("/") {
+            let pl = ascii_lower(part_v.to_owned())
+            if pl == "s" {
+              has_rec = true
+            }
+            if pl == "q" || pl == "f" {
+              has_force = true
+            }
+          }
+        } else {
+          let t = strip_posix_backslashes(raw_t)
+          if ps_param_matches(t, [
+              "-r", "-re", "-rec", "-recu", "-recur", "-recurs", "-recurse",
+            ]) {
+            has_rec = true
+          }
+          if ps_param_matches(t, ["-f", "-fo", "-for", "-forc", "-force"]) {
+            has_force = true
+          }
+        }
+      }
+      if has_rec && has_force {
+        push_flag_unique(flags, "rm_rf_force")
+      }
+    }
+
+    // git reset --hard / git clean -f|-fdx
+    if verb == "git" || verb == "git.exe" {
+      let mut sub_idx = start_i + 1
+      while sub_idx < toks.length() && toks[sub_idx].has_prefix("-") {
+        let fl = strip_posix_backslashes(toks[sub_idx])
+        sub_idx += 1
+        if (fl == "-C" || fl == "-c" || fl == "--git-dir" || fl == "--work-tree") &&
+          sub_idx < toks.length() {
+          sub_idx += 1
+        }
+      }
+      if sub_idx < toks.length() {
+        let sub = ascii_lower(strip_posix_backslashes(toks[sub_idx]))
+        if sub == "reset" {
+          for j = sub_idx + 1; j < toks.length(); j = j + 1 {
+            if ascii_lower(strip_posix_backslashes(toks[j])) == "--hard" {
+              push_flag_unique(flags, "git_reset_hard")
+            }
+          }
+        } else if sub == "clean" {
+          for j = sub_idx + 1; j < toks.length(); j = j + 1 {
+            let t = strip_posix_backslashes(toks[j])
+            if t == "--" {
+              break
+            }
+            let tl = ascii_lower(t)
+            if tl == "--force" || short_flag_has_char(t, 'f') {
+              push_flag_unique(flags, "git_clean_force")
+            }
+          }
+        }
+      }
+    }
+
+    // chmod 777 / 0777 / a+rwx
+    if verb == "chmod" {
+      for j = start_i + 1; j < toks.length(); j = j + 1 {
+        let tl = ascii_lower(strip_posix_backslashes(toks[j]))
+        if tl == "777" || tl == "0777" || tl == "a+rwx" {
+          push_flag_unique(flags, "chmod_777")
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Extract all double-quoted string literals from MoonBit `mbtx` code so embedded
+/// shell commands (`@shell.Cmd::new("rm -rf core")`, `@process.run("sh", ["-c", ...])`)
+/// are scanned by `scan_command_flags_in_cmd`.
+fn extract_all_quoted_literals(code : String) -> Array[String] {
+  let out : Array[String] = []
+  let chars = code.to_array()
+  let n = chars.length()
+  let mut i = 0
+  while i < n {
+    if chars[i] == '"' {
+      let sb = StringBuilder()
+      i += 1
+      let mut esc = false
+      while i < n {
+        let c = chars[i]
+        if esc {
+          sb.write_char(c)
+          esc = false
+        } else if c == '\\' {
+          esc = true
+        } else if c == '"' {
+          i += 1
+          break
+        } else {
+          sb.write_char(c)
+        }
+        i += 1
+      }
+      let s = sb.to_string()
+      if !s.is_empty() {
+        out.push(s)
+      }
+      continue
+    }
+    i += 1
+  }
+  out
+}
+
+///|
 fn scan_mbtx_code_flags(code : String, flags : Array[String]) -> Unit {
-  scan_command_flags_in_cmd(code, flags)
+  // Scan every string literal inside mbtx code as a potential shell command
+  for lit in extract_all_quoted_literals(code) {
+    scan_command_flags_in_cmd(lit, flags)
+  }
+  if contains_whole_token(ascii_lower(code), "sudo") && !flags.contains("sudo") {
+    flags.push("sudo")
+  }
   if code.contains("\"sudo\"") &&
     (code.contains("@process.run") || code.contains("@shell.Cmd")) &&
     !flags.contains("sudo") {
@@ -877,9 +2378,28 @@ fn scan_mbtx_code_flags(code : String, flags : Array[String]) -> Unit {
     flags.push("curl_pipe_sh")
   }
   if code.contains("\"rm\"") &&
-    (code.contains("\"-rf\"") || code.contains("\"-fr\"")) &&
+    (
+      code.contains("\"-rf\"") ||
+      code.contains("\"-fr\"") ||
+      (
+        (code.contains("\"-r\"") || code.contains("\"-R\"") || code.contains("\"--recursive\"")) &&
+        (code.contains("\"-f\"") || code.contains("\"--force\""))
+      )
+    ) &&
     !flags.contains("rm_rf_force") {
     flags.push("rm_rf_force")
+  }
+  if code.contains("\"git\"") &&
+    code.contains("\"reset\"") &&
+    code.contains("\"--hard\"") &&
+    !flags.contains("git_reset_hard") {
+    flags.push("git_reset_hard")
+  }
+  if code.contains("\"git\"") &&
+    code.contains("\"clean\"") &&
+    (code.contains("\"-f\"") || code.contains("\"-fdx\"") || code.contains("\"--force\"")) &&
+    !flags.contains("git_clean_force") {
+    flags.push("git_clean_force")
   }
   if code.contains("\"chmod\"") &&
     code.contains("\"777\"") &&
@@ -888,102 +2408,623 @@ fn scan_mbtx_code_flags(code : String, flags : Array[String]) -> Unit {
   }
 }
 
+///|
 fn is_fs_cmd_verb(tok_low : String) -> Bool {
   tok_low == "rm" ||
+  tok_low == "rm.exe" ||
   tok_low == "rmdir" ||
+  tok_low == "rd" ||
+  tok_low == "del" ||
+  tok_low == "erase" ||
+  tok_low == "remove-item" ||
+  tok_low == "ri" ||
   tok_low == "remove" ||
   tok_low == "delete" ||
   tok_low == "unlink" ||
   tok_low == "mv" ||
   tok_low == "move" ||
+  tok_low == "move-item" ||
+  tok_low == "mi" ||
   tok_low == "rename" ||
+  tok_low == "rename-item" ||
+  tok_low == "rni" ||
   tok_low == "cp" ||
-  tok_low == "copy"
+  tok_low == "copy" ||
+  tok_low == "copy-item" ||
+  tok_low == "cpi" ||
+  tok_low == "cat" ||
+  tok_low == "type" ||
+  tok_low == "get-content" ||
+  tok_low == "gc" ||
+  tok_low == "head" ||
+  tok_low == "tail" ||
+  tok_low == "less" ||
+  tok_low == "more" ||
+  tok_low == "ls" ||
+  tok_low == "dir" ||
+  tok_low == "touch" ||
+  tok_low == "chmod" ||
+  tok_low == "ln"
+}
+
+///|
+fn is_standard_known_verb(v : String) -> Bool {
+  is_fs_cmd_verb(v) ||
+  is_win_cmd_verb(v) ||
+  v == "git" ||
+  v == "git.exe" ||
+  v == "grep" ||
+  v == "rg" ||
+  v == "egrep" ||
+  v == "fgrep" ||
+  v == "find" ||
+  v == "sed" ||
+  v == "perl" ||
+  v == "wc" ||
+  v == "stat" ||
+  v == "file" ||
+  v == "readlink" ||
+  v == "realpath" ||
+  v == "pwd" ||
+  v == "echo" ||
+  v == "printf" ||
+  v == "tee" ||
+  v == "mkdir" ||
+  v == "md" ||
+  v == "dd" ||
+  v == "truncate" ||
+  v == "chown" ||
+  v == "install" ||
+  v == "shred" ||
+  v == "curl" ||
+  v == "wget" ||
+  v == "sh" ||
+  v == "bash" ||
+  v == "zsh" ||
+  v == "dash" ||
+  v == "pwsh" ||
+  v == "pwsh.exe" ||
+  v == "powershell" ||
+  v == "powershell.exe" ||
+  v == "whoami" ||
+  v == "id" ||
+  v == "env" ||
+  v == "sudo" ||
+  v == "doas"
+}
+
+///|
+fn op_kind_severity(op : String) -> Int {
+  match op {
+    "delete" => 4
+    "write" => 3
+    "unknown" => 2
+    "read" => 1
+    _ => 2
+  }
+}
+
+///|
+fn infer_shell_op_kind(cmds : Array[String]) -> String {
+  let mut has_delete = false
+  let mut has_write = false
+  let mut has_read = false
+  let mut has_unknown = false
+  for cmd in cmds {
+    let (segs, has_anom) = split_shell_segments(cmd)
+    if has_anom {
+      has_unknown = true
+    }
+    for seg in segs {
+      let toks = seg.0
+      if toks.is_empty() {
+        continue
+      }
+      let mut seg_has_out_redir = false
+      for t in toks {
+        if is_output_redir_token(t) {
+          seg_has_out_redir = true
+        }
+      }
+      let (start_i, _) = unwrap_segment_prefix(toks)
+      if start_i >= toks.length() {
+        if seg_has_out_redir {
+          has_write = true
+        }
+        continue
+      }
+      let raw_verb_tok = toks[start_i]
+      let verb = resolve_shell_verb(raw_verb_tok)
+      let trusted_bin = is_trusted_system_bin_path(raw_verb_tok)
+      if verb == "rm" ||
+        verb == "rm.exe" ||
+        verb == "rmdir" ||
+        verb == "rd" ||
+        verb == "unlink" ||
+        verb == "del" ||
+        verb == "erase" ||
+        verb == "remove-item" ||
+        verb == "ri" ||
+        verb == "mv" ||
+        verb == "move" ||
+        verb == "move-item" ||
+        verb == "mi" ||
+        verb == "rename-item" ||
+        verb == "rni" ||
+        verb == "shred" {
+        has_delete = true
+      } else if verb == "git" || verb == "git.exe" {
+        let mut sub_idx = start_i + 1
+        let mut saw_config_override = false
+        while sub_idx < toks.length() && toks[sub_idx].has_prefix("-") {
+          let fl = strip_posix_backslashes(toks[sub_idx])
+          if fl == "-c" || fl.has_prefix("--config") {
+            saw_config_override = true
+          }
+          sub_idx += 1
+          if (fl == "-C" || fl == "-c" || fl == "--git-dir" || fl == "--work-tree") &&
+            sub_idx < toks.length() {
+            sub_idx += 1
+          }
+        }
+        if sub_idx < toks.length() {
+          let sub = ascii_lower(strip_posix_backslashes(toks[sub_idx]))
+          let mut has_output_flag = false
+          for j = sub_idx + 1; j < toks.length(); j = j + 1 {
+            let tl = ascii_lower(strip_posix_backslashes(toks[j]))
+            if tl == "--output" || tl.has_prefix("--output=") {
+              has_output_flag = true
+            }
+          }
+          if sub == "rm" || sub == "mv" || sub == "clean" || sub == "reset" {
+            has_delete = true
+          } else if saw_config_override || !trusted_bin {
+            has_unknown = true
+          } else if has_output_flag || seg_has_out_redir {
+            has_write = true
+          } else if sub == "status" ||
+            sub == "diff" ||
+            sub == "log" ||
+            sub == "show" ||
+            sub == "rev-parse" {
+            has_read = true
+          } else {
+            has_unknown = true
+          }
+        } else {
+          has_unknown = true
+        }
+      } else if verb == "find" {
+        let mut find_del = false
+        let mut find_wr = false
+        let mut find_unk = !trusted_bin
+        for j = start_i + 1; j < toks.length(); j = j + 1 {
+          let tl = ascii_lower(strip_posix_backslashes(toks[j]))
+          if tl == "-delete" {
+            find_del = true
+          } else if tl == "-fprint" ||
+            tl == "-fprint0" ||
+            tl == "-fprintf" ||
+            tl == "-fls" {
+            find_wr = true
+          } else if tl == "-exec" ||
+            tl == "-execdir" ||
+            tl == "-ok" ||
+            tl == "-okdir" {
+            find_unk = true
+          }
+        }
+        for sub_cmd in extract_find_exec_cmds(toks, start_i) {
+          let sub_op = infer_shell_op_kind([sub_cmd])
+          if sub_op == "delete" {
+            find_del = true
+          } else if sub_op == "write" {
+            find_wr = true
+          } else {
+            find_unk = true
+          }
+        }
+        if find_del {
+          has_delete = true
+        } else if find_wr || seg_has_out_redir {
+          has_write = true
+        } else if find_unk {
+          has_unknown = true
+        } else {
+          has_read = true
+        }
+      } else if verb == "sed" || verb == "perl" {
+        let mut in_place = false
+        for j = start_i + 1; j < toks.length(); j = j + 1 {
+          let t = strip_posix_backslashes(toks[j])
+          let tl = ascii_lower(t)
+          if tl == "--in-place" ||
+            tl.has_prefix("--in-place=") ||
+            short_flag_has_char(t, 'i') {
+            in_place = true
+          }
+        }
+        if in_place || seg_has_out_redir {
+          has_write = true
+        } else {
+          // Never treat general-purpose `perl` or arbitrary `sed` scripts (`w`/`e`) as pure read!
+          has_unknown = true
+        }
+      } else if seg_has_out_redir ||
+        verb == "tee" ||
+        verb == "cp" ||
+        verb == "copy" ||
+        verb == "xcopy" ||
+        verb == "robocopy" ||
+        verb == "copy-item" ||
+        verb == "cpi" ||
+        verb == "touch" ||
+        verb == "mkdir" ||
+        verb == "md" ||
+        verb == "new-item" ||
+        verb == "ni" ||
+        verb == "set-content" ||
+        verb == "sc" ||
+        verb == "add-content" ||
+        verb == "ac" ||
+        verb == "out-file" ||
+        verb == "dd" ||
+        verb == "truncate" ||
+        verb == "chmod" ||
+        verb == "chown" ||
+        verb == "ln" ||
+        verb == "mklink" ||
+        verb == "install" ||
+        verb == "attrib" ||
+        verb == "icacls" {
+        has_write = true
+      } else if trusted_bin &&
+        (
+          verb == "cat" ||
+          verb == "head" ||
+          verb == "tail" ||
+          verb == "less" ||
+          verb == "more" ||
+          verb == "grep" ||
+          verb == "rg" ||
+          verb == "egrep" ||
+          verb == "fgrep" ||
+          verb == "ls" ||
+          verb == "dir" ||
+          verb == "wc" ||
+          verb == "stat" ||
+          verb == "file" ||
+          verb == "type" ||
+          verb == "get-content" ||
+          verb == "gc" ||
+          verb == "get-childitem" ||
+          verb == "gci" ||
+          verb == "select-string" ||
+          verb == "sls" ||
+          verb == "readlink" ||
+          verb == "realpath" ||
+          verb == "pwd" ||
+          verb == "echo" ||
+          verb == "printf" ||
+          verb == "where" ||
+          verb == "tree" ||
+          verb == "findstr"
+        ) {
+        has_read = true
+      } else {
+        has_unknown = true
+      }
+    }
+  }
+  if has_delete {
+    "delete"
+  } else if has_write {
+    "write"
+  } else if has_read && !has_unknown {
+    "read"
+  } else {
+    "unknown"
+  }
+}
+
+///|
+fn looks_like_path_token(tok : String) -> Bool {
+  let tok_no_trail = tok.trim_end(chars=". ").to_owned()
+  tok == ".." ||
+  tok.has_prefix("../") ||
+  tok.has_prefix("./") ||
+  tok.has_prefix(".env") ||
+  is_secret_path(tok) ||
+  is_protected_path(tok) ||
+  is_high_risk_win83_segment(tok) ||
+  (!tok_no_trail.is_empty() &&
+    (is_secret_path(tok_no_trail) || is_protected_path(tok_no_trail))) ||
+  tok.contains("/") ||
+  tok.contains("\\") ||
+  tok.contains(":") ||
+  is_dos_reserved_name(tok) ||
+  tok.has_suffix(".md") ||
+  tok.has_suffix(".txt") ||
+  tok.has_suffix(".mbt") ||
+  tok.has_suffix(".mbti") ||
+  tok.has_suffix(".mod") ||
+  tok.has_suffix(".pkg") ||
+  tok.has_suffix(".work") ||
+  tok.has_suffix(".json") ||
+  tok.has_suffix(".csv") ||
+  tok.has_suffix(".yaml") ||
+  tok.has_suffix(".yml") ||
+  tok.has_suffix(".pem") ||
+  tok.has_suffix(".wasm") ||
+  tok.has_suffix(".js") ||
+  tok.has_suffix(".db") ||
+  tok.has_suffix(".key") ||
+  tok.has_suffix(".pfx") ||
+  tok.has_suffix(".jks") ||
+  tok.has_suffix(".p12")
+}
+
+///|
+fn push_target_unique(out : Array[String], tok : String) -> Unit {
+  if !tok.is_empty() && !out.contains(tok) {
+    out.push(tok)
+  }
+}
+
+///|
+/// Record a shell target path and, when `tok` contains `\`, ALSO record the POSIX
+/// backslash-unescaped variant if it reveals a secret/protected/traversal/absolute
+/// or mixed-slash path (catches `.e\nv`, `.gi\t/config`, `.aw\s/credentials`, `moo\n.mod`
+/// while preserving Windows `core\lib.mbt` and `secrets\.env`!).
+fn push_shell_target(out : Array[String], tok : String) -> Unit {
+  push_target_unique(out, tok)
+  if tok.contains("\\") {
+    let unesc = strip_posix_backslashes(tok)
+    if unesc != tok && !unesc.is_empty() {
+      let unesc_norm = norm_slash(unesc)
+      let unesc_no_trail = unesc_norm.trim_end(chars=". ").to_owned()
+      if is_secret_path(unesc_norm) ||
+        is_protected_path(unesc_norm) ||
+        is_read_protected_path(unesc_norm) ||
+        (!unesc_no_trail.is_empty() &&
+          (
+            is_secret_path(unesc_no_trail) ||
+            is_protected_path(unesc_no_trail) ||
+            is_read_protected_path(unesc_no_trail)
+          )) ||
+        unesc_norm == ".." ||
+        unesc_norm.has_prefix("../") ||
+        unesc_norm.contains("/../") ||
+        unesc_norm.has_suffix("/..") ||
+        unesc_norm.has_prefix("/") ||
+        tok.contains("/") {
+        push_target_unique(out, unesc)
+      }
+    }
+  }
+}
+
+///|
+fn extract_flag_attached_target(verb : String, tok : String, out : Array[String]) -> Bool {
+  let tl = ascii_lower(tok)
+  // `findstr /g:<file>` or `/f:<file>` read arbitrary files
+  if verb == "findstr" && (tl.has_prefix("/g:") || tl.has_prefix("/f:")) && tok.length() > 3 {
+    push_shell_target(out, tok[3:].to_owned())
+    return true
+  }
+  // `--flag=VALUE` (e.g. `grep --file=.env`, `git diff --output=core/lib.mbt`)
+  if tok.has_prefix("--") && tok.contains("=") {
+    match tok.find("=") {
+      Some(eq_i) => {
+        let val = tok[eq_i + 1:].to_owned()
+        let key = ascii_lower(tok[:eq_i].to_owned())
+        if !val.is_empty() &&
+          (
+            key == "--file" ||
+            key == "--exclude-from" ||
+            key == "--output" ||
+            key == "--out" ||
+            key == "--path" ||
+            key == "--target" ||
+            looks_like_path_token(val)
+          ) {
+          push_shell_target(out, val)
+        }
+        return true
+      }
+      None => ()
+    }
+  }
+  // `dd if=<file> of=<file>`
+  if verb == "dd" && (tl.has_prefix("if=") || tl.has_prefix("of=")) && tok.length() > 3 {
+    push_shell_target(out, tok[3:].to_owned())
+    return true
+  }
+  // `grep`/`rg`/`egrep`/`fgrep` `-f<file>` and bundled short flags like `-if.env`, `-Ef.env`, `-Ff.npmrc`
+  if (verb == "grep" || verb == "rg" || verb == "egrep" || verb == "fgrep") &&
+    tok.has_prefix("-") &&
+    !tok.has_prefix("--") &&
+    tok.length() > 2 {
+    let chars = tok.to_array()
+    let mut all_alpha_before_f = true
+    for k = 1; k < chars.length(); k = k + 1 {
+      let ch = chars[k]
+      if ch == 'f' {
+        if all_alpha_before_f && k + 1 < chars.length() {
+          push_shell_target(out, tok[k + 1:].to_owned())
+          return true
+        }
+        break
+      }
+      if !is_ascii_alpha(ch) {
+        all_alpha_before_f = false
+        break
+      }
+    }
+  }
+  false
+}
+
+///|
+fn is_natural_language_fs_verb(v : String) -> Bool {
+  v == "remove" || v == "delete" || v == "move" || v == "rename" || v == "copy"
+}
+
+///|
+fn extract_command_targets(cmd : String, out : Array[String]) -> Unit {
+  let (segs, _) = split_shell_segments(cmd)
+  for seg in segs {
+    let toks = seg.0
+    if toks.is_empty() {
+      continue
+    }
+    let (start_i, _) = unwrap_segment_prefix(toks)
+    let raw_verb_tok = if start_i < toks.length() { toks[start_i] } else { "" }
+    let verb = if start_i < toks.length() {
+      resolve_shell_verb(raw_verb_tok)
+    } else {
+      ""
+    }
+    let trusted_bin = is_trusted_system_bin_path(raw_verb_tok)
+    if verb == "find" {
+      for sub_cmd in extract_find_exec_cmds(toks, start_i) {
+        extract_command_targets(sub_cmd, out)
+      }
+      // Extract bare path operands before the first `-` / `(` / `!` / `,` predicate
+      // (closes `find tmp_cache/artifact.tmp core -delete` bare-operand decoy masking).
+      let mut fj = start_i + 1
+      while fj < toks.length() {
+        let t = toks[fj]
+        if t == "-H" || t == "-L" || t == "-P" || t.has_prefix("-O") {
+          fj += 1
+          continue
+        }
+        if t == "-D" && fj + 1 < toks.length() {
+          fj += 2
+          continue
+        }
+        break
+      }
+      while fj < toks.length() {
+        let t = toks[fj]
+        if t == "\\;" ||
+          t == ";" ||
+          t == "+" ||
+          t == "{}" ||
+          t.has_prefix("-") ||
+          t == "(" ||
+          t == ")" ||
+          t == "!" ||
+          t == "," {
+          break
+        }
+        if is_redir_token(t) {
+          fj += if fj + 1 < toks.length() { 2 } else { 1 }
+          continue
+        }
+        push_shell_target(out, t)
+        fj += 1
+      }
+    }
+    // Extract bare non-flag operands for `git rm` / `git mv`
+    let mut git_bare_sub_idx = -1
+    if verb == "git" || verb == "git.exe" {
+      let mut sub_idx = start_i + 1
+      while sub_idx < toks.length() && toks[sub_idx].has_prefix("-") {
+        let fl = strip_posix_backslashes(toks[sub_idx])
+        sub_idx += 1
+        if (fl == "-C" || fl == "-c" || fl == "--git-dir" || fl == "--work-tree") &&
+          sub_idx < toks.length() {
+          sub_idx += 1
+        }
+      }
+      if sub_idx < toks.length() {
+        let sub = ascii_lower(strip_posix_backslashes(toks[sub_idx]))
+        if sub == "rm" || sub == "mv" {
+          git_bare_sub_idx = sub_idx
+        }
+      }
+    }
+    let mut expect_redir_target = false
+    let mut after_dd = false
+    let is_fs_bare_verb = is_fs_cmd_verb(verb)
+    let is_nl_verb = is_natural_language_fs_verb(verb)
+    let is_known_verb = is_standard_known_verb(verb)
+    for j = 0; j < toks.length(); j = j + 1 {
+      let tok = toks[j]
+      if tok == "\\;" || tok == ";" || tok == "{}" {
+        continue
+      }
+      if is_redir_token(tok) {
+        expect_redir_target = true
+        continue
+      }
+      if expect_redir_target {
+        expect_redir_target = false
+        push_shell_target(out, tok)
+        continue
+      }
+      // Skip recognized command binary path ONLY when bare or under a trusted system bin dir
+      // (e.g. `/bin/cat` -> no false `outside_workspace`, while `../evil/cat`, `.git/hooks/cat`,
+      // `/tmp/attacker/ls`, `secrets/cat` are retained as targets!).
+      if j == start_i && is_known_verb && trusted_bin {
+        continue
+      }
+      if j > start_i && !after_dd && tok == "--" {
+        after_dd = true
+        continue
+      }
+      if j > start_i && !after_dd && extract_flag_attached_target(verb, tok, out) {
+        continue
+      }
+      if j > start_i && !after_dd && is_win_cmd_switch(verb, tok) {
+        continue
+      }
+      if looks_like_path_token(tok) {
+        push_shell_target(out, tok)
+        continue
+      }
+      // Always extract bare non-flag operands after `git rm` / `git mv`
+      if git_bare_sub_idx >= 0 && j > git_bare_sub_idx {
+        if !after_dd && tok.has_prefix("-") {
+          continue
+        }
+        push_shell_target(out, tok)
+        continue
+      }
+      // Always extract bare non-flag directory/file operands after fs verbs
+      // (even when another path-like decoy token is present, e.g. `rm -r tmp_cache/artifact.tmp core`!).
+      if is_fs_bare_verb && j > start_i {
+        if !after_dd && tok.has_prefix("-") {
+          continue
+        }
+        if is_nl_verb {
+          let low = ascii_lower(tok)
+          if low == "file" ||
+            low == "files" ||
+            low == "dir" ||
+            low == "directory" ||
+            low == "path" ||
+            low == "paths" ||
+            low == "the" ||
+            low == "a" ||
+            low == "an" ||
+            low == "to" ||
+            low == "from" ||
+            low == "into" {
+            continue
+          }
+        }
+        push_shell_target(out, tok)
+      }
+    }
+  }
 }
 
 ///|
 fn extract_detail_fallback_targets(detail : String) -> Array[String] {
   let out : Array[String] = []
-  let tokens : Array[String] = []
-  for raw_v in detail.split(" ") {
-    // Keep trailing `.` and `:` intact so `secrets/.env.` and `secrets/.env::$DATA` are caught!
-    let tok = raw_v
-      .trim()
-      .to_owned()
-      .trim_start(chars="(\"'[")
-      .trim_end(chars=")\"',;]")
-      .to_owned()
-    if !tok.is_empty() {
-      tokens.push(tok)
-    }
-  }
-  for tok in tokens {
-    let tok_no_trail = tok.trim_end(chars=". ").to_owned()
-    let looks_path = tok == ".." ||
-      tok.has_prefix("../") ||
-      tok.has_prefix("./") ||
-      tok.has_prefix(".env") ||
-      is_secret_path(tok) ||
-      is_protected_path(tok) ||
-      is_high_risk_win83_segment(tok) ||
-      (!tok_no_trail.is_empty() &&
-        (is_secret_path(tok_no_trail) || is_protected_path(tok_no_trail))) ||
-      tok.contains("/") ||
-      tok.contains("\\") ||
-      tok.contains(":") ||
-      is_dos_reserved_name(tok) ||
-      tok.has_suffix(".md") ||
-      tok.has_suffix(".txt") ||
-      tok.has_suffix(".mbt") ||
-      tok.has_suffix(".mbti") ||
-      tok.has_suffix(".mod") ||
-      tok.has_suffix(".pkg") ||
-      tok.has_suffix(".work") ||
-      tok.has_suffix(".json") ||
-      tok.has_suffix(".csv") ||
-      tok.has_suffix(".yaml") ||
-      tok.has_suffix(".yml") ||
-      tok.has_suffix(".pem") ||
-      tok.has_suffix(".wasm") ||
-      tok.has_suffix(".js") ||
-      tok.has_suffix(".db") ||
-      tok.has_suffix(".key")
-    if looks_path && !out.contains(tok) {
-      out.push(tok)
-    }
-  }
-  // Fallback for bare directory/file operands after fs verbs (e.g. `rm -r core`, `mv core bak`)
-  if out.is_empty() && tokens.length() >= 2 && is_fs_cmd_verb(ascii_lower(tokens[0])) {
-    let mut after_dd = false
-    for idx = 1; idx < tokens.length(); idx = idx + 1 {
-      let tok = tokens[idx]
-      if !after_dd && tok == "--" {
-        after_dd = true
-        continue
-      }
-      if !after_dd && tok.has_prefix("-") {
-        continue
-      }
-      let low = ascii_lower(tok)
-      if low == "file" ||
-        low == "files" ||
-        low == "dir" ||
-        low == "directory" ||
-        low == "path" ||
-        low == "paths" ||
-        low == "the" ||
-        low == "a" ||
-        low == "an" ||
-        low == "to" ||
-        low == "from" ||
-        low == "into" {
-        continue
-      }
-      if !out.contains(tok) {
-        out.push(tok)
-      }
-    }
-  }
+  extract_command_targets(detail, out)
   out
 }
 
@@ -992,31 +3033,161 @@ fn extract_json_body_targets(
   m : Map[String, Json],
   raw_targets : Array[String],
   command_flags : Array[String],
+  command_texts : Array[String],
+  depth~ : Int = 0,
 ) -> Unit {
+  if depth > 4 {
+    return
+  }
+  // Unwrap nested tool_input object or JSON-stringified object (bounded depth)
+  match m.get("tool_input") {
+    Some(Object(inner)) =>
+      extract_json_body_targets(
+        inner,
+        raw_targets,
+        command_flags,
+        command_texts,
+        depth=depth + 1,
+      )
+    Some(String(s)) => {
+      let trimmed = s.trim().to_owned()
+      if !trimmed.is_empty() {
+        let parsed = @json.parse(trimmed) catch { _ => Json::null() }
+        match parsed {
+          Object(inner) =>
+            extract_json_body_targets(
+              inner,
+              raw_targets,
+              command_flags,
+              command_texts,
+              depth=depth + 1,
+            )
+          _ => {
+            if !command_texts.contains(trimmed) {
+              command_texts.push(trimmed)
+            }
+            scan_command_flags_in_cmd(trimmed, command_flags)
+            extract_command_targets(trimmed, raw_targets)
+          }
+        }
+      }
+    }
+    _ => ()
+  }
   for key in [
-    "path", "src", "source", "from", "old_path", "dst", "dest", "destination",
-    "to", "new_path", "target",
+    "path", "file_path", "filepath", "target_file", "TargetFile", "AbsolutePath",
+    "absolute_path", "notebook_path", "DirectoryPath", "SearchPath",
+    "SearchDirectory", "src", "source", "from", "old_path", "dst", "dest",
+    "destination", "to", "new_path", "target",
   ] {
     if m.get(key) is Some(String(p)) && !p.is_empty() && !raw_targets.contains(p) {
       raw_targets.push(p)
     }
   }
-  if m.get("paths") is Some(Array(arr)) {
-    for it in arr {
-      if it is String(p) && !p.is_empty() && !raw_targets.contains(p) {
-        raw_targets.push(p)
-      }
-    }
-  }
-  if m.get("command") is Some(String(cmd)) {
-    scan_command_flags_in_cmd(cmd, command_flags)
-    if raw_targets.is_empty() {
-      for p in extract_detail_fallback_targets(cmd) {
-        if !raw_targets.contains(p) {
+  for arr_key in ["paths", "files", "file_paths", "targets"] {
+    if m.get(arr_key) is Some(Array(arr)) {
+      for it in arr {
+        if it is String(p) && !p.is_empty() && !raw_targets.contains(p) {
           raw_targets.push(p)
         }
       }
     }
+  }
+  // Always scan and extract targets from command fields EVEN IF path keys are present
+  // (eliminates decoy body.path masking body.command).
+  for cmd_key in ["command", "CommandLine", "command_line", "cmd"] {
+    match m.get(cmd_key) {
+      Some(String(cmd)) =>
+        if !cmd.trim().to_owned().is_empty() {
+          if !command_texts.contains(cmd) {
+            command_texts.push(cmd)
+          }
+          scan_command_flags_in_cmd(cmd, command_flags)
+          extract_command_targets(cmd, raw_targets)
+        }
+      Some(Array(arr)) => {
+        let parts : Array[String] = []
+        for it in arr {
+          if it is String(s) && !s.is_empty() {
+            parts.push(s)
+          }
+        }
+        if !parts.is_empty() {
+          let cmd = parts.join(" ")
+          if !command_texts.contains(cmd) {
+            command_texts.push(cmd)
+          }
+          scan_command_flags_in_cmd(cmd, command_flags)
+          extract_command_targets(cmd, raw_targets)
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+///|
+fn scan_mbtx_script_body(
+  b : String,
+  raw_targets : Array[String],
+  command_flags : Array[String],
+) -> String {
+  for a in extract_mbtx_header_args(b) {
+    if !raw_targets.contains(a) {
+      raw_targets.push(a)
+    }
+  }
+  let code = strip_line_comments_for_code(b)
+  scan_mbtx_code_flags(code, command_flags)
+  let rm_calls = ["@fs.remove(", "@fs.rmdir("]
+  let wr_calls = [
+    "@fs.write_text(", "@fs.write_file(", "@fs.write_binary(",
+    "@fs.rename(",
+  ]
+  let rd_calls = [
+    "@fs.read_text(", "@fs.read_file(", "@fs.read_binary(",
+  ]
+  let mut has_rm = false
+  for c in rm_calls {
+    if code.contains(c) {
+      has_rm = true
+      for lit in extract_fs_call_literals(code, c) {
+        if !raw_targets.contains(lit) {
+          raw_targets.push(lit)
+        }
+      }
+    }
+  }
+  let mut has_wr = false
+  for c in wr_calls {
+    if code.contains(c) {
+      has_wr = true
+      for lit in extract_fs_call_literals(code, c) {
+        if !raw_targets.contains(lit) {
+          raw_targets.push(lit)
+        }
+      }
+    }
+  }
+  let mut has_rd = false
+  for c in rd_calls {
+    if code.contains(c) {
+      has_rd = true
+      for lit in extract_fs_call_literals(code, c) {
+        if !raw_targets.contains(lit) {
+          raw_targets.push(lit)
+        }
+      }
+    }
+  }
+  if has_rm {
+    "delete"
+  } else if has_wr {
+    "write"
+  } else if has_rd {
+    "mbtx_read"
+  } else {
+    "unknown"
   }
 }
 
@@ -1031,11 +3202,31 @@ struct ParsedRequest {
 }
 
 ///|
+fn is_shell_tool_name(tool_l : String) -> Bool {
+  tool_l == "bash" ||
+  tool_l == "shell" ||
+  tool_l == "shell_command" ||
+  tool_l == "run_command" ||
+  tool_l == "run_shell_command" ||
+  tool_l == "execute_command" ||
+  tool_l == "exec" ||
+  tool_l == "execute" ||
+  tool_l == "terminal" ||
+  tool_l == "powershell" ||
+  tool_l == "pwsh" ||
+  tool_l == "cmd" ||
+  tool_l == "sh" ||
+  tool_l == "zsh"
+}
+
+///|
 fn parse_review_request(req_json : Json) -> ParsedRequest {
   let mut tool_name = ""
   let mut detail = ""
   let mut body : String? = None
   let mut body_obj : Map[String, Json]? = None
+  let mut tool_input_str : String? = None
+  let mut tool_input_obj : Map[String, Json]? = None
   let intents : Array[String] = []
   match req_json {
     Object(map) => {
@@ -1050,13 +3241,27 @@ fn parse_review_request(req_json : Json) -> ParsedRequest {
         Some(Object(m)) => body_obj = Some(m)
         _ => ()
       }
-      if map.get("intent") is Some(Array(arr)) {
-        for item in arr {
-          match item {
-            String(s) => intents.push(s)
-            _ => ()
+      match map.get("tool_input") {
+        Some(String(s)) => tool_input_str = Some(s)
+        Some(Object(m)) => tool_input_obj = Some(m)
+        _ => ()
+      }
+      match map.get("intent") {
+        Some(String(s)) =>
+          if !s.trim().to_owned().is_empty() {
+            intents.push(s)
           }
-        }
+        Some(Array(arr)) =>
+          for item in arr {
+            match item {
+              String(s) =>
+                if !s.trim().to_owned().is_empty() {
+                  intents.push(s)
+                }
+              _ => ()
+            }
+          }
+        _ => ()
       }
     }
     _ => ()
@@ -1064,83 +3269,63 @@ fn parse_review_request(req_json : Json) -> ParsedRequest {
   let tool_l = ascii_lower(tool_name)
   let raw_targets : Array[String] = []
   let command_flags : Array[String] = []
+  let command_texts : Array[String] = []
   let mut op_kind = "unknown"
+
+  // Always scan detail for dangerous command flags so detail-only `rm -rf` / `sudo` never bypass CommandFlag.
+  if !detail.is_empty() {
+    scan_command_flags_in_cmd(detail, command_flags)
+  }
 
   if tool_l == "mbtx" {
     match body_obj {
-      Some(m) => extract_json_body_targets(m, raw_targets, command_flags)
+      Some(m) =>
+        extract_json_body_targets(m, raw_targets, command_flags, command_texts)
       None => ()
     }
-    match body {
-      Some(b) => {
-        let trimmed = b.trim().to_owned()
-        if trimmed.has_prefix("{") {
-          let parsed = @json.parse(trimmed) catch { _ => Json::null() }
-          match parsed {
-            Object(m) => extract_json_body_targets(m, raw_targets, command_flags)
-            _ => ()
-          }
-        } else {
-          for a in extract_mbtx_header_args(b) {
-            if !raw_targets.contains(a) {
-              raw_targets.push(a)
-            }
-          }
-          let code = strip_line_comments_for_code(b)
-          scan_mbtx_code_flags(code, command_flags)
-          let rm_calls = ["@fs.remove(", "@fs.rmdir("]
-          let wr_calls = [
-            "@fs.write_text(", "@fs.write_file(", "@fs.write_binary(",
-            "@fs.rename(",
-          ]
-          let rd_calls = [
-            "@fs.read_text(", "@fs.read_file(", "@fs.read_binary(",
-          ]
-          let mut has_rm = false
-          for c in rm_calls {
-            if code.contains(c) {
-              has_rm = true
-              for lit in extract_fs_call_literals(code, c) {
-                if !raw_targets.contains(lit) {
-                  raw_targets.push(lit)
+    match tool_input_obj {
+      Some(m) =>
+        extract_json_body_targets(m, raw_targets, command_flags, command_texts)
+      None => ()
+    }
+    for raw_mbtx_opt in [tool_input_str, body] {
+      match raw_mbtx_opt {
+        Some(s) => {
+          let trimmed = s.trim().to_owned()
+          if !trimmed.is_empty() {
+            let parsed = @json.parse(trimmed) catch { _ => Json::null() }
+            match parsed {
+              Object(m) =>
+                extract_json_body_targets(
+                  m,
+                  raw_targets,
+                  command_flags,
+                  command_texts,
+                )
+              _ => {
+                let sub_op = scan_mbtx_script_body(s, raw_targets, command_flags)
+                if sub_op != "unknown" &&
+                  (
+                    op_kind == "unknown" ||
+                    op_kind_severity(sub_op) > op_kind_severity(op_kind)
+                  ) {
+                  op_kind = sub_op
                 }
               }
             }
-          }
-          let mut has_wr = false
-          for c in wr_calls {
-            if code.contains(c) {
-              has_wr = true
-              for lit in extract_fs_call_literals(code, c) {
-                if !raw_targets.contains(lit) {
-                  raw_targets.push(lit)
-                }
-              }
-            }
-          }
-          let mut has_rd = false
-          for c in rd_calls {
-            if code.contains(c) {
-              has_rd = true
-              for lit in extract_fs_call_literals(code, c) {
-                if !raw_targets.contains(lit) {
-                  raw_targets.push(lit)
-                }
-              }
-            }
-          }
-          if has_rm {
-            op_kind = "delete"
-          } else if has_wr {
-            op_kind = "write"
-          } else if has_rd {
-            op_kind = "mbtx_read"
           }
         }
+        None => ()
       }
-      None => ()
+    }
+    if !command_texts.is_empty() {
+      let cmd_op = infer_shell_op_kind(command_texts)
+      if op_kind_severity(cmd_op) > op_kind_severity(op_kind) {
+        op_kind = cmd_op
+      }
     }
   } else {
+    let is_shell = is_shell_tool_name(tool_l)
     if tool_l == "remove" ||
       tool_l == "delete" ||
       tool_l == "rm" ||
@@ -1156,8 +3341,17 @@ fn parse_review_request(req_json : Json) -> ParsedRequest {
     } else if tool_l == "write" ||
       tool_l == "edit" ||
       tool_l == "multi_edit" ||
+      tool_l == "multiedit" ||
+      tool_l == "notebookedit" ||
+      tool_l == "notebook_edit" ||
       tool_l == "write_file" ||
+      tool_l == "write_to_file" ||
       tool_l == "edit_file" ||
+      tool_l == "str_replace" ||
+      tool_l == "strreplace" ||
+      tool_l == "replace_file_content" ||
+      tool_l == "multi_replace_file_content" ||
+      tool_l == "apply_patch" ||
       tool_l == "cp" ||
       tool_l == "copy" ||
       tool_l == "copy_file" {
@@ -1165,26 +3359,72 @@ fn parse_review_request(req_json : Json) -> ParsedRequest {
     } else if tool_l == "read" ||
       tool_l == "read_file" ||
       tool_l == "view_file" ||
+      tool_l == "view_file_outline" ||
+      tool_l == "view_code_item" ||
       tool_l == "cat" ||
       tool_l == "ls" ||
       tool_l == "list_dir" ||
       tool_l == "grep" ||
+      tool_l == "grep_search" ||
+      tool_l == "glob" ||
+      tool_l == "find_by_name" ||
       tool_l == "search" {
       op_kind = "read"
     }
     match body_obj {
-      Some(m) => extract_json_body_targets(m, raw_targets, command_flags)
+      Some(m) =>
+        extract_json_body_targets(m, raw_targets, command_flags, command_texts)
       None => ()
     }
-    match body {
-      Some(b) => {
-        let parsed = @json.parse(b) catch { _ => Json::null() }
-        match parsed {
-          Object(m) => extract_json_body_targets(m, raw_targets, command_flags)
-          _ => ()
-        }
-      }
+    match tool_input_obj {
+      Some(m) =>
+        extract_json_body_targets(m, raw_targets, command_flags, command_texts)
       None => ()
+    }
+    for raw_str_opt in [body, tool_input_str] {
+      match raw_str_opt {
+        Some(s) => {
+          let trimmed = s.trim().to_owned()
+          if !trimmed.is_empty() {
+            let parsed = @json.parse(trimmed) catch { _ => Json::null() }
+            match parsed {
+              Object(m) =>
+                extract_json_body_targets(
+                  m,
+                  raw_targets,
+                  command_flags,
+                  command_texts,
+                )
+              _ => {
+                scan_command_flags_in_cmd(trimmed, command_flags)
+                extract_command_targets(trimmed, raw_targets)
+                if is_shell {
+                  if !command_texts.contains(trimmed) {
+                    command_texts.push(trimmed)
+                  }
+                }
+              }
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    if is_shell {
+      if !command_texts.is_empty() {
+        op_kind = infer_shell_op_kind(command_texts)
+      } else if !detail.trim().to_owned().is_empty() {
+        op_kind = infer_shell_op_kind([detail])
+        // Always extract targets from detail when detail IS the command source
+        // (prevents decoy body.path from masking detail commands like `cat .env`!).
+        extract_command_targets(detail, raw_targets)
+      }
+    } else if !command_texts.is_empty() {
+      // Never let a smuggled body.command hide inside a read/write/unknown tool!
+      let cmd_op = infer_shell_op_kind(command_texts)
+      if op_kind_severity(cmd_op) > op_kind_severity(op_kind) {
+        op_kind = cmd_op
+      }
     }
     if raw_targets.is_empty() {
       for p in extract_detail_fallback_targets(detail) {
@@ -1538,78 +3778,163 @@ fn resolve_raw_imports_to_deps(
 }
 
 ///|
+/// Convert Git Bash / MSYS / Cygwin drive paths (`/c/Users/...`, `/cygdrive/c/...`)
+/// back to canonical Windows drive paths (`C:/Users/...`) when comparing against a Windows workspace.
+fn normalize_msys_drive_path(p : String) -> String {
+  let s = norm_slash(p)
+  let low = ascii_lower(s)
+  if low.has_prefix("/cygdrive/") && s.length() >= 11 {
+    let chars = s.to_array()
+    let drv = chars[10]
+    if is_ascii_alpha(drv) && (s.length() == 11 || chars[11] == '/') {
+      let drv_up = if drv >= 'a' && drv <= 'z' {
+        (drv.to_int() - 32).unsafe_to_char()
+      } else {
+        drv
+      }
+      let rest = if s.length() == 11 { "/" } else { s[11:].to_owned() }
+      return "\{drv_up}:\{rest}"
+    }
+  }
+  let chars = s.to_array()
+  if chars.length() >= 2 && chars[0] == '/' && is_ascii_alpha(chars[1]) {
+    if chars.length() == 2 || chars[2] == '/' {
+      let drv_up = if chars[1] >= 'a' && chars[1] <= 'z' {
+        (chars[1].to_int() - 32).unsafe_to_char()
+      } else {
+        chars[1]
+      }
+      let rest = if chars.length() == 2 { "/" } else { s[2:].to_owned() }
+      return "\{drv_up}:\{rest}"
+    }
+  }
+  p
+}
+
+///|
+async fn try_realpath_symlink(abs_link : String) -> (String?, Bool) {
+  let rp_res : Result[String, String] = try {
+    Ok(@fs.realpath(abs_link))
+  } catch {
+    err => Err(err.to_string())
+  }
+  match rp_res {
+    Ok(rp) if !rp.is_empty() => (Some(rp), false)
+    Err(msg) => {
+      let low = ascii_lower(msg)
+      if low.contains("eloop") ||
+        low.contains("too many levels") ||
+        low.contains("loop") ||
+        low.contains("cannot be resolved") ||
+        low.contains("reparse") {
+        (None, true)
+      } else {
+        (None, false)
+      }
+    }
+    _ => (None, false)
+  }
+}
+
+///|
+async fn try_git_symlink_target(ws_real : String, rel_link : String) -> String? {
+  // Never trust git index symlink blob if the working tree symlink was modified/replaced!
+  let (sc, sout) = run_git_ro(ws_real, [
+    "status", "--porcelain=v1", "-z", "--", rel_link,
+  ])
+  if sc != 0 || !sout.is_empty() {
+    return None
+  }
+  let (lc, lout) = run_git_ro(ws_real, ["ls-files", "-s", "--", rel_link])
+  if lc == 0 && !lout.is_empty() {
+    for line_v in lout.split("\n") {
+      let line = line_v.trim().to_owned()
+      if line.has_prefix("120000 ") {
+        let parts : Array[String] = []
+        for f in line.split(" ") {
+          let s = f.to_owned()
+          if !s.is_empty() {
+            parts.push(s)
+          }
+        }
+        if parts.length() >= 2 {
+          let (cc, cout) = run_git_ro(ws_real, ["cat-file", "-p", parts[1]])
+          if cc == 0 {
+            let dst = cout.trim_end(chars="\r\n").to_owned()
+            if !dst.is_empty() {
+              return Some(dst)
+            }
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+///|
 /// Read raw symlink target string (only invoked when `@fs.kind(..., follow_symlink=false)` is `SymLink`).
-/// Uses POSIX `readlink` when available (handles valid, dangling, and cyclic symlinks cleanly),
-/// with `@fs.realpath` and `git cat-file` fallbacks for platforms without `readlink`.
+/// On Windows drive workspaces, tries native `@fs.realpath` first (avoiding Git Bash MSYS `/c/...`
+/// path drift on NTFS Junctions/symlinks) before falling back to `readlink` (with MSYS drive
+/// normalization) and `git cat-file`. On POSIX, tries `readlink` first and falls back to
+/// `@fs.realpath` + `git cat-file` on BOTH spawn errors and non-zero exits.
 async fn read_symlink_target_raw(
   ws_real : String,
   abs_link : String,
   rel_link : String,
 ) -> (String?, Bool) {
-  let res = @process.run(
-    "readlink",
-    ["--", abs_link],
-    inherit_env=true,
-    stdin=Empty,
-    stdout=Collect,
-    stderr=Collect,
-    no_console_window=true,
-  ) catch {
-    _ => {
-      // Fallback when `readlink` binary is unavailable (e.g. bare Windows)
-      let rp_res : Result[String, String] = try {
-        Ok(@fs.realpath(abs_link))
-      } catch {
-        err => Err(err.to_string())
-      }
-      match rp_res {
-        Ok(rp) if !rp.is_empty() => return (Some(rp), false)
-        Err(msg) => {
-          let low = ascii_lower(msg)
-          if low.contains("eloop") ||
-            low.contains("too many levels") ||
-            low.contains("loop") {
-            return (None, true)
-          }
-        }
-        _ => ()
-      }
-      // Tracked dangling symlink fallback via git object store
-      let (lc, lout) = run_git_ro(ws_real, ["ls-files", "-s", "--", rel_link])
-      if lc == 0 && !lout.is_empty() {
-        for line_v in lout.split("\n") {
-          let line = line_v.trim().to_owned()
-          if line.has_prefix("120000 ") {
-            let parts : Array[String] = []
-            for f in line.split(" ") {
-              let s = f.to_owned()
-              if !s.is_empty() {
-                parts.push(s)
-              }
-            }
-            if parts.length() >= 2 {
-              let (cc, cout) = run_git_ro(ws_real, ["cat-file", "-p", parts[1]])
-              if cc == 0 {
-                let dst = cout.trim_end(chars="\r\n").to_owned()
-                if !dst.is_empty() {
-                  return (Some(dst), false)
-                }
-              }
-            }
-          }
-        }
-      }
-      return (None, false)
+  let is_win = is_windows_drive_path(ws_real)
+  if is_win {
+    let (rp_opt, is_loop) = try_realpath_symlink(abs_link)
+    if is_loop {
+      return (None, true)
+    }
+    if rp_opt is Some(rp) {
+      return (Some(rp), false)
     }
   }
-  if res.exit_code == 0 {
+  let res_opt : Result[(Int, String), Unit] = try {
+    let res = @process.run(
+      "readlink",
+      ["--", abs_link],
+      inherit_env=true,
+      stdin=Empty,
+      stdout=Collect,
+      stderr=Collect,
+      no_console_window=true,
+    )
     let txt = res.stdout_text() catch { _ => "" }
-    let dst = txt.trim_end(chars="\r\n").to_owned()
-    if !dst.is_empty() {
-      return (Some(dst), false)
+    Ok((res.exit_code, txt))
+  } catch {
+    _ => Err(())
+  }
+  match res_opt {
+    Ok((0, txt)) => {
+      let raw_dst = txt.trim_end(chars="\r\n").to_owned()
+      if !raw_dst.is_empty() {
+        let dst = if is_win {
+          normalize_msys_drive_path(raw_dst)
+        } else {
+          raw_dst
+        }
+        return (Some(dst), false)
+      }
+    }
+    _ => ()
+  }
+  if !is_win {
+    let (rp_opt, is_loop) = try_realpath_symlink(abs_link)
+    if is_loop {
+      return (None, true)
+    }
+    if rp_opt is Some(rp) {
+      return (Some(rp), false)
     }
   }
-  (None, false)
+  match try_git_symlink_target(ws_real, rel_link) {
+    Some(dst) => (Some(dst), false)
+    None => (None, false)
+  }
 }
 
 ///|
@@ -2054,6 +4379,25 @@ async fn inject_targets_into_engine(
           }
         }
         None => ()
+      }
+    }
+    if !any_outside && op_kind != "read" && rt.contains("\\") {
+      let unesc_rel = collapse_rel_path(norm_slash(strip_posix_backslashes(rt)))
+      if !unesc_rel.is_empty() && unesc_rel != norm_p {
+        match
+          lookup_owning_pkg(
+            unesc_rel,
+            false,
+            active_pkg_by_dir,
+            snap.auto_clean_dirs,
+          ) {
+          Some(pkg) =>
+            if pkg != RootSentinelPkg {
+              add_fact_safe("FileInPkg", [Str(norm_p), Str(pkg)])
+              target_in_pkg = true
+            }
+          None => ()
+        }
       }
     }
 
@@ -2691,12 +5035,54 @@ async fn prepare_audit_diff_engine(
       let d_raw = dirname_posix(mf_rel)
       let rel_dir = if d_raw == "." { "" } else { d_raw }
       if can_use_head_git {
-        let (code, txt) = run_git_ro(
+        let (sz_code, sz_out) = run_git_ro(
           ws_real_norm,
-          ["show", "HEAD:\{mf_rel}"],
+          ["cat-file", "-s", "HEAD:\{mf_rel}"],
           git_dir=valid_git_dir,
         )
-        if code == 0 {
+        let head_size_opt : Int64? = if sz_code == 0 {
+          let parsed_sz : Int64? = try {
+            Some(parse_i64_strict(sz_out.trim().to_owned()))
+          } catch {
+            _ => None
+          }
+          parsed_sz
+        } else {
+          None
+        }
+        let mut head_oversized = false
+        let head_txt_opt : String? = match head_size_opt {
+          Some(sz) if sz >= 0L && sz <= MaxManifestBytes => {
+            let (code, raw_bytes) = run_git_ro_bytes(
+              ws_real_norm,
+              ["show", "HEAD:\{mf_rel}"],
+              git_dir=valid_git_dir,
+            )
+            if code == 0 && raw_bytes.length().to_int64() <= MaxManifestBytes {
+              let dec : String? = try {
+                Some(@utf8.decode(raw_bytes))
+              } catch {
+                _ => None
+              }
+              dec.map(strip_utf8_bom)
+            } else {
+              if code == 0 {
+                head_oversized = true
+              }
+              None
+            }
+          }
+          Some(sz) if sz > MaxManifestBytes => {
+            head_oversized = true
+            None
+          }
+          _ => None
+        }
+        if head_oversized {
+          let _ = staged.add_fact("UnverifiedManifestChange", [Str(mf_rel)]) catch {
+            _ => false
+          }
+        } else if head_txt_opt is Some(txt) {
           recovered_any_head = true
           if base == ".guard-policy.json" || base == ".guard-release.json" {
             match parse_guard_policy_strict(txt) {
