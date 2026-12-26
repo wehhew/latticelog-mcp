@@ -24,7 +24,7 @@ cp -R examples/antigravity-plugin/latticelog-guard ~/.gemini/config/plugins/latt
 
 ## 本地开发与热更新调试
 
-若需在本地调试未发布二进制，可将 `mcp_config.json` 指向本地编译产物绝对路径（并通过 `LATTICELOG_MCP_APP_HTML` 热覆盖前端页面，无需重编后端）：
+若需调试本地开发二进制，可将 `mcp_config.json` 指向本地编译产物绝对路径（并通过 `LATTICELOG_MCP_APP_HTML` 热覆盖前端页面，无需重编后端）：
 
 ```json
 {

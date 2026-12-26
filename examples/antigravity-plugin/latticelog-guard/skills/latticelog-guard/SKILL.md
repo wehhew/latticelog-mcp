@@ -14,7 +14,7 @@ Use the `latticelog-guard` MCP server whenever auditing dependencies (SBOM / lic
 - **交互式面板 / 侧栏与全页视图（Interactive console）**：调用 `open_guard_panel`（传入 `{}` 或 `{ "preset": "sbom_audit" | "rbac_audit" | "workspace_guard", "lang": "zh" }`；在中文对话中默认传入 `"lang": "zh"`）打开交互式 Verdict、因果证明树（Proof DAG）与 What-If 反事实模拟面板（右上角支持一键 `中文 / EN` 切换）。
 - **SBOM 供应链与协议审计（Dependency & SBOM audits）**：`load_policy(preset="sbom_audit")` → `ingest_json(json_data=<CycloneDX>)` → `check_action` → `explain_verdict` → `simulate_what_if`（在隔离分支上测试 `VexExempt` 豁免或协议替换，零污染父会话）。
 - **RBAC 权限审计（Access-control audits）**：`load_policy(preset="rbac_audit")` → `ingest_json` → `check_action` → `simulate_what_if`。
-- **仓库文件删改波及评估（Workspace safety checks）**：调用 `scan_workspace(workspace_dir=..., request=...)`，只读采集 `git` 与 `moon.mod` / `moon.pkg` 模块依赖图并评估波及半径。
+- **仓库文件删改波及与 L3 事后差异审计（Workspace safety checks & L3 post-audit）**：调用 `scan_workspace(workspace_dir=..., request=...)` 基于不可变清单快照只读采集 `git` 与 `moon.mod` / `moon.pkg` 模块依赖图并评估多跳软链与发布波及半径；命令执行后调用 `audit_diff`（L3 事后差异审计门禁，优先传入 OverlayFS `changed_paths`，本地开发工作区使用自动 git 模式时建议传入 `include_ignored: false` 以跳过 `_build/`、`node_modules/` 等缓存）。
 - **自定义 Datalog 策略（Custom `.dl` rules）**：调用 `load_policy(program="...")`；若规则编译失败（如语法错误或 `E006` 非单调性错误），直接展示带 `^~~~` 定位线的诊断信息与修复建议。
 
 ## 核心不变量 / Invariants
