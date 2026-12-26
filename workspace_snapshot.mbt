@@ -658,6 +658,8 @@ fn is_skipped_manifest_dir(name : String) -> Bool {
   name == "target" ||
   name == "node_modules" ||
   name == ".venv" ||
+  name == "venv" ||
+  name == "vendor" ||
   name == "__pycache__"
 }
 
