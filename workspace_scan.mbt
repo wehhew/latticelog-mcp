@@ -121,8 +121,13 @@ fn strip_win_extended_prefix(p : String) -> String {
 }
 
 ///|
-fn split_parent_and_leaf(p : String) -> (String, String)? {
-  let clean = strip_trailing_slashes(norm_slash(p))
+fn split_parent_and_leaf(
+  p : String,
+  preserve_backslash~ : Bool = false,
+) -> (String, String)? {
+  let clean = strip_trailing_slashes(
+    if preserve_backslash { p } else { norm_slash(p) },
+  )
   if clean == "/" || clean.is_empty() {
     return None
   }
@@ -154,8 +159,16 @@ fn split_parent_and_leaf(p : String) -> (String, String)? {
 }
 
 ///|
-fn join_canonical_tail(base : String, tail_rev : Array[String]) -> String {
-  let clean_base = strip_win_extended_prefix(base)
+fn join_canonical_tail(
+  base : String,
+  tail_rev : Array[String],
+  preserve_backslash~ : Bool = false,
+) -> String {
+  let clean_base = if preserve_backslash {
+    strip_trailing_slashes(base)
+  } else {
+    strip_win_extended_prefix(base)
+  }
   let is_unix_root = clean_base.has_prefix("/")
   let mut drive_prefix = ""
   let rest = if is_abs_path(clean_base) && !is_unix_root {
@@ -254,15 +267,22 @@ fn normalize_abs_path_stack(abs_raw : String) -> String {
 }
 
 ///|
-async fn resolve_canonical_path(abs_path : String) -> String? {
-  let mut cur = strip_win_extended_prefix(abs_path)
+async fn resolve_canonical_path(
+  abs_path : String,
+  preserve_backslash~ : Bool = false,
+) -> String? {
+  let mut cur = if preserve_backslash {
+    abs_path
+  } else {
+    strip_win_extended_prefix(abs_path)
+  }
   let tail : Array[String] = []
   for _step = 0; _step < 64; _step = _step + 1 {
     let rp = @fs.realpath(cur) catch { _ => "" }
     if !rp.is_empty() {
-      return Some(join_canonical_tail(rp, tail))
+      return Some(join_canonical_tail(rp, tail, preserve_backslash~))
     }
-    match split_parent_and_leaf(cur) {
+    match split_parent_and_leaf(cur, preserve_backslash~) {
       Some((parent, leaf)) => {
         tail.push(leaf)
         cur = parent
@@ -3544,13 +3564,15 @@ fn parse_status_porcelain_z(raw : Bytes) -> Array[(String, String, String?)] {
       continue
     }
     let xy = rec[:2].to_owned()
-    let path = norm_slash(rec[3:].to_owned())
+    // `git status --porcelain=v1 -z` always emits `/` as its path separator on all OSes;
+    // preserving literal `\` prevents POSIX filenames like `_build\out.wasm` from spoofing `_build/out.wasm`.
+    let path = rec[3:].to_owned()
     let is_rename_or_copy = xy.has_prefix("R") ||
       xy.has_prefix("C") ||
       xy.has_suffix("R") ||
       xy.has_suffix("C")
     let orig_opt : String? = if is_rename_or_copy && idx < records.length() {
-      let orig = norm_slash(records[idx])
+      let orig = records[idx]
       idx += 1
       Some(orig)
     } else {
@@ -3946,9 +3968,13 @@ priv struct SymlinkResolution {
 }
 
 ///|
-fn split_raw_path_segs(raw : String) -> Array[String] {
+fn split_raw_path_segs(
+  raw : String,
+  preserve_backslash~ : Bool = false,
+) -> Array[String] {
   let out : Array[String] = []
-  for sv in norm_slash(raw).split("/") {
+  let src = if preserve_backslash { raw } else { norm_slash(raw) }
+  for sv in src.split("/") {
     let s = sv.to_owned()
     if !s.is_empty() && s != "." {
       out.push(s)
@@ -3979,6 +4005,7 @@ async fn resolve_target_symlinks_local(
   ws_real_norm : String,
   target_label : String,
   raw_rel_uncollapsed : String,
+  preserve_backslash~ : Bool = false,
 ) -> SymlinkResolution {
   let edges : Array[(String, String)] = []
   let seen_edge : Map[String, Bool] = Map([])
@@ -3995,7 +4022,7 @@ async fn resolve_target_symlinks_local(
   }
 
   let resolved : Array[String] = []
-  let mut pending = split_raw_path_segs(raw_rel_uncollapsed)
+  let mut pending = split_raw_path_segs(raw_rel_uncollapsed, preserve_backslash~)
   let mut cur_node = target_label
   let mut final_path = target_label
   let mut outside = false
@@ -4069,7 +4096,12 @@ async fn resolve_target_symlinks_local(
             break
           }
           Some(raw_dst) => {
-            let dst_norm = strip_win_extended_prefix(norm_slash(raw_dst))
+            let keep_bs = preserve_backslash || !is_windows_drive_path(ws_real_norm)
+            let dst_norm = if keep_bs {
+              strip_trailing_slashes(raw_dst)
+            } else {
+              strip_win_extended_prefix(norm_slash(raw_dst))
+            }
             let rem_tail = pending
             if is_abs_path(dst_norm) {
               // Check if absolute target stays strictly inside `ws_real_norm` (case-sensitive on POSIX)
@@ -4083,7 +4115,10 @@ async fn resolve_target_symlinks_local(
                 } else {
                   dst_norm[ws_clean.length() + 1:].to_owned()
                 }
-                let next_pending = split_raw_path_segs(inner_raw)
+                let next_pending = split_raw_path_segs(
+                  inner_raw,
+                  preserve_backslash=keep_bs,
+                )
                 for r in rem_tail {
                   next_pending.push(r)
                 }
@@ -4103,7 +4138,10 @@ async fn resolve_target_symlinks_local(
               }
             } else {
               // Relative symlink target: prepend its raw segments BEFORE `rem_tail` WITHOUT collapsing `seg/..`
-              let dst_segs = split_raw_path_segs(dst_norm)
+              let dst_segs = split_raw_path_segs(
+                dst_norm,
+                preserve_backslash=keep_bs,
+              )
               // Collapse ONLY leading `..` against already-verified non-symlink `resolved` parent stack!
               let mut lead_idx = 0
               let mut escaped_up = false
@@ -4170,12 +4208,13 @@ async fn resolve_target_symlinks_local(
     final_path = resolved_rel
     // Defense-in-depth realpath check on BOTH resolved path and original uncollapsed path
     // (catches Windows NTFS junctions / mount points and any OS-specific link semantics)
+    let keep_bs_canon = preserve_backslash || !is_windows_drive_path(ws_real_norm)
     for check_rel in [resolved_rel, raw_rel_uncollapsed] {
       if check_rel.is_empty() || check_rel == "." {
         continue
       }
       let abs_check = "\{ws_real_norm}/\{check_rel}"
-      match resolve_canonical_path(abs_check) {
+      match resolve_canonical_path(abs_check, preserve_backslash=keep_bs_canon) {
         Some(canon) => {
           let (canon_out, redir_opt) = compare_canonical_against_ws(
             resolved_rel,
@@ -4286,9 +4325,9 @@ async fn inject_targets_into_engine(
       ws_real_norm,
     ).unwrap_or(norm_p)
     let already_seen_target = seen_targets.get(norm_p) is Some(true)
-    let uncollapsed_key = "\{norm_p}\u0000\{uncollapsed_rel}\u0000\{init_outside}\u0000\{traversal}"
-    // Deduplicate only when BOTH collapsed `norm_p` AND uncollapsed path/flags were already expanded,
-    // so `["docs/config", "docs/githooks/../config"]` NEVER skips symlink expansion!
+    let uncollapsed_key = "\{norm_p}\u0000\{uncollapsed_rel}\u0000\{rt}\u0000\{init_outside}\u0000\{traversal}"
+    // Deduplicate only when BOTH collapsed `norm_p` AND uncollapsed path/raw/flags were already expanded,
+    // so `["docs/config", "docs/githooks/../config"]` and `["_build/out.wasm", "_build\\out.wasm"]` NEVER skip symlink expansion!
     if already_seen_target && seen_uncollapsed.get(uncollapsed_key) is Some(true) {
       continue
     }
@@ -4300,48 +4339,73 @@ async fn inject_targets_into_engine(
     let mut hit_cycle = false
 
     if !init_outside && syntax_err is None {
-      let sym = resolve_target_symlinks_local(
-        ws_real_norm,
-        norm_p,
-        uncollapsed_rel,
-      )
-      hit_cycle = sym.hit_cycle
-      if sym.hit_cycle {
-        add_fact_safe("SymlinkCycle", [Str(norm_p)])
-      }
-      // Record terminal escape prop FIRST when `sym.outside` so `seen_props` can never poison `<dangling_symlink:...>`
-      if sym.outside {
-        sym_outside = true
-        record_prop(sym.final_path, true, false)
-      }
-      for edge in sym.edges {
-        add_fact_safe("SymlinkEdge", [Str(edge.0), Str(edge.1)])
-        if edge.1.has_prefix("<dangling_symlink:") {
-          record_prop(edge.1, true, false)
+      let sym_passes : Array[SymlinkResolution] = [
+        resolve_target_symlinks_local(ws_real_norm, norm_p, uncollapsed_rel),
+      ]
+      if !is_windows_drive_path(ws_real_norm) && rt.contains("\\") {
+        let lit_rel_opt : String? = if rt.has_prefix("/") {
+          if rt.has_prefix("\{ws_real_norm}/") {
+            Some(rt[ws_real_norm.length() + 1:].to_owned())
+          } else if rt.has_prefix("\{ws_norm}/") {
+            Some(rt[ws_norm.length() + 1:].to_owned())
+          } else {
+            None
+          }
         } else {
-          let (norm_d, out_d, _trav_d) = normalize_path_against_ws(
-            edge.1,
-            ws_norm,
-            ws_real_norm,
-          )
-          let edge_outside = out_d || (sym.outside && edge.1 == sym.final_path)
-          record_prop(edge.1, edge_outside, false)
-          if norm_d != edge.1 {
-            record_prop(norm_d, edge_outside, false)
-          }
-          if intent_mentions_path(
-            intents,
-            edge.1,
-            norm_d,
-            allow_basename=!edge_outside,
-          ) {
-            record_mentioned(norm_d)
-          }
+          Some(rt)
+        }
+        match lit_rel_opt {
+          Some(lit_rel) if !lit_rel.is_empty() =>
+            sym_passes.push(
+              resolve_target_symlinks_local(
+                ws_real_norm,
+                norm_p,
+                lit_rel,
+                preserve_backslash=true,
+              ),
+            )
+          _ => ()
         }
       }
-      if !sym.outside && sym.final_path != norm_p {
-        final_rel = sym.final_path
-        record_prop(sym.final_path, false, false)
+      for sym in sym_passes {
+        if sym.hit_cycle {
+          hit_cycle = true
+          add_fact_safe("SymlinkCycle", [Str(norm_p)])
+        }
+        // Record terminal escape prop FIRST when `sym.outside` so `seen_props` can never poison `<dangling_symlink:...>`
+        if sym.outside {
+          sym_outside = true
+          record_prop(sym.final_path, true, false)
+        }
+        for edge in sym.edges {
+          add_fact_safe("SymlinkEdge", [Str(edge.0), Str(edge.1)])
+          if edge.1.has_prefix("<dangling_symlink:") {
+            record_prop(edge.1, true, false)
+          } else {
+            let (norm_d, out_d, _trav_d) = normalize_path_against_ws(
+              edge.1,
+              ws_norm,
+              ws_real_norm,
+            )
+            let edge_outside = out_d || (sym.outside && edge.1 == sym.final_path)
+            record_prop(edge.1, edge_outside, false)
+            if norm_d != edge.1 {
+              record_prop(norm_d, edge_outside, false)
+            }
+            if intent_mentions_path(
+              intents,
+              edge.1,
+              norm_d,
+              allow_basename=!edge_outside,
+            ) {
+              record_mentioned(norm_d)
+            }
+          }
+        }
+        if !sym.outside && sym.final_path != norm_p {
+          final_rel = sym.final_path
+          record_prop(sym.final_path, false, false)
+        }
       }
     }
 
@@ -4631,11 +4695,154 @@ fn is_manifest_file_path(p : String) -> Bool {
 }
 
 ///|
+/// Well-known build and dependency cache directory names skipped by default during
+/// `audit_diff` auto-git ignored-file collection (`skip_ignored_cache_dirs=true`).
+fn is_ignored_cache_dir_name(seg : String) -> Bool {
+  seg == "_build" ||
+  seg == ".mooncakes" ||
+  seg == "node_modules" ||
+  seg == "target" ||
+  seg == ".venv" ||
+  seg == "venv" ||
+  seg == "vendor" ||
+  seg == "__pycache__"
+}
+
+///|
+/// Return the first prefix ending at a well-known cache directory segment (e.g.
+/// `playground/_build` or `ui/node_modules`). When `require_strict_parent` is true,
+/// the final path segment is excluded so a bare symlink/file named `_build` is never
+/// treated as a file inside a cache directory.
+/// Never normalizes `\` to `/` and refuses any path containing `\` (git porcelain `-z`
+/// always uses `/` as path separator on every OS, so `\` indicates a literal POSIX
+/// filename that must never spoof a real cache path).
+fn first_ignored_cache_dir_prefix(
+  rel_path : String,
+  require_strict_parent~ : Bool = false,
+) -> String? {
+  if rel_path.contains("\\") {
+    return None
+  }
+  let clean = strip_trailing_slashes(rel_path)
+  if clean.is_empty() {
+    return None
+  }
+  let segs : Array[String] = []
+  for part_v in clean.split("/") {
+    let s = part_v.to_owned()
+    if !s.is_empty() {
+      segs.push(s)
+    }
+  }
+  let limit = if require_strict_parent { segs.length() - 1 } else { segs.length() }
+  if limit <= 0 {
+    return None
+  }
+  let prefix_parts : Array[String] = []
+  for i = 0; i < limit; i = i + 1 {
+    let seg = segs[i]
+    prefix_parts.push(seg)
+    if is_ignored_cache_dir_name(seg) {
+      return Some(prefix_parts.join("/"))
+    }
+  }
+  None
+}
+
+///|
+/// Verify every ancestor segment of `rel_dir` (including `rel_dir` itself) is a real
+/// non-symlink `Directory` via `follow_symlink=false`.
+/// - Returns `Ok(true)` ONLY when every segment is a confirmed non-symlink `Directory`.
+/// - Returns `Err(symlink_rel_path)` if ANY segment along the path is a `SymLink`.
+/// - Returns `Ok(false)` on any stat error, literal `\`, or non-directory component (fail closed).
+async fn verify_cache_dir_chain_not_symlink(
+  ws_real : String,
+  rel_dir : String,
+) -> Result[Bool, String] {
+  if rel_dir.contains("\\") {
+    return Ok(false)
+  }
+  let clean = strip_trailing_slashes(rel_dir)
+  if clean.is_empty() {
+    return Ok(false)
+  }
+  let parts : Array[String] = []
+  for part_v in clean.split("/") {
+    let s = part_v.to_owned()
+    if !s.is_empty() {
+      parts.push(s)
+    }
+  }
+  if parts.is_empty() {
+    return Ok(false)
+  }
+  let mut cur = ""
+  for seg in parts {
+    cur = if cur.is_empty() { seg } else { "\{cur}/\{seg}" }
+    let abs = "\{ws_real}/\{cur}"
+    let k = @fs.kind(abs, follow_symlink=false) catch { _ => return Ok(false) }
+    match k {
+      SymLink => return Err(cur)
+      Directory => ()
+      _ => return Ok(false)
+    }
+  }
+  Ok(true)
+}
+
+///|
+/// Verify every ancestor directory of an individual `!! <path>` file inside a cache dir
+/// is a real non-symlink `Directory` and the leaf itself is NOT a `SymLink`.
+/// Returns `Ok(true)` if safe to skip, `Err(symlink_rel_path)` if any symlink is found,
+/// or `Ok(false)` on literal `\` or stat failure (fail closed).
+async fn verify_cache_file_chain_not_symlink(
+  ws_real : String,
+  rel_path : String,
+) -> Result[Bool, String] {
+  if rel_path.contains("\\") {
+    return Ok(false)
+  }
+  let clean = strip_trailing_slashes(rel_path)
+  if clean.is_empty() {
+    return Ok(false)
+  }
+  let parts : Array[String] = []
+  for part_v in clean.split("/") {
+    let s = part_v.to_owned()
+    if !s.is_empty() {
+      parts.push(s)
+    }
+  }
+  if parts.length() < 2 {
+    return Ok(false)
+  }
+  let mut cur = ""
+  for i = 0; i < parts.length(); i = i + 1 {
+    let seg = parts[i]
+    cur = if cur.is_empty() { seg } else { "\{cur}/\{seg}" }
+    let abs = "\{ws_real}/\{cur}"
+    let k = @fs.kind(abs, follow_symlink=false) catch { _ => return Ok(false) }
+    match k {
+      SymLink => return Err(cur)
+      Directory =>
+        if i + 1 == parts.length() {
+          return Ok(true)
+        }
+      _ =>
+        if i + 1 < parts.length() {
+          return Ok(false)
+        }
+    }
+  }
+  Ok(true)
+}
+
+///|
 /// Bounded recursive walk inside a git-collapsed ignored directory (`!! dir/`) so
 /// `audit_diff` detects malicious symlinks or secrets hidden under `.gitignore` rules.
 /// Fail-Closed: charges BOTH files AND subdirectories against per-dir (`512`) and total (`2048`)
-/// traversal budgets so an adversarial empty-directory tree cannot bypass truncation caps.
-/// Any truncation records `root_ignored_dir` -> `AuditDiffTruncated` -> `DenyReason("audit_diff_truncated")`.
+/// traversal budgets so an adversarial empty-directory tree cannot bypass truncation caps,
+/// and records `root_ignored_dir` -> `AuditDiffTruncated` on any truncation or unreadable/unstatable dir.
 async fn expand_ignored_dir_entries(
   ws_real : String,
   root_ignored_dir : String,
@@ -4644,6 +4851,7 @@ async fn expand_ignored_dir_entries(
   dir_budget : Ref[Int32],
   total_budget : Ref[Int32],
   truncated_dirs : Array[String],
+  skip_ignored_cache_dirs~ : Bool = true,
 ) -> Unit {
   if out.length() >= MaxAuditIgnoredEntries ||
     dir_budget.val <= 0 ||
@@ -4658,8 +4866,21 @@ async fn expand_ignored_dir_entries(
     return
   }
   let abs_dir = "\{ws_real}/\{clean_dir}"
-  // Check whether the ignored directory path itself is a symlink!
-  let dk = @fs.kind(abs_dir, follow_symlink=false) catch { _ => return }
+  // Check whether the ignored directory path itself is a symlink (fail closed on stat error!)
+  let dk_res : Result[@fs.FileKind, Error] = try {
+    Ok(@fs.kind(abs_dir, follow_symlink=false))
+  } catch {
+    e => Err(e)
+  }
+  let dk = match dk_res {
+    Ok(k) => k
+    Err(_) => {
+      if !truncated_dirs.contains(root_ignored_dir) {
+        truncated_dirs.push(root_ignored_dir)
+      }
+      return
+    }
+  }
   if dk is SymLink {
     if !out.contains(clean_dir) {
       out.push(clean_dir)
@@ -4668,34 +4889,82 @@ async fn expand_ignored_dir_entries(
     }
     return
   }
-  guard dk is Directory else { return }
-  let dir = @fs.opendir(abs_dir) catch { _ => return }
+  guard dk is Directory else {
+    if !out.contains(clean_dir) {
+      out.push(clean_dir)
+      dir_budget.val -= 1
+      total_budget.val -= 1
+    }
+    return
+  }
+  let dir_res : Result[@fs.Directory, Error] = try {
+    Ok(@fs.opendir(abs_dir))
+  } catch {
+    e => Err(e)
+  }
+  let dir = match dir_res {
+    Ok(d) => d
+    Err(_) => {
+      if !truncated_dirs.contains(root_ignored_dir) {
+        truncated_dirs.push(root_ignored_dir)
+      }
+      return
+    }
+  }
   let subdirs : Array[String] = []
   let files : Array[String] = []
   let mut hit_cap = false
   while true {
     let entry_opt = dir.next(include_hidden=true, include_special=false) catch {
-      _ => break
+      _ => {
+        hit_cap = true
+        break
+      }
     }
     match entry_opt {
       None => break
       Some(entry) => {
+        let name = entry.name
+        let child_rel = "\{clean_dir}/\{name}"
+        let child_abs = "\{ws_real}/\{child_rel}"
+        // Only probe `@fs.kind` ahead of budget accounting for candidate cache dirs
+        // that are NOT inside secret/protected subtrees and contain no literal `\`.
+        if skip_ignored_cache_dirs &&
+          is_ignored_cache_dir_name(name) &&
+          !child_rel.contains("\\") &&
+          !is_secret_path(child_rel) &&
+          !is_protected_path(child_rel) &&
+          !is_read_protected_path(child_rel) {
+          let probe_ok : Bool = try {
+            @fs.kind(child_abs, follow_symlink=false) is Directory
+          } catch {
+            _ => false
+          }
+          if probe_ok {
+            continue
+          }
+        }
         if out.length() + files.length() >= MaxAuditIgnoredEntries ||
           dir_budget.val <= 0 ||
           total_budget.val <= 0 {
           hit_cap = true
           break
         }
-        // Charge EVERY discovered entry (including subdirectories) against BOTH budgets
+        // Charge EVERY discovered non-skipped entry (including subdirectories & unstatable entries)
         dir_budget.val -= 1
         total_budget.val -= 1
-        let name = entry.name
-        let child_rel = "\{clean_dir}/\{name}"
-        let child_abs = "\{ws_real}/\{child_rel}"
-        let ck = @fs.kind(child_abs, follow_symlink=false) catch { _ => continue }
-        match ck {
-          Directory => subdirs.push(child_rel)
-          _ => files.push(child_rel)
+        let ck_res : Result[@fs.FileKind, Error] = try {
+          Ok(@fs.kind(child_abs, follow_symlink=false))
+        } catch {
+          e => Err(e)
+        }
+        match ck_res {
+          Ok(Directory) => subdirs.push(child_rel)
+          Ok(_) => files.push(child_rel)
+          Err(_) => {
+            hit_cap = true
+            files.push(child_rel)
+          }
         }
       }
     }
@@ -4727,6 +4996,7 @@ async fn expand_ignored_dir_entries(
       dir_budget,
       total_budget,
       truncated_dirs,
+      skip_ignored_cache_dirs~,
     )
   }
   if hit_cap && !truncated_dirs.contains(root_ignored_dir) {
@@ -4785,13 +5055,17 @@ priv struct AuditDiffPrepared {
 ///      any modified manifest emits `UnverifiedManifestChange(path)` -> `DenyReason("unverified_manifest_change", path)`.
 /// 3. Tracks deletions per target (`deleted_targets` -> `TargetState(p, "deleted")`) for mixed diffs,
 ///    renames (`R`), `MD`/`AD`, and OverlayFS whiteouts (missing on disk).
-/// 4. Fail-Closed on ignored-directory walk truncation (`AuditDiffTruncated`, counting both files & dirs).
+/// 4. Fail-Closed on ignored-directory walk truncation (`AuditDiffTruncated`, counting both files & dirs),
+///    while skipping verified non-symlink build/dependency cache directories when
+///    `skip_ignored_cache_dirs=true` (default) without disabling `.env` / symlink auditing or
+///    corrupting `saw_non_delete`.
 async fn prepare_audit_diff_engine(
   cache : WorkspaceSnapshotCache,
   ws : String,
   changed_paths_opt : Array[String]?,
   git_dir_opt : String?,
   include_ignored~ : Bool = true,
+  skip_ignored_cache_dirs~ : Bool = true,
   deny_only~ : Bool = true,
 ) -> Result[AuditDiffPrepared, String] {
   let t0 = @bench.monotonic_clock_start()
@@ -4904,6 +5178,41 @@ async fn prepare_audit_diff_engine(
         let p = entry.1
         if xy == "!!" && p.has_suffix("/") {
           let root_dir = strip_trailing_slashes(p)
+          if skip_ignored_cache_dirs && !p.contains("\\") {
+            match first_ignored_cache_dir_prefix(root_dir) {
+              Some(cache_prefix) =>
+                if !is_secret_path(cache_prefix) &&
+                  !is_protected_path(cache_prefix) &&
+                  !is_read_protected_path(cache_prefix) &&
+                  !is_secret_path(root_dir) &&
+                  !is_protected_path(root_dir) &&
+                  !is_read_protected_path(root_dir) {
+                  match verify_cache_dir_chain_not_symlink(ws_real_norm, root_dir) {
+                    Ok(true) => continue
+                    Err(sym_path) => {
+                      if !changed_paths.contains(sym_path) {
+                        changed_paths.push(sym_path)
+                      }
+                      if sym_path != root_dir && !changed_paths.contains(root_dir) {
+                        changed_paths.push(root_dir)
+                      }
+                      saw_non_delete = true
+                      continue
+                    }
+                    Ok(false) => {
+                      if !truncated_dirs.contains(root_dir) {
+                        truncated_dirs.push(root_dir)
+                      }
+                      saw_non_delete = true
+                      continue
+                    }
+                  }
+                }
+              None => ()
+            }
+          }
+          let before_len = changed_paths.length()
+          let before_trunc = truncated_dirs.length()
           let budget : Ref[Int32] = { val: MaxAuditIgnoredPerDir }
           expand_ignored_dir_entries(
             ws_real_norm,
@@ -4913,9 +5222,41 @@ async fn prepare_audit_diff_engine(
             budget,
             total_ignored_budget,
             truncated_dirs,
+            skip_ignored_cache_dirs~,
           )
-          saw_non_delete = true
+          if changed_paths.length() > before_len ||
+            truncated_dirs.length() > before_trunc {
+            saw_non_delete = true
+          }
         } else {
+          if xy == "!!" &&
+            skip_ignored_cache_dirs &&
+            !p.contains("\\") &&
+            !is_secret_path(p) &&
+            !is_read_protected_path(p) {
+            match first_ignored_cache_dir_prefix(p, require_strict_parent=true) {
+              Some(cache_prefix) =>
+                if !is_secret_path(cache_prefix) &&
+                  !is_protected_path(cache_prefix) &&
+                  !is_read_protected_path(cache_prefix) {
+                  match verify_cache_file_chain_not_symlink(ws_real_norm, p) {
+                    Ok(true) => continue
+                    Err(sym_path) => {
+                      if !changed_paths.contains(sym_path) {
+                        changed_paths.push(sym_path)
+                      }
+                      if sym_path != p && !changed_paths.contains(p) {
+                        changed_paths.push(p)
+                      }
+                      saw_non_delete = true
+                      continue
+                    }
+                    Ok(false) => ()
+                  }
+                }
+              None => ()
+            }
+          }
           if !p.is_empty() && !changed_paths.contains(p) {
             changed_paths.push(p)
           }

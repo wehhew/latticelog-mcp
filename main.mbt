@@ -225,7 +225,29 @@ async fn handle_audit_diff_call(
         mcp_tool_err("audit_diff 'git_dir' must be a string", is_modern),
       )
   }
-  let include_ignored = j_get_bool(args, "include_ignored").unwrap_or(true)
+  let include_ignored = match args.get("include_ignored") {
+    None | Some(Null) => true
+    Some(True) => true
+    Some(False) => false
+    Some(_) =>
+      return jsonrpc_result(
+        id,
+        mcp_tool_err("audit_diff 'include_ignored' must be a boolean", is_modern),
+      )
+  }
+  let skip_ignored_cache_dirs = match args.get("skip_ignored_cache_dirs") {
+    None | Some(Null) => true
+    Some(True) => true
+    Some(False) => false
+    Some(_) =>
+      return jsonrpc_result(
+        id,
+        mcp_tool_err(
+          "audit_diff 'skip_ignored_cache_dirs' must be a boolean",
+          is_modern,
+        ),
+      )
+  }
   let deny_only = j_get_bool(args, "deny_only").unwrap_or(true)
   let assurance_level = assurance_level_for_context(
     j_get_str(args, "enforcement_context"),
@@ -240,6 +262,7 @@ async fn handle_audit_diff_call(
       changed_paths_opt,
       git_dir_opt,
       include_ignored~,
+      skip_ignored_cache_dirs~,
       deny_only~,
     ) {
     Ok(p) => p

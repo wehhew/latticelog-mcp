@@ -459,7 +459,8 @@ fn build_tools_list() -> Json {
                 ]),
               ),
               ("git_dir", j_obj([("type", j_str("string")), ("description", j_str("Optional trusted --git-dir override when collecting diffs via git."))])),
-              ("include_ignored", j_obj([("type", j_str("boolean")), ("description", j_str("Include .gitignore-matched paths via --ignored=matching when collecting diffs via git (default: true)."))])),
+              ("include_ignored", j_obj([("type", j_str("boolean")), ("description", j_str("Include .gitignore-matched paths via --ignored=matching when collecting diffs via git (default: true so ignored .env secrets and symlinks outside skipped cache directories are audited)."))])),
+              ("skip_ignored_cache_dirs", j_obj([("type", j_str("boolean")), ("description", j_str("Skip verified non-symlink build/dependency cache directories (_build, .mooncakes, node_modules, target, .venv, venv, vendor, __pycache__) at any depth when collecting ignored git paths (default: true). Symlink-replaced cache dirs are always audited; pass false (or explicit OverlayFS changed_paths) for exhaustive auditing inside cache directories."))])),
               ("deny_only", j_obj([("type", j_str("boolean")), ("description", j_str("Evaluate in deny_only mode (default: true)."))])),
               (
                 "enforcement_context",

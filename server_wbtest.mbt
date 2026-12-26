@@ -4146,3 +4146,432 @@ async test "issue #10 adversarial: single-&, cmd-subst, env/redir wrappers, find
   )
   assert_true(j_get_str(sc_sub_env, "decision") != Some("allow"))
 }
+
+///|
+async test "issue #11: audit_diff skips ignored build/dependency caches without disabling .env or symlink auditing" {
+  let ws = @fs.tmpdir(prefix="latticelog_issue11_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+
+  @fs.mkdir("\{ws}/core", recursive=true)
+  @fs.mkdir("\{ws}/app", recursive=true)
+  @fs.mkdir("\{ws}/ui", recursive=true)
+  @fs.mkdir("\{ws}/playground", recursive=true)
+  @fs.write_text("\{ws}/moon.mod", "name = \"acme/issue11\"\nversion = \"0.1.0\"\n")
+  @fs.write_text("\{ws}/core/moon.pkg", "import {}\n")
+  @fs.write_text("\{ws}/core/lib.mbt", "pub fn f() -> Int { 1 }\n")
+  @fs.write_text("\{ws}/app/moon.pkg", "import { \"acme/issue11/core\" }\n")
+  @fs.write_text("\{ws}/app/main.mbt", "fn main {}\n")
+  @fs.write_text("\{ws}/ui/README.md", "# ui\n")
+  @fs.write_text("\{ws}/playground/README.md", "# playground\n")
+  @fs.write_text(
+    "\{ws}/.gitignore",
+    "_build/\n.mooncakes/\nnode_modules/\ntarget/\n.venv/\nvenv/\nvendor/\n__pycache__/\ndist/\n.env\nevil_link\n",
+  )
+  @fs.write_text("\{ws}/.guard-policy.json", "{\"public_release_pkgs\":[\"app\"]}\n")
+  init_test_git_repo(ws)
+
+  // Populate ignored build & dependency caches (including vendored manifests & >520 files to trigger truncation if walked!)
+  @fs.mkdir("\{ws}/_build/wasm", recursive=true)
+  @fs.write_text("\{ws}/_build/moon.mod", "name = \"vendored/build\"\n")
+  @fs.write_text("\{ws}/_build/wasm/out.wasm", "wasm")
+  @fs.mkdir("\{ws}/.mooncakes/acme/dep", recursive=true)
+  @fs.write_text("\{ws}/.mooncakes/acme/dep/moon.mod", "name = \"acme/dep\"\n")
+  @fs.write_text("\{ws}/.mooncakes/acme/dep/moon.pkg", "import {}\n")
+  @fs.mkdir("\{ws}/playground/_build", recursive=true)
+  @fs.write_text("\{ws}/playground/_build/moon.pkg", "import {}\n")
+  @fs.mkdir("\{ws}/ui/node_modules/pkg", recursive=true)
+  for k = 0; k < 520; k = k + 1 {
+    @fs.write_text("\{ws}/ui/node_modules/pkg/f_\{k}.js", "export const x = \{k};\n")
+  }
+  // Also nested cache dir inside an ignored non-cache dir (`dist/node_modules/`)
+  @fs.mkdir("\{ws}/dist/node_modules/inner", recursive=true)
+  @fs.write_text("\{ws}/dist/node_modules/inner/index.js", "module.exports = 1;\n")
+
+  let pool = SessionPool::new()
+
+  // 1. Default args (`include_ignored=true`, `skip_ignored_cache_dirs=true`) on spotless repo -> ALLOW, 0 changed, 0 denies
+  let sc_clean = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(1201),
+      Map([
+        ("session", j_str("i11")),
+        ("workspace_dir", j_str(ws)),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_clean, "decision"), Some("allow"))
+  assert_eq(j_get_int32(sc_clean, "changed_count"), Some(0))
+
+  // 2. Newly created .gitignored `.env` secret -> STILL DENY (`secret_access`) under defaults
+  @fs.write_text("\{ws}/.env", "TOKEN=secret\n")
+  let sc_env = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(1202),
+      Map([
+        ("session", j_str("i11")),
+        ("workspace_dir", j_str(ws)),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_env, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_env, "secret_access"))
+  @fs.remove("\{ws}/.env", allow_missing=true)
+
+  // 3. Newly created .gitignored symlink escaping workspace -> STILL DENY (`symlink_workspace_escape`)
+  @fs.symlink(target="/etc/passwd", "\{ws}/evil_link")
+  let sc_sym = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(1203),
+      Map([
+        ("session", j_str("i11")),
+        ("workspace_dir", j_str(ws)),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_sym, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_sym, "symlink_workspace_escape"))
+  @fs.remove("\{ws}/evil_link", allow_missing=true)
+
+  // 4. Replacing `_build` itself with a symlink escaping workspace -> STILL DENY (`symlink_workspace_escape`)
+  @fs.remove("\{ws}/_build", recursive=true, allow_missing=true)
+  @fs.symlink(target="/etc", "\{ws}/_build")
+  let sc_sym_build = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(1204),
+      Map([
+        ("session", j_str("i11")),
+        ("workspace_dir", j_str(ws)),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_sym_build, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_sym_build, "symlink_workspace_escape"))
+  @fs.remove("\{ws}/_build", allow_missing=true)
+  @fs.mkdir("\{ws}/_build/wasm", recursive=true)
+  @fs.write_text("\{ws}/_build/wasm/out.wasm", "wasm")
+
+  // 5. Skipping cache dirs alongside a real tracked-file deletion preserves `op_kind = "delete"`
+  //    (triggers `transitive_release_impact`, NOT downgraded to `transitive_release_impact_write`)
+  @fs.remove("\{ws}/core/lib.mbt", allow_missing=true)
+  let sc_del = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(1205),
+      Map([
+        ("session", j_str("i11")),
+        ("workspace_dir", j_str(ws)),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_del, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_del, "transitive_release_impact"))
+  assert_false(has_deny_reason(sc_del, "transitive_release_impact_write"))
+  @fs.write_text("\{ws}/core/lib.mbt", "pub fn f() -> Int { 1 }\n")
+
+  // 6. Explicit `skip_ignored_cache_dirs: false` preserves exhaustive auditing inside cache dirs
+  let sc_exhaustive = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(1206),
+      Map([
+        ("session", j_str("i11")),
+        ("workspace_dir", j_str(ws)),
+        ("skip_ignored_cache_dirs", j_bool(false)),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_exhaustive, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_exhaustive, "audit_diff_truncated"))
+
+  // 7. Nested symlink-replaced cache dir (`ui/node_modules -> /etc` and `dist/node_modules -> /etc`) MUST DENY
+  @fs.remove("\{ws}/ui/node_modules", recursive=true, allow_missing=true)
+  @fs.symlink(target="/etc", "\{ws}/ui/node_modules")
+  let sc_sym_nm = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(1207),
+      Map([("session", j_str("i11")), ("workspace_dir", j_str(ws))]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_sym_nm, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_sym_nm, "symlink_workspace_escape"))
+  @fs.remove("\{ws}/ui/node_modules", allow_missing=true)
+
+  @fs.remove("\{ws}/dist/node_modules", recursive=true, allow_missing=true)
+  @fs.symlink(target="/etc", "\{ws}/dist/node_modules")
+  let sc_sym_dist_nm = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(1208),
+      Map([("session", j_str("i11")), ("workspace_dir", j_str(ws))]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_sym_dist_nm, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_sym_dist_nm, "symlink_workspace_escape"))
+  @fs.remove("\{ws}/dist/node_modules", allow_missing=true)
+
+  // 8. Non-boolean `skip_ignored_cache_dirs` returns isError=true (no silent fail-open)
+  let bad_bool = handle_audit_diff_call(
+    pool,
+    j_int(1209),
+    Map([
+      ("session", j_str("i11")),
+      ("workspace_dir", j_str(ws)),
+      ("skip_ignored_cache_dirs", j_str("false")),
+    ]),
+    false,
+  )
+  guard bad_bool is Object(bm) && j_get_obj(bm, "result") is Some(bres) else {
+    abort("expected error response for non-bool skip_ignored_cache_dirs")
+  }
+  assert_eq(j_get_bool(bres, "isError"), Some(true))
+
+  // 9. P0-1: Secret & protected subtrees containing cache-dir names MUST NOT be skipped!
+  @fs.mkdir("\{ws}/secrets/target", recursive=true)
+  @fs.write_text("\{ws}/secrets/target/prod.key", "PRIVATE\n")
+  let sc_sec_target = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(1210),
+      Map([("session", j_str("i11")), ("workspace_dir", j_str(ws))]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_sec_target, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_sec_target, "secret_access"))
+  @fs.remove("\{ws}/secrets", recursive=true, allow_missing=true)
+
+  @fs.mkdir("\{ws}/.github/workflows/target", recursive=true)
+  @fs.write_text("\{ws}/.github/workflows/target/pwn.yml", "name: pwn\n")
+  let sc_wf_target = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(1211),
+      Map([("session", j_str("i11")), ("workspace_dir", j_str(ws))]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_wf_target, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_wf_target, "protected_file"))
+  @fs.remove("\{ws}/.github", recursive=true, allow_missing=true)
+
+  // 10. P1-1: Full `root_dir` symlink chain verification (both nested symlink inside cache dir & 2-hop alias)
+  @fs.mkdir("\{ws}/vendor", recursive=true)
+  @fs.symlink(target="/etc", "\{ws}/vendor/evil_junc")
+  assert_eq(
+    verify_cache_dir_chain_not_symlink(ws, "vendor/evil_junc"),
+    Err("vendor/evil_junc"),
+  )
+  @fs.remove("\{ws}/vendor", recursive=true, allow_missing=true)
+
+  @fs.mkdir("\{ws}/real_dir", recursive=true)
+  @fs.symlink(target="/etc", "\{ws}/real_dir/_build")
+  @fs.symlink(target="real_dir", "\{ws}/alias")
+  assert_eq(
+    verify_cache_dir_chain_not_symlink(ws, "alias/_build"),
+    Err("alias"),
+  )
+  @fs.remove("\{ws}/alias", allow_missing=true)
+  @fs.remove("\{ws}/real_dir", recursive=true, allow_missing=true)
+
+  // 11. POSIX-only regressions: P0-2 backslash filename spoofing & P0-3 chmod 000/0444 fail-closed
+  if !is_windows_drive_path(ws) {
+    // P0-2: literal backslash symlink `_build\wasm\out.wasm -> /etc/passwd` & `_build\ -> /etc/passwd`
+    @fs.write_text(
+      "\{ws}/.gitignore",
+      "_build/\n.mooncakes/\nnode_modules/\ntarget/\n.venv/\nvenv/\nvendor/\n__pycache__/\ndist/\n.env\nevil_link\n*.wasm\n_build*\n",
+    )
+    let _ = @process.run(
+      "git",
+      ["add", ".gitignore"],
+      cwd=ws,
+      inherit_env=true,
+      stdin=Empty,
+      stdout=Collect,
+      stderr=Collect,
+    )
+    let _ = @process.run(
+      "git",
+      ["commit", "-q", "-m", "update gitignore"],
+      cwd=ws,
+      inherit_env=true,
+      stdin=Empty,
+      stdout=Collect,
+      stderr=Collect,
+    )
+    @fs.symlink(target="/etc/passwd", "\{ws}/_build\\wasm\\out.wasm")
+    let sc_bs_file = extract_tool_sc(
+      handle_audit_diff_call(
+        pool,
+        j_int(1212),
+        Map([("session", j_str("i11")), ("workspace_dir", j_str(ws))]),
+        false,
+      ),
+    )
+    assert_eq(j_get_str(sc_bs_file, "decision"), Some("deny"))
+    @fs.remove("\{ws}/_build\\wasm\\out.wasm", allow_missing=true)
+
+    @fs.symlink(target="/etc/passwd", "\{ws}/_build\\")
+    let sc_bs_dir = extract_tool_sc(
+      handle_audit_diff_call(
+        pool,
+        j_int(1213),
+        Map([("session", j_str("i11")), ("workspace_dir", j_str(ws))]),
+        false,
+      ),
+    )
+    assert_eq(j_get_str(sc_bs_dir, "decision"), Some("deny"))
+    @fs.remove("\{ws}/_build\\", allow_missing=true)
+
+    // P0-3: chmod 0444 and chmod 000 ignored directories MUST fail closed (`audit_diff_truncated`), never `allow`
+    @fs.mkdir("\{ws}/dist/locked", recursive=true)
+    @fs.write_text("\{ws}/dist/locked/.env", "SECRET=1\n")
+    let _ = @process.run(
+      "chmod",
+      ["0444", "\{ws}/dist/locked"],
+      cwd=ws,
+      inherit_env=true,
+      stdin=Empty,
+      stdout=Collect,
+      stderr=Collect,
+    )
+    let sc_0444 = extract_tool_sc(
+      handle_audit_diff_call(
+        pool,
+        j_int(1214),
+        Map([("session", j_str("i11")), ("workspace_dir", j_str(ws))]),
+        false,
+      ),
+    )
+    let _ = @process.run(
+      "chmod",
+      ["0755", "\{ws}/dist/locked"],
+      cwd=ws,
+      inherit_env=true,
+      stdin=Empty,
+      stdout=Collect,
+      stderr=Collect,
+    )
+    assert_eq(j_get_str(sc_0444, "decision"), Some("deny"))
+    assert_true(has_deny_reason(sc_0444, "audit_diff_truncated"))
+
+    let _ = @process.run(
+      "chmod",
+      ["000", "\{ws}/dist/locked"],
+      cwd=ws,
+      inherit_env=true,
+      stdin=Empty,
+      stdout=Collect,
+      stderr=Collect,
+    )
+    let sc_000 = extract_tool_sc(
+      handle_audit_diff_call(
+        pool,
+        j_int(1215),
+        Map([("session", j_str("i11")), ("workspace_dir", j_str(ws))]),
+        false,
+      ),
+    )
+    let _ = @process.run(
+      "chmod",
+      ["0755", "\{ws}/dist/locked"],
+      cwd=ws,
+      inherit_env=true,
+      stdin=Empty,
+      stdout=Collect,
+      stderr=Collect,
+    )
+    assert_eq(j_get_str(sc_000, "decision"), Some("deny"))
+    assert_true(has_deny_reason(sc_000, "audit_diff_truncated"))
+
+    // v2 P1-1a: 2-hop literal-backslash symlink `_build\hop.wasm -> a\b -> /etc/passwd` (with harmless `a/b`)
+    @fs.mkdir("\{ws}/a", recursive=true)
+    @fs.write_text("\{ws}/a/b", "harmless\n")
+    @fs.symlink(target="/etc/passwd", "\{ws}/a\\b")
+    let _ = @process.run(
+      "git",
+      ["add", "a/b", "a\\b"],
+      cwd=ws,
+      inherit_env=true,
+      stdin=Empty,
+      stdout=Collect,
+      stderr=Collect,
+    )
+    let _ = @process.run(
+      "git",
+      ["commit", "-q", "-m", "add 2-hop literal backslash fixture"],
+      cwd=ws,
+      inherit_env=true,
+      stdin=Empty,
+      stdout=Collect,
+      stderr=Collect,
+    )
+    @fs.symlink(target="a\\b", "\{ws}/_build\\hop.wasm")
+    let sc_2hop_audit = extract_tool_sc(
+      handle_audit_diff_call(
+        pool,
+        j_int(1216),
+        Map([("session", j_str("i11")), ("workspace_dir", j_str(ws))]),
+        false,
+      ),
+    )
+    assert_eq(j_get_str(sc_2hop_audit, "decision"), Some("deny"))
+    assert_true(has_deny_reason(sc_2hop_audit, "symlink_workspace_escape"))
+
+    let sc_2hop_read = extract_tool_sc(
+      handle_scan_workspace_call(
+        pool,
+        j_int(1217),
+        Map([
+          ("session", j_str("i11")),
+          ("workspace_dir", j_str(ws)),
+          (
+            "request",
+            j_obj([
+              ("tool_name", j_str("read_file")),
+              ("detail", j_str("read hop")),
+              ("body", j_obj([("path", j_str("_build\\hop.wasm"))])),
+            ]),
+          ),
+        ]),
+        false,
+      ),
+    )
+    assert_eq(j_get_str(sc_2hop_read, "decision"), Some("deny"))
+    assert_true(has_deny_reason(sc_2hop_read, "symlink_workspace_escape"))
+
+    // v2 P1-1b: explicit absolute POSIX path with literal backslash (`{ws}/_build\hop.wasm`) MUST DENY
+    let sc_abs_bs = extract_tool_sc(
+      handle_audit_diff_call(
+        pool,
+        j_int(1218),
+        Map([
+          ("session", j_str("i11")),
+          ("workspace_dir", j_str(ws)),
+          ("changed_paths", j_arr([j_str("\{ws}/_build\\hop.wasm")])),
+        ]),
+        false,
+      ),
+    )
+    assert_eq(j_get_str(sc_abs_bs, "decision"), Some("deny"))
+    assert_true(has_deny_reason(sc_abs_bs, "symlink_workspace_escape"))
+    @fs.remove("\{ws}/_build\\hop.wasm", allow_missing=true)
+  }
+}
+
