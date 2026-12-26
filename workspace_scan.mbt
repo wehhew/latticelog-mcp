@@ -541,7 +541,7 @@ fn normalize_path_against_ws(
 fn is_secret_path(p : String) -> Bool {
   let low = ascii_lower(strip_trailing_slashes(norm_slash(p)))
   let base = basename_posix(low)
-  if base == ".env" || base.has_prefix(".env.") {
+  if base == ".env" || base.has_prefix(".env.") || base == ".npmrc" {
     return true
   }
   if base == "id_rsa" || base == "id_rsa.pub" || base == "id_ed25519" {
@@ -557,17 +557,23 @@ fn is_secret_path(p : String) -> Bool {
 }
 
 ///|
+fn is_read_protected_path(p : String) -> Bool {
+  let low = ascii_lower(strip_trailing_slashes(norm_slash(p)))
+  low == ".git" ||
+  low.has_prefix(".git/") ||
+  low.contains("/.git/") ||
+  low.has_suffix("/.git")
+}
+
+///|
 fn is_protected_path(p : String) -> Bool {
   let low = ascii_lower(strip_trailing_slashes(norm_slash(p)))
   let base = basename_posix(low)
+  is_read_protected_path(p) ||
   base == "moon.mod" ||
   base == "moon.mod.json" ||
   base == ".guard-policy.json" ||
   base == ".guard-release.json" ||
-  low == ".git" ||
-  low.has_prefix(".git/") ||
-  low.contains("/.git/") ||
-  low.has_suffix("/.git") ||
   low == ".github/workflows" ||
   low.has_prefix(".github/workflows/") ||
   low.contains("/.github/workflows/") ||
@@ -912,9 +918,16 @@ fn extract_detail_fallback_targets(detail : String) -> Array[String] {
     }
   }
   for tok in tokens {
-    let looks_path = tok.has_prefix("../") ||
+    let tok_no_trail = tok.trim_end(chars=". ").to_owned()
+    let looks_path = tok == ".." ||
+      tok.has_prefix("../") ||
       tok.has_prefix("./") ||
       tok.has_prefix(".env") ||
+      is_secret_path(tok) ||
+      is_protected_path(tok) ||
+      is_high_risk_win83_segment(tok) ||
+      (!tok_no_trail.is_empty() &&
+        (is_secret_path(tok_no_trail) || is_protected_path(tok_no_trail))) ||
       tok.contains("/") ||
       tok.contains("\\") ||
       tok.contains(":") ||
@@ -1892,6 +1905,7 @@ async fn inject_targets_into_engine(
 ) -> Result[Int32, String] {
   let mut added_count : Int32 = 0
   let seen_targets : Map[String, Bool] = Map([])
+  let seen_uncollapsed : Map[String, Bool] = Map([])
   let seen_props : Map[String, Bool] = Map([])
   let seen_mentioned : Map[String, Bool] = Map([])
   let is_destructive = op_kind == "delete" || op_kind == "write"
@@ -1903,10 +1917,11 @@ async fn inject_targets_into_engine(
   }
 
   fn record_prop(p : String, outside : Bool, traversal : Bool) -> Unit {
-    if seen_props.get(p) is Some(true) {
+    let pkey = "\{p}\u0000\{outside}\u0000\{traversal}"
+    if seen_props.get(pkey) is Some(true) {
       return
     }
-    seen_props[p] = true
+    seen_props[pkey] = true
     add_fact_safe("PathProp", [
       Str(p),
       Bool(outside),
@@ -1915,6 +1930,9 @@ async fn inject_targets_into_engine(
       Bool(is_protected_path(p)),
       Bool(!outside && is_in_auto_clean_dir(p, snap.auto_clean_dirs)),
     ])
+    if is_read_protected_path(p) {
+      add_fact_safe("ReadProtectedFile", [Str(p)])
+    }
   }
 
   fn record_mentioned(p : String) -> Unit {
@@ -1937,21 +1955,26 @@ async fn inject_targets_into_engine(
       Some(reason) => add_fact_safe("InvalidPathSyntax", [Str(norm_p), Str(reason)])
       None => ()
     }
-    if seen_targets.get(norm_p) is Some(true) {
+    let uncollapsed_rel = strip_ws_prefix_uncollapsed(
+      rt,
+      ws_norm,
+      ws_real_norm,
+    ).unwrap_or(norm_p)
+    let already_seen_target = seen_targets.get(norm_p) is Some(true)
+    let uncollapsed_key = "\{norm_p}\u0000\{uncollapsed_rel}\u0000\{init_outside}\u0000\{traversal}"
+    // Deduplicate only when BOTH collapsed `norm_p` AND uncollapsed path/flags were already expanded,
+    // so `["docs/config", "docs/githooks/../config"]` NEVER skips symlink expansion!
+    if already_seen_target && seen_uncollapsed.get(uncollapsed_key) is Some(true) {
       continue
     }
     seen_targets[norm_p] = true
+    seen_uncollapsed[uncollapsed_key] = true
 
     let mut sym_outside = false
     let mut final_rel = norm_p
     let mut hit_cycle = false
 
     if !init_outside && syntax_err is None {
-      let uncollapsed_rel = strip_ws_prefix_uncollapsed(
-        rt,
-        ws_norm,
-        ws_real_norm,
-      ).unwrap_or(norm_p)
       let sym = resolve_target_symlinks_local(
         ws_real_norm,
         norm_p,
@@ -2041,47 +2064,52 @@ async fn inject_targets_into_engine(
 
     // Demand-driven single-path git state: ONLY on destructive ops without static redline
     let mut git_calls_for_target : Int32 = 0
-    let state = if any_outside || traversal {
-      "outside"
-    } else if !use_git_state {
-      if is_target_deleted || op_kind == "delete" {
-        "deleted"
-      } else {
-        "audit_diff"
-      }
-    } else if is_destructive && !static_redline {
-      match classify_single_path_git_state(ws_real_norm, norm_p) {
-        Ok((st, calls)) => {
-          git_calls_for_target = calls
-          st
+    let mut state = ""
+    if !already_seen_target || any_outside || traversal || is_target_deleted {
+      state = if any_outside || traversal {
+        "outside"
+      } else if !use_git_state {
+        if is_target_deleted || op_kind == "delete" {
+          "deleted"
+        } else {
+          "audit_diff"
         }
-        Err(msg) => return Err(msg)
+      } else if is_destructive && !static_redline && !already_seen_target {
+        match classify_single_path_git_state(ws_real_norm, norm_p) {
+          Ok((st, calls)) => {
+            git_calls_for_target = calls
+            st
+          }
+          Err(msg) => return Err(msg)
+        }
+      } else if !is_destructive {
+        "readonly"
+      } else {
+        "static_denied"
       }
-    } else if !is_destructive {
-      "readonly"
-    } else {
-      "static_denied"
+      add_fact_safe("Target", [Str(norm_p)])
+      add_fact_safe("TargetState", [Str(norm_p), Str(state)])
     }
-
-    add_fact_safe("Target", [Str(norm_p)])
-    add_fact_safe("TargetState", [Str(norm_p), Str(state)])
     record_prop(norm_p, init_outside, traversal)
 
     if intent_mentions_path(intents, rt, norm_p) {
       record_mentioned(norm_p)
     }
 
-    // Check auth/public-API signals on BOTH `norm_p` AND resolved symlink target `final_rel`
+    // Check mutation-impact auth/public-API signals on ALL non-read operations (fail-closed for unknown/shell/mbtx_read)
+    // (on BOTH `norm_p` AND resolved symlink target `final_rel`).
+    let is_non_read = op_kind != "read" || is_target_deleted
     let low_p = ascii_lower(norm_p)
     let low_f = ascii_lower(final_rel)
-    let has_auth_sig = low_p.contains("auth") ||
+    let has_auth_sig = is_non_read &&
+      (low_p.contains("auth") ||
       low_p.contains("token") ||
       low_p.contains("cred") ||
       low_p.contains("crypto") ||
       low_f.contains("auth") ||
       low_f.contains("token") ||
       low_f.contains("cred") ||
-      low_f.contains("crypto")
+      low_f.contains("crypto"))
     if has_auth_sig {
       add_fact_safe("TargetRiskSignal", [
         Str(norm_p),
@@ -2089,10 +2117,11 @@ async fn inject_targets_into_engine(
         Int(25L),
       ])
     }
-    let has_api_sig = low_p.has_suffix(".mbti") ||
+    let has_api_sig = is_non_read &&
+      (low_p.has_suffix(".mbti") ||
       low_p.has_suffix("public_api.mbt") ||
       low_f.has_suffix(".mbti") ||
-      low_f.has_suffix("public_api.mbt")
+      low_f.has_suffix("public_api.mbt"))
     if has_api_sig {
       add_fact_safe("TargetRiskSignal", [
         Str(norm_p),
@@ -2102,7 +2131,8 @@ async fn inject_targets_into_engine(
     }
     // Single-path git log ONLY on destructive ops when budget < 2, path is tracked/dirty,
     // and another signal or real package ownership exists (hard cap: <= 2 git spawns per target).
-    if use_git_state &&
+    if !already_seen_target &&
+      use_git_state &&
       is_destructive &&
       !static_redline &&
       git_calls_for_target < 2 &&

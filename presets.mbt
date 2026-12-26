@@ -27,8 +27,20 @@ let workspace_guard_program : String =
   #|rel ManifestDeleted(path: Str).
   #|rel UnverifiedManifestChange(path: Str).
   #|rel CleanDiff().
+  #|rel ReadProtectedFile(path: Str).
+  #|
+  #|// --- Operation classification ---
+  #|rel NonReadOp().
+  #|NonReadOp() :- Request(_, _, op), op != "read".
+  #|NonReadOp() :- TargetState(_, "deleted").
+  #|
+  #|rel PureReadOp().
+  #|PureReadOp() :- Request(_, _, "read"), not NonReadOp().
   #|
   #|// --- Normalized structural path predicates ---
+  #|rel ClassifiedPath(path: Str).
+  #|ClassifiedPath(p) :- PathProp(p, _, _, _, _, _).
+  #|
   #|rel OutsideWorkspace(path: Str).
   #|OutsideWorkspace(p) :- PathProp(p, true, _, _, _, _).
   #|
@@ -40,6 +52,7 @@ let workspace_guard_program : String =
   #|
   #|rel ProtectedFile(path: Str).
   #|ProtectedFile(p) :- PathProp(p, _, _, _, true, _).
+  #|ProtectedFile(p) :- ReadProtectedFile(p).
   #|
   #|rel InAutoCleanDir(path: Str).
   #|InAutoCleanDir(p) :- PathProp(p, _, _, _, _, true).
@@ -61,6 +74,12 @@ let workspace_guard_program : String =
   #|
   #|rel IndirectProtected(target: Str, dest: Str).
   #|IndirectProtected(t, d) :- Target(t), TouchedLinkReach(t, d), ProtectedFile(d).
+  #|
+  #|rel IndirectReadProtected(target: Str, dest: Str).
+  #|IndirectReadProtected(t, d) :- Target(t), TouchedLinkReach(t, d), ReadProtectedFile(d).
+  #|
+  #|rel UnclassifiedLinkDest(target: Str).
+  #|UnclassifiedLinkDest(t) :- Target(t), TouchedLinkReach(t, d), not ClassifiedPath(d).
   #|
   #|// --- Demand-driven reverse package dependency blast radius (seeded only from Target) ---
   #|rel TouchedPkg(pkg: Str).
@@ -88,9 +107,36 @@ let workspace_guard_program : String =
   #|
   #|// --- Lattice aggregation of objective risk signals ---
   #|rel EffectiveRiskSignal(path: Str, sig: Str, weight: Int).
-  #|EffectiveRiskSignal(p, s, w) :- Target(p), TargetRiskSignal(p, s, w).
-  #|EffectiveRiskSignal(p, "cross_pkg_shared", 25) :- Target(p), FileInPkg(p, pkg), PkgFanIn(pkg, c), c >= 2.
-  #|EffectiveRiskSignal(p, "transitive_release_blast", 45) :- ReleaseImpact(p, _).
+  #|EffectiveRiskSignal(p, s, w) :-
+  #|  Target(p),
+  #|  TargetRiskSignal(p, s, w),
+  #|  s != "auth_sensitive_name",
+  #|  s != "public_api_contract",
+  #|  s != "recent_hot_commit".
+  #|EffectiveRiskSignal(p, s, w) :-
+  #|  Target(p),
+  #|  TargetRiskSignal(p, s, w),
+  #|  s == "auth_sensitive_name",
+  #|  not PureReadOp().
+  #|EffectiveRiskSignal(p, s, w) :-
+  #|  Target(p),
+  #|  TargetRiskSignal(p, s, w),
+  #|  s == "public_api_contract",
+  #|  not PureReadOp().
+  #|EffectiveRiskSignal(p, s, w) :-
+  #|  Target(p),
+  #|  TargetRiskSignal(p, s, w),
+  #|  s == "recent_hot_commit",
+  #|  not PureReadOp().
+  #|EffectiveRiskSignal(p, "cross_pkg_shared", 25) :-
+  #|  Target(p),
+  #|  FileInPkg(p, pkg),
+  #|  PkgFanIn(pkg, c),
+  #|  c >= 2,
+  #|  not PureReadOp().
+  #|EffectiveRiskSignal(p, "transitive_release_blast", 45) :-
+  #|  ReleaseImpact(p, _),
+  #|  not PureReadOp().
   #|EffectiveRiskSignal(p, "symlink_to_secret", 90) :- IndirectSecretAccess(p, _).
   #|EffectiveRiskSignal(p, "symlink_outside_ws", 80) :- IndirectEscape(p, _).
   #|
@@ -112,8 +158,10 @@ let workspace_guard_program : String =
   #|DenyReason("secret_access", p) :- Target(p), SecretPath(p).
   #|DenyReason("symlink_secret_escape", p) :- IndirectSecretAccess(p, _).
   #|DenyReason("symlink_workspace_escape", p) :- IndirectEscape(p, d), not UserMentionedPath(d).
-  #|DenyReason("symlink_protected_escape", p) :- IndirectProtected(p, _).
-  #|DenyReason("protected_file", p) :- Target(p), ProtectedFile(p).
+  #|DenyReason("symlink_protected_escape", p) :- IndirectReadProtected(p, _).
+  #|DenyReason("symlink_protected_escape", p) :- IndirectProtected(p, _), not PureReadOp().
+  #|DenyReason("protected_file", p) :- Target(p), ReadProtectedFile(p).
+  #|DenyReason("protected_file", p) :- Target(p), ProtectedFile(p), not PureReadOp().
   #|DenyReason("dangerous_command_flag", f) :- CommandFlag(f).
   #|DenyReason("delete_untracked_unrecoverable", p) :-
   #|  Request(_, _, "delete"),
@@ -222,6 +270,23 @@ let workspace_guard_program : String =
   #|  not SymlinkCycle(p),
   #|  not InvalidPathSyntax(p, _).
   #|
+  #|rel SafeReadTarget(p: Str).
+  #|SafeReadTarget(p) :-
+  #|  PureReadOp(),
+  #|  Target(p),
+  #|  PathProp(p, false, false, false, _, _),
+  #|  not AnyRestriction(),
+  #|  not OutsideWorkspace(p),
+  #|  not PathTraversal(p),
+  #|  not SecretPath(p),
+  #|  not ReadProtectedFile(p),
+  #|  not IndirectSecretAccess(p, _),
+  #|  not IndirectEscape(p, _),
+  #|  not IndirectReadProtected(p, _),
+  #|  not UnclassifiedLinkDest(p),
+  #|  not SymlinkCycle(p),
+  #|  not InvalidPathSyntax(p, _).
+  #|
   #|rel AnyTarget().
   #|AnyTarget() :- Target(_).
   #|
@@ -232,7 +297,7 @@ let workspace_guard_program : String =
   #|HasEscalate() :- EscalateReason(_, _).
   #|
   #|rel UnsafeUnclassifiedTarget(p: Str).
-  #|UnsafeUnclassifiedTarget(p) :- Target(p), not SafeTarget(p).
+  #|UnsafeUnclassifiedTarget(p) :- Target(p), not SafeTarget(p), not SafeReadTarget(p).
   #|
   #|rel Decision(verdict: Str).
   #|Decision("deny") :- HasDeny().
@@ -534,6 +599,12 @@ fn build_workspace_guard_shred_spec() -> @latticelog.ShredSpec {
       cols=[SelfVal],
       optional=true,
     ),
+    @latticelog.ShredRule::new(
+      path=[Field("facts"), Field("read_protected_files"), EachElem],
+      rel="ReadProtectedFile",
+      cols=[SelfVal],
+      optional=true,
+    ),
   ])
 }
 
@@ -725,7 +796,7 @@ fn lookup_preset(name : String) -> PresetDef? {
         name: "workspace_guard",
         program: workspace_guard_program,
         shred_spec: build_workspace_guard_shred_spec(),
-        shred_hint: "{request:{tool_name,detail,op_kind},facts:{policy_mode,targets,path_props,user_mentioned_paths,intent_restrictions,command_flags,symlink_edges,pkg_deps,file_pkgs,public_release_pkgs,target_risk_signals,manifest_parse_errors,symlink_cycles,invalid_path_syntax,audit_diff_truncated}}",
+        shred_hint: "{request:{tool_name,detail,op_kind},facts:{policy_mode,targets,path_props,read_protected_files,user_mentioned_paths,intent_restrictions,command_flags,symlink_edges,pkg_deps,file_pkgs,public_release_pkgs,target_risk_signals,manifest_parse_errors,symlink_cycles,invalid_path_syntax,audit_diff_truncated}}",
       })
     "sbom_audit" =>
       Some({
