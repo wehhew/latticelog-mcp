@@ -148,7 +148,7 @@ fn build_tools_list() -> Json {
       (
         "description",
         j_str(
-          "Compile and load a neuro-symbolic Datalog policy into a session from a built-in preset (workspace_guard | sbom_audit | rbac_audit) or custom .dl program. Provenance is always enabled; invalid programs return formatted diagnostics without disturbing existing sessions.",
+          "编译并加载神经符号 Datalog 策略（内置 workspace_guard / sbom_audit / rbac_audit 预设或自定义 .dl） | Compile and load a neuro-symbolic Datalog policy into a session from a built-in preset (workspace_guard | sbom_audit | rbac_audit) or custom .dl program. Provenance is always enabled; invalid programs return formatted diagnostics without disturbing existing sessions.",
         ),
       ),
       (
@@ -181,7 +181,7 @@ fn build_tools_list() -> Json {
       (
         "description",
         j_str(
-          "Atomically ingest facts into a session via a fork() transaction. Accepts rows ({RelName: [obj_or_positional_array]}), shredded JSON (json_data + optional shred_rules), and/or schema-less doc_json.",
+          "通过 fork() 隔离事务原子摄入结构化事实或 JSON 数据（支持 rows、ShredSpec 拆表与通用 JSON 文档） | Atomically ingest facts into a session via a fork() transaction. Accepts rows ({RelName: [obj_or_positional_array]}), shredded JSON (json_data + optional shred_rules), and/or schema-less doc_json.",
         ),
       ),
       (
@@ -209,7 +209,7 @@ fn build_tools_list() -> Json {
       (
         "description",
         j_str(
-          "Evaluate an action against a session on an isolated fork() copy. Returns Decision, violations, risk summary, stats, assurance_level, toctou_protected=false, and optional pruned proof summary. Only updates the live session when commit=true and evaluation succeeds.",
+          "在隔离 fork() 副本上评估操作是否放行/拦截/需复核，返回裁决、违例项、风险摘要与因果证明 | Evaluate an action against a session on an isolated fork() copy. Returns Decision, violations, risk summary, stats, assurance_level, toctou_protected=false, and optional pruned proof summary. Only updates the live session when commit=true and evaluation succeeds.",
         ),
       ),
       (
@@ -248,7 +248,7 @@ fn build_tools_list() -> Json {
       (
         "description",
         j_str(
-          "Export a BFS-pruned Proof DAG JSON and concise causal chain explanation for a specific (relation, tuple) or automatically for all DenyReason/EscalateReason/Decision facts from the last check_action or live session.",
+          "导出指定元组或全部违例/裁决的 BFS 裁剪因果证明图（Proof DAG JSON）与简明推导链 | Export a BFS-pruned Proof DAG JSON and concise causal chain explanation for a specific (relation, tuple) or automatically for all DenyReason/EscalateReason/Decision facts from the last check_action or live session.",
         ),
       ),
       (
@@ -277,7 +277,7 @@ fn build_tools_list() -> Json {
       (
         "description",
         j_str(
-          "Counterfactual diff strictly isolated via fork(): compare before vs after decision, added/resolved violations (with proofs), and relation diffs without mutating or tainting the parent session even if a rule aborts.",
+          "在完全隔离的 fork() 分支上执行 What-If 反事实模拟，对比增删事实前后的裁决与违例变化且零污染父会话 | Counterfactual diff strictly isolated via fork(): compare before vs after decision, added/resolved violations (with proofs), and relation diffs without mutating or tainting the parent session even if a rule aborts.",
         ),
       ),
       (
@@ -309,7 +309,7 @@ fn build_tools_list() -> Json {
       (
         "description",
         j_str(
-          "Immutable manifest-snapshot + demand-driven local workspace collector feeding workspace_guard. Spawns zero git subprocesses on read-only ops, runs hardened single-path git checks on destructive ops, and fails closed on corrupt manifests.",
+          "基于不可变清单快照缓存与按需采集审计工作区操作（拦截越界软链接、受保护文件与跨包发布半径波及） | Immutable manifest-snapshot + demand-driven local workspace collector feeding workspace_guard. Spawns zero git subprocesses on read-only ops, runs hardened single-path git checks on destructive ops, and fails closed on corrupt manifests.",
         ),
       ),
       (
@@ -356,7 +356,7 @@ fn build_tools_list() -> Json {
       (
         "description",
         j_str(
-          "L3 post-execution workspace diff auditor. Force-refreshes the manifest snapshot (catching new/corrupted moon.pkg/moon.mod/policy files), audits caller-supplied OverlayFS changed_paths or hardened git status -z [--ignored=matching], and returns deterministic violations with Proof DAGs.",
+          "L3 事后工作区差异审计器：强制刷新清单快照并审计变更路径（OverlayFS 或 hardened git status），返回确定性违例与因果图 | L3 post-execution workspace diff auditor. Force-refreshes the manifest snapshot (catching new/corrupted moon.pkg/moon.mod/policy files), audits caller-supplied OverlayFS changed_paths or hardened git status -z [--ignored=matching], and returns deterministic violations with Proof DAGs.",
         ),
       ),
       (
@@ -402,7 +402,7 @@ fn build_tools_list() -> Json {
       (
         "description",
         j_str(
-          "Open the interactive LatticeLog Guard UI panel showing live policy sessions, latest Verdict, Why-Provenance Proof DAG, and fork-isolated What-If simulator. All parameters are optional so side-pane and global entrypoints work with {}.",
+          "打开 LatticeLog Guard 交互式安全护栏面板（支持会话切换、裁决展示、SVG 因果证明图与 What-If 反事实模拟，可选 lang='zh'|'en'） | Open the interactive LatticeLog Guard UI panel showing live policy sessions, latest Verdict, Why-Provenance Proof DAG, and fork-isolated What-If simulator. All parameters are optional so side-pane and global entrypoints work with {}.",
         ),
       ),
       (
@@ -1299,7 +1299,7 @@ fn build_resources_list() -> Json {
       (
         "description",
         j_str(
-          "Interactive Verdict, Proof DAG, and What-If console for wehhew/latticelog_mcp",
+          "LatticeLog Guard 交互式裁决、因果证明图（Proof DAG）与 What-If 模拟控制台 | Interactive Verdict, Proof DAG, and What-If console for wehhew/latticelog_mcp",
         ),
       ),
       ("mimeType", j_str(GuardUiMimeType)),
