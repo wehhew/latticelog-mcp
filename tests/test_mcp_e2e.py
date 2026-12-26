@@ -250,9 +250,20 @@ def run_suite(
         r, _ = p.rpc("tools/list", {})
         tools_by_name = {t["name"]: t for t in r["result"]["tools"]}
         assert len(tools_by_name) == 9
+        expected_ro = {"explain_verdict", "simulate_what_if", "scan_workspace", "audit_diff", "open_guard_panel", "app_state"}
+        expected_idem = expected_ro | {"load_policy"}
+        for tname, tdef in tools_by_name.items():
+            ann = tdef["annotations"]
+            assert ann["readOnlyHint"] is (tname in expected_ro)
+            assert ann["destructiveHint"] is False
+            assert ann["idempotentHint"] is (tname in expected_idem)
+            assert ann["openWorldHint"] is False
         for ui_tool in ("check_action", "explain_verdict", "simulate_what_if", "scan_workspace", "audit_diff", "open_guard_panel"):
             assert tools_by_name[ui_tool]["_meta"]["ui"]["resourceUri"] == "ui://latticelog/guard.html"
+            assert tools_by_name[ui_tool]["_meta"]["ui/resourceUri"] == "ui://latticelog/guard.html"
         assert tools_by_name["app_state"]["_meta"]["ui"]["visibility"] == ["app"]
+        sep_eps = tools_by_name["open_guard_panel"]["_meta"]["ui"]["entrypoints"]
+        assert {ep["type"] for ep in sep_eps} == {"global", "thread"}
         entrypoints = tools_by_name["open_guard_panel"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]
         assert len(entrypoints) == 2
         transcript.append(("legacy.tools/list", canonicalize_tool_resp(r)))
@@ -264,6 +275,8 @@ def run_suite(
         assert res_list[0]["uri"] == "ui://latticelog/guard.html"
         assert res_list[0]["mimeType"] == "text/html;profile=mcp-app"
         assert res_list[0]["_meta"]["ui"]["prefersBorder"] is False
+        assert res_list[0]["_meta"]["ui"]["csp"] == {}
+        assert res_list[0]["_meta"]["ui"]["availableDisplayModes"] == ["inline", "fullscreen"]
         transcript.append(("legacy.resources/list", canonicalize_tool_resp(r_rl)))
 
         r_rr, _ = p.rpc("resources/read", {"uri": "ui://latticelog/guard.html"})
@@ -271,6 +284,8 @@ def run_suite(
         html_text = c0["text"]
         assert c0["mimeType"] == "text/html;profile=mcp-app"
         assert c0["_meta"]["ui"]["prefersBorder"] is False
+        assert c0["_meta"]["ui"]["csp"] == {}
+        assert c0["_meta"]["ui"]["availableDisplayModes"] == ["inline", "fullscreen"]
         assert html_text.startswith("<!doctype html>")
         assert 1024 < len(html_text.encode("utf-8")) < 10 * 1024 * 1024
         assert "http://" not in html_text.split("<script>")[0] and "https://" not in html_text.split("<script>")[0]
@@ -928,6 +943,84 @@ def run_suite(
         assert r_lat_wif["result"]["structuredContent"]["before_decision"] == "deny"
         assert r_lat_wif["result"]["structuredContent"]["after_decision"] == "allow"
         transcript.append(("interop.interval_sentinel", canonicalize_tool_resp(r_lat_wif)))
+
+        # 6c. Issue #14: Protocol-gated compaction (>= 40% reduction on scan_workspace & explain_verdict)
+        #     + legacy 2024-11-05 JSON-in-text fallback + single-line indented proof tree
+        r_sw_mod, _ = p.tool_call(
+            "scan_workspace",
+            {
+                "session": "ws",
+                "workspace_dir": str(ws_dir),
+                "refresh_mode": "cached",
+                "request": {
+                    "tool_name": "delete_file",
+                    "detail": "delete core/lib.mbt",
+                },
+                "deny_only": True,
+            },
+        )
+        assert r_sw_mod["result"]["isError"] is False
+        sw_mod_text = r_sw_mod["result"]["content"][0]["text"]
+        assert '{"session":' not in sw_mod_text
+        sw_mod_bytes = len(json.dumps(r_sw_mod).encode("utf-8"))
+        # Verify proof summary lines have no broken multiline rule indentation (every line starts with optional spaces + '- ' or '(truncated')
+        ps = r_sw_mod["result"]["structuredContent"]["proof_summary"]
+        assert ps
+        for pline in ps.splitlines():
+            stripped = pline.lstrip(" ")
+            assert stripped.startswith("- ") or stripped.startswith("(truncated"), f"Broken proof indentation: {pline!r}"
+        # Switch negotiated protocol to pre-structuredContent 2024-11-05 and verify JSON-in-text fallback
+        r_init_old, _ = p.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "legacy-e2e", "version": "1"}})
+        assert r_init_old["result"]["protocolVersion"] == "2024-11-05"
+        r_sw_leg, _ = p.tool_call(
+            "scan_workspace",
+            {
+                "session": "ws",
+                "workspace_dir": str(ws_dir),
+                "refresh_mode": "cached",
+                "request": {
+                    "tool_name": "delete_file",
+                    "detail": "delete core/lib.mbt",
+                },
+                "deny_only": True,
+            },
+        )
+        assert r_sw_leg["result"]["isError"] is False
+        sw_leg_text = r_sw_leg["result"]["content"][0]["text"]
+        # Legacy extractStructured() fallback parses trailing JSON line from content[0].text
+        leg_json_line = sw_leg_text.strip().splitlines()[-1].strip()
+        parsed_fallback = json.loads(leg_json_line)
+        assert parsed_fallback["decision"] == "deny"
+        sw_leg_bytes = len(json.dumps(r_sw_leg).encode("utf-8"))
+        reduction_pct = (1.0 - sw_mod_bytes / sw_leg_bytes) * 100.0
+        assert reduction_pct >= 40.0, f"Expected >= 40% payload reduction, got {reduction_pct:.1f}% ({sw_mod_bytes} vs {sw_leg_bytes})"
+        metrics["scan_workspace_compact_bytes"] = sw_mod_bytes
+        metrics["scan_workspace_legacy_bytes"] = sw_leg_bytes
+        metrics["scan_workspace_reduction_pct"] = round(reduction_pct, 1)
+        # Also verify scan_workspace(auto_check=false), audit_diff, and open_guard_panel preserve legacy JSON fallback on 2024-11-05
+        r_sw_nc, _ = p.tool_call(
+            "scan_workspace",
+            {
+                "session": "ws",
+                "workspace_dir": str(ws_dir),
+                "refresh_mode": "cached",
+                "auto_check": False,
+                "request": {"tool_name": "read_file", "detail": "read core/lib.mbt"},
+            },
+        )
+        assert json.loads(r_sw_nc["result"]["content"][0]["text"].strip().splitlines()[-1])["session"] == "ws"
+        r_ad_leg, _ = p.tool_call(
+            "audit_diff",
+            {"session": "ws", "workspace_dir": str(ws_dir), "changed_paths": ["core/lib.mbt"]},
+        )
+        assert json.loads(r_ad_leg["result"]["content"][0]["text"].strip().splitlines()[-1])["decision"] in ("allow", "deny", "escalate")
+        r_og_leg, _ = p.tool_call("open_guard_panel", {"session": "ws"})
+        assert json.loads(r_og_leg["result"]["content"][0]["text"].strip().splitlines()[-1])["mode"] == "panel"
+        # Restore 2025-11-25 for subsequent steps
+        r_init_new, _ = p.rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
+        assert r_init_new["result"]["protocolVersion"] == "2025-11-25"
+        transcript.append(("protocol.scan_workspace_compact", canonicalize_tool_resp(r_sw_mod)))
+        transcript.append(("protocol.scan_workspace_legacy", canonicalize_tool_resp(r_sw_leg)))
 
         # 7. Scale-500 release-mode demand-driven benchmark
         r, _ = p.tool_call(

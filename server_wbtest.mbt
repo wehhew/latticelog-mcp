@@ -5285,6 +5285,555 @@ test "issue #12: canonical ShredSpec v1 CYCLONEDX_SHRED_SPEC, lossless Int64 pre
   assert_true(node_budget_err)
 }
 
+///|
+test "issue #14: MCP tool annotations, SEP-1865 UI metadata, protocol-gated compaction, and proof_format fidelity" {
+  // 1. All 9 tools declare valid MCP annotations + UI-bound tools declare SEP-1865 & legacy ui/resourceUri
+  guard build_tools_list() is Array(tools) else {
+    abort("expected array from build_tools_list")
+  }
+  assert_eq(tools.length(), 9)
+  let ui_bound = [
+    "check_action",
+    "explain_verdict",
+    "simulate_what_if",
+    "scan_workspace",
+    "audit_diff",
+    "open_guard_panel",
+  ]
+  let read_only_tools = [
+    "explain_verdict",
+    "simulate_what_if",
+    "scan_workspace",
+    "audit_diff",
+    "open_guard_panel",
+    "app_state",
+  ]
+  let idempotent_tools = [
+    "load_policy",
+    "explain_verdict",
+    "simulate_what_if",
+    "scan_workspace",
+    "audit_diff",
+    "open_guard_panel",
+    "app_state",
+  ]
+  for t in tools {
+    guard t is Object(tm) else { abort("expected tool object") }
+    let name = j_get_str(tm, "name").unwrap()
+    guard j_get_obj(tm, "annotations") is Some(ann) else {
+      abort("missing annotations on tool \{name}")
+    }
+    assert_eq(j_get_bool(ann, "readOnlyHint"), Some(read_only_tools.contains(name)))
+    assert_eq(j_get_bool(ann, "destructiveHint"), Some(false))
+    assert_eq(
+      j_get_bool(ann, "idempotentHint"),
+      Some(idempotent_tools.contains(name)),
+    )
+    assert_eq(j_get_bool(ann, "openWorldHint"), Some(false))
+    if ui_bound.contains(name) {
+      guard j_get_obj(tm, "_meta") is Some(meta) else {
+        abort("missing _meta on UI-bound tool \{name}")
+      }
+      guard j_get_obj(meta, "ui") is Some(ui_meta) else {
+        abort("missing _meta.ui on UI-bound tool \{name}")
+      }
+      assert_eq(j_get_str(ui_meta, "resourceUri"), Some(GuardUiResourceUri))
+      assert_eq(j_get_str(meta, "ui/resourceUri"), Some(GuardUiResourceUri))
+      if name == "open_guard_panel" {
+        guard j_get_arr(ui_meta, "entrypoints") is Some(eps) else {
+          abort("missing SEP-1865 _meta.ui.entrypoints on open_guard_panel")
+        }
+        let ep_types : Array[String] = []
+        for ep in eps {
+          if ep is Object(epm) {
+            if j_get_str(epm, "type") is Some(et) {
+              ep_types.push(et)
+            }
+          }
+        }
+        assert_true(ep_types.contains("global"))
+        assert_true(ep_types.contains("thread"))
+        // Antigravity entrypoints preserved alongside SEP-1865
+        assert_true(j_get_obj(meta, "com.google.antigravity/ui") is Some(_))
+      }
+    }
+  }
+
+  // 2. Both resources/list and resources/read declare csp: {}, availableDisplayModes, prefersBorder: false
+  guard build_resources_list() is Array([Object(res_item)]) else {
+    abort("expected single resource in resources/list")
+  }
+  guard j_get_obj(res_item, "_meta") is Some(rl_meta) else {
+    abort("missing _meta in resources/list")
+  }
+  guard j_get_obj(rl_meta, "ui") is Some(rl_ui) else {
+    abort("missing _meta.ui in resources/list")
+  }
+  assert_eq(j_get_bool(rl_ui, "prefersBorder"), Some(false))
+  assert_true(j_get_obj(rl_ui, "csp") is Some(csp_m) && csp_m.is_empty())
+  assert_eq(
+    rl_ui.get("availableDisplayModes"),
+    Some(j_arr([j_str("inline"), j_str("fullscreen")])),
+  )
+
+  let read_resp = handle_resources_read(
+    j_int(1),
+    Some(Map([("uri", j_str(GuardUiResourceUri))])),
+    Some("<html>ok</html>"),
+    false,
+  )
+  guard read_resp is Object(rr_m) &&
+    j_get_obj(rr_m, "result") is Some(rr_res) &&
+    j_get_arr(rr_res, "contents") is Some([Object(rc_item)]) &&
+    j_get_obj(rc_item, "_meta") is Some(rc_meta) &&
+    j_get_obj(rc_meta, "ui") is Some(rc_ui) else {
+    abort("expected resources/read contents[0]._meta.ui")
+  }
+  assert_eq(j_get_bool(rc_ui, "prefersBorder"), Some(false))
+  assert_true(j_get_obj(rc_ui, "csp") is Some(csp_r) && csp_r.is_empty())
+  assert_eq(
+    rc_ui.get("availableDisplayModes"),
+    Some(j_arr([j_str("inline"), j_str("fullscreen")])),
+  )
+
+  // 3. Protocol-gated content[0].text compaction across ALL 9 tools (including open_guard_panel & app_state):
+  //    - uninitialized non-modern, 2024-11-05, & 2025-03-26 preserve full JSON fallback in content[0].text
+  //    - 2025-06-18, 2025-11-25, and 2026-07-28 (modern stateless) emit compact text (>= 40% reduction)
+  // Verify uninitialized non-modern session preserves fallback JSON (including open_guard_panel & app_state)
+  let p_uninit = SessionPool::new()
+  for ui_t in ["open_guard_panel", "app_state"] {
+    let resp_opt = handle_pure_request(
+      p_uninit,
+      Map([
+        ("jsonrpc", j_str("2.0")),
+        ("id", j_int(1)),
+        ("method", j_str("tools/call")),
+        ("params", j_obj([("name", j_str(ui_t)), ("arguments", j_obj([]))])),
+      ]),
+    )
+    guard resp_opt is Some(Object(rm)) &&
+      j_get_obj(rm, "result") is Some(res_m) &&
+      j_get_arr(res_m, "content") is Some([Object(c0)]) &&
+      j_get_str(c0, "text") is Some(txt) else {
+      abort("expected tool call text")
+    }
+    assert_true(txt.contains("\"available_presets\""))
+  }
+
+  for legacy_ver in ["2024-11-05", "2025-03-26"] {
+    let p_leg = SessionPool::new()
+    let _ = handle_pure_request(
+      p_leg,
+      Map([
+        ("jsonrpc", j_str("2.0")),
+        ("id", j_int(1)),
+        ("method", j_str("initialize")),
+        ("params", j_obj([("protocolVersion", j_str(legacy_ver))])),
+      ]),
+    )
+    for tname_args in [
+      ("load_policy", j_obj([("session", j_str("s")), ("preset", j_str("sbom_audit"))])),
+      ("open_guard_panel", j_obj([("session", j_str("s"))])),
+      ("app_state", j_obj([("session", j_str("s"))])),
+    ] {
+      let resp_opt = handle_pure_request(
+        p_leg,
+        Map([
+          ("jsonrpc", j_str("2.0")),
+          ("id", j_int(2)),
+          ("method", j_str("tools/call")),
+          ("params", j_obj([("name", j_str(tname_args.0)), ("arguments", tname_args.1)])),
+        ]),
+      )
+      guard resp_opt is Some(Object(rm)) &&
+        j_get_obj(rm, "result") is Some(res_m) &&
+        j_get_arr(res_m, "content") is Some([Object(c0)]) &&
+        j_get_str(c0, "text") is Some(txt) else {
+        abort("expected tool call text")
+      }
+      // Legacy protocol preserves trailing JSON fallback line for extractStructured()
+      let lines : Array[String] = txt.split("\n").map(v => v.to_owned()).collect()
+      let last_line = lines[lines.length() - 1]
+      assert_true(last_line.has_prefix("{") && last_line.has_suffix("}"))
+    }
+  }
+
+  // Real CycloneDX fixture matching build_sbom_audit_shred_spec() producing DenyReason("license_conflict", ...)
+  let sbom_data = j_obj([
+    ("session", j_str("s")),
+    (
+      "json_data",
+      j_obj([
+        ("bomFormat", j_str("CycloneDX")),
+        (
+          "metadata",
+          j_obj([
+            (
+              "component",
+              j_obj([
+                ("bom-ref", j_str("app@1.0")),
+                ("name", j_str("app")),
+                (
+                  "licenses",
+                  j_arr([j_obj([("license", j_obj([("id", j_str("MIT"))]))])]),
+                ),
+              ]),
+            ),
+          ]),
+        ),
+        (
+          "components",
+          j_arr([
+            j_obj([
+              ("bom-ref", j_str("dep@1.0")),
+              ("name", j_str("dep")),
+              (
+                "licenses",
+                j_arr([
+                  j_obj([("license", j_obj([("id", j_str("GPL-3.0-only"))]))]),
+                ]),
+              ),
+            ]),
+          ]),
+        ),
+        (
+          "dependencies",
+          j_arr([
+            j_obj([
+              ("ref", j_str("app@1.0")),
+              ("dependsOn", j_arr([j_str("dep@1.0")])),
+            ]),
+          ]),
+        ),
+      ]),
+    ),
+  ])
+
+  let p_leg_cmp = SessionPool::new()
+  let _ = handle_pure_request(
+    p_leg_cmp,
+    Map([
+      ("jsonrpc", j_str("2.0")),
+      ("id", j_int(1)),
+      ("method", j_str("initialize")),
+      ("params", j_obj([("protocolVersion", j_str("2025-03-26"))])),
+    ]),
+  )
+  let _ = call_tool_ok(
+    p_leg_cmp,
+    "load_policy",
+    j_obj([("session", j_str("s")), ("preset", j_str("sbom_audit"))]),
+  )
+  guard call_tool_ok(p_leg_cmp, "ingest_json", sbom_data) is Object(ing_sbom) else {
+    abort("expected object from ingest_json")
+  }
+  assert_true(j_get_int32(ing_sbom, "shred_facts_loaded").unwrap_or(0) >= 4)
+  guard call_tool_ok(p_leg_cmp, "check_action", j_obj([("session", j_str("s"))]))
+    is Object(chk_sbom) else {
+    abort("expected object from check_action")
+  }
+  assert_eq(j_get_str(chk_sbom, "decision"), Some("deny"))
+  let leg_exp = handle_pure_request(
+    p_leg_cmp,
+    Map([
+      ("jsonrpc", j_str("2.0")),
+      ("id", j_int(9)),
+      ("method", j_str("tools/call")),
+      (
+        "params",
+        j_obj([
+          ("name", j_str("explain_verdict")),
+          ("arguments", j_obj([("session", j_str("s"))])),
+        ]),
+      ),
+    ]),
+  ).unwrap()
+  let leg_bytes = leg_exp.stringify().length()
+
+  for modern_ver in ["2025-06-18", "2025-11-25"] {
+    let p_mod = SessionPool::new()
+    let _ = handle_pure_request(
+      p_mod,
+      Map([
+        ("jsonrpc", j_str("2.0")),
+        ("id", j_int(1)),
+        ("method", j_str("initialize")),
+        ("params", j_obj([("protocolVersion", j_str(modern_ver))])),
+      ]),
+    )
+    let _ = call_tool_ok(
+      p_mod,
+      "load_policy",
+      j_obj([("session", j_str("s")), ("preset", j_str("sbom_audit"))]),
+    )
+    let _ = call_tool_ok(p_mod, "ingest_json", sbom_data)
+    let _ = call_tool_ok(p_mod, "check_action", j_obj([("session", j_str("s"))]))
+    let mod_exp = handle_pure_request(
+      p_mod,
+      Map([
+        ("jsonrpc", j_str("2.0")),
+        ("id", j_int(9)),
+        ("method", j_str("tools/call")),
+        (
+          "params",
+          j_obj([
+            ("name", j_str("explain_verdict")),
+            ("arguments", j_obj([("session", j_str("s"))])),
+          ]),
+        ),
+      ]),
+    ).unwrap()
+    let mod_bytes = mod_exp.stringify().length()
+    // Must achieve >= 40% payload byte reduction on real multiline violation proof
+    assert_true(mod_bytes * 100 <= leg_bytes * 60)
+    guard mod_exp is Object(mm) &&
+      j_get_obj(mm, "result") is Some(mr) &&
+      j_get_arr(mr, "content") is Some([Object(mc0)]) &&
+      j_get_str(mc0, "text") is Some(mtxt) &&
+      j_get_obj(mr, "structuredContent") is Some(msc) else {
+      abort("expected compact tool call text + structuredContent")
+    }
+    assert_false(mtxt.contains("\"structuredContent\""))
+    assert_false(mtxt.contains("{\"session\":"))
+    // Every line in real multiline-rule SBOM proof summary must preserve single-line indentation
+    let real_summary = j_get_str(msc, "summary").unwrap_or("")
+    assert_false(real_summary.is_empty())
+    for pline in real_summary.split("\n") {
+      let s = pline.to_owned().trim_start(chars=" ").to_owned()
+      assert_true(s.has_prefix("- ") || s.has_prefix("(truncated"))
+    }
+    // open_guard_panel & app_state are also compact on 2025-06-18+
+    let panel_r = handle_pure_request(
+      p_mod,
+      Map([
+        ("jsonrpc", j_str("2.0")),
+        ("id", j_int(10)),
+        ("method", j_str("tools/call")),
+        ("params", j_obj([("name", j_str("open_guard_panel")), ("arguments", j_obj([]))])),
+      ]),
+    ).unwrap()
+    guard panel_r is Object(pm) &&
+      j_get_obj(pm, "result") is Some(pr) &&
+      j_get_arr(pr, "content") is Some([Object(pc0)]) &&
+      j_get_str(pc0, "text") is Some(ptxt) else {
+      abort("expected compact open_guard_panel text")
+    }
+    assert_false(ptxt.contains("\"available_presets\""))
+  }
+
+  // Stateless 2026-07-28 modern request on a fresh uninitialized SessionPool must also be compact
+  let p_stateless = SessionPool::new()
+  let _ = call_tool_ok(
+    p_stateless,
+    "load_policy",
+    j_obj([("session", j_str("s")), ("preset", j_str("sbom_audit"))]),
+  )
+  let _ = call_tool_ok(p_stateless, "ingest_json", sbom_data)
+  let _ = call_tool_ok(p_stateless, "check_action", j_obj([("session", j_str("s"))]))
+  let mod26_exp = handle_pure_request(
+    p_stateless,
+    Map([
+      ("jsonrpc", j_str("2.0")),
+      ("id", j_int(11)),
+      ("method", j_str("tools/call")),
+      (
+        "params",
+        j_obj([
+          ("name", j_str("explain_verdict")),
+          ("arguments", j_obj([("session", j_str("s"))])),
+          (
+            "_meta",
+            j_obj([
+              ("io.modelcontextprotocol/protocolVersion", j_str(ModernProtocolVersion)),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  ).unwrap()
+  assert_true(mod26_exp.stringify().length() * 100 <= leg_bytes * 60)
+
+  // 4. proof_format.mbt: multiline rule_name collapsed (including non-BMP surrogate pairs),
+  //    head=None & Null guards, EdbFact.value, RuleDerivation head.value & aggregates, NegatedAbsence value_mismatch
+  let edb_node : Map[String, Json] = Map([
+    ("type", j_str("EdbFact")),
+    ("rel", j_str("RiskScore")),
+    ("key", j_arr([j_str("core/auth.mbt")])),
+    ("value", j_int(80)),
+  ])
+  assert_eq(
+    describe_node_line(edb_node),
+    "fact RiskScore(\"core/auth.mbt\"; 80)",
+  )
+
+  let rule_node : Map[String, Json] = Map([
+    ("type", j_str("RuleDerivation")),
+    (
+      "rule_name",
+      j_str("LicenseConflict(p, l) :-\n  RootLicEffective(rl), // 🚀\n\tPermissiveLicense(rl)."),
+    ),
+    (
+      "head",
+      j_obj([
+        ("rel", j_str("TotalRisk")),
+        ("key", j_arr([j_str("a.mbt")])),
+        ("value", j_int(95)),
+      ]),
+    ),
+    (
+      "aggregates",
+      j_arr([
+        j_obj([
+          ("op", j_str("sum")),
+          ("rel", j_str("RiskItem")),
+          ("group_key", j_arr([j_str("a.mbt")])),
+          ("matched_count", j_int(2)),
+          ("result", j_int(95)),
+        ]),
+      ]),
+    ),
+  ])
+  let rule_line = describe_node_line(rule_node)
+  assert_false(rule_line.contains("\n"))
+  assert_false(rule_line.contains("\r"))
+  assert_false(rule_line.contains("\t"))
+  assert_true(rule_line.contains("🚀"))
+  assert_true(rule_line.contains("TotalRisk(\"a.mbt\"; 95)"))
+  assert_true(rule_line.contains("sum(RiskItem(\"a.mbt\")[n=2]=95)"))
+  assert_true(
+    rule_line.contains(
+      "<= LicenseConflict(p, l) :- RootLicEffective(rl), // 🚀 PermissiveLicense(rl).",
+    ),
+  )
+  // Defensive edge cases: head=None + whitespace-only rule_name / non-empty rule_name, Null value ignored
+  assert_eq(
+    describe_node_line(Map([("type", j_str("RuleDerivation")), ("rule_name", j_str(" \n\t "))])),
+    "rule",
+  )
+  assert_eq(
+    describe_node_line(Map([("type", j_str("RuleDerivation")), ("rule_name", j_str("r1"))])),
+    "r1",
+  )
+  assert_eq(
+    describe_node_line(
+      Map([
+        ("type", j_str("EdbFact")),
+        ("rel", j_str("R")),
+        ("key", j_arr([j_str("a")])),
+        ("value", Json::null()),
+      ]),
+    ),
+    "fact R(\"a\")",
+  )
+
+  let neg_node : Map[String, Json] = Map([
+    ("type", j_str("NegatedAbsence")),
+    ("rel", j_str("Score")),
+    ("key_pattern", j_arr([j_str("k")])),
+    ("val_pattern", j_int(10)),
+    ("reason", j_str("value_mismatch")),
+    ("expected", j_int(10)),
+    ("actual", j_int(25)),
+  ])
+  let neg_line = describe_node_line(neg_node)
+  assert_true(neg_line.contains("Score(\"k\"; 10)"))
+  assert_true(neg_line.contains("value_mismatch"))
+  assert_true(neg_line.contains("expected=10"))
+  assert_true(neg_line.contains("actual=25"))
+
+  // 5. Live Engine provenance round-trip through explain_verdict: EdbFact.value, head.value, aggregates, and NegatedAbsence value_mismatch
+  let p_live = SessionPool::new()
+  let live_prog =
+    #|rel Group(grp: Str).
+    #|rel ItemScore(grp: Str, item: Str, v: Int).
+    #|lat Total(grp: Str; s: Max<Int>).
+    #|lat Gate(grp: Str; v: Max<Int>).
+    #|rel Flag(grp: Str).
+    #|rel Decision(d: Str).
+    #|Total(g; s) :-
+    #|  Group(g),
+    #|  let s = agg sum(v) over ItemScore(g, _, v).
+    #|Flag(g) :-
+    #|  Total(g; s),
+    #|  s > 0,
+    #|  not Gate(g; 10).
+    #|Decision("deny") :- Flag(_).
+    #|Decision("allow") :- not Flag(_).
+  let _ = call_tool_ok(
+    p_live,
+    "load_policy",
+    j_obj([("session", j_str("live_pf")), ("program", j_str(live_prog))]),
+  )
+  let _ = call_tool_ok(
+    p_live,
+    "ingest_json",
+    j_obj([
+      ("session", j_str("live_pf")),
+      (
+        "rows",
+        j_obj([
+          ("Group", j_arr([j_arr([j_str("g1")])])),
+          (
+            "ItemScore",
+            j_arr([
+              j_arr([j_str("g1"), j_str("i1"), j_int(15)]),
+              j_arr([j_str("g1"), j_str("i2"), j_int(25)]),
+            ]),
+          ),
+          ("Gate", j_arr([j_arr([j_str("g1"), j_int(25)])])),
+        ]),
+      ),
+    ]),
+  )
+  let _ = call_tool_ok(
+    p_live,
+    "check_action",
+    j_obj([("session", j_str("live_pf"))]),
+  )
+  guard call_tool_ok(
+      p_live,
+      "explain_verdict",
+      j_obj([
+        ("session", j_str("live_pf")),
+        ("relation", j_str("Flag")),
+        ("tuple", j_arr([j_str("g1")])),
+      ]),
+    )
+    is Object(live_exp) else {
+    abort("expected explain_verdict object")
+  }
+  assert_eq(j_get_bool(live_exp, "found"), Some(true))
+  let live_sum = j_get_str(live_exp, "summary").unwrap_or("")
+  assert_true(live_sum.contains("Total(\"g1\"; \"40\")"))
+  assert_true(live_sum.contains("sum(ItemScore(\"g1\")[n=2]=\"40\")"))
+  assert_true(live_sum.contains("value_mismatch"))
+  assert_true(live_sum.contains("expected=\"10\""))
+  assert_true(live_sum.contains("actual=\"25\""))
+  for pline in live_sum.split("\n") {
+    let s = pline.to_owned().trim_start(chars=" ").to_owned()
+    assert_true(s.has_prefix("- ") || s.has_prefix("(truncated"))
+  }
+  // Also explain a live lattice EDB fact to confirm EdbFact.value rendering against real provenance.mbt output
+  guard call_tool_ok(
+      p_live,
+      "explain_verdict",
+      j_obj([
+        ("session", j_str("live_pf")),
+        ("relation", j_str("Gate")),
+        ("tuple", j_arr([j_str("g1")])),
+      ]),
+    )
+    is Object(gate_exp) else {
+    abort("expected explain_verdict object for Gate")
+  }
+  assert_eq(j_get_bool(gate_exp, "found"), Some(true))
+  assert_true(
+    j_get_str(gate_exp, "summary").unwrap_or("").contains("fact Gate(\"g1\"; \"25\")"),
+  )
+}
+
+
+
 
 
 
