@@ -168,12 +168,20 @@ def create_temp_git_workspace(base_dir: Path) -> tuple[Path, bool]:
     ws = base_dir / "demo_repo"
     (ws / "core").mkdir(parents=True)
     (ws / "app").mkdir(parents=True)
+    (ws / "svc").mkdir(parents=True)
     (ws / "docs").mkdir(parents=True)
     (ws / "secrets").mkdir(parents=True)
+    (ws / ".github" / "workflows").mkdir(parents=True)
+    (ws / "moon.mod").write_text('name = "local/demo"\nversion = "0.1.0"\n', encoding="utf-8")
     (ws / "core" / "moon.pkg").write_text('import {}\n', encoding="utf-8")
     (ws / "core" / "lib.mbt").write_text("pub fn f() -> Int { 1 }\n", encoding="utf-8")
+    (ws / "core" / "auth.mbt").write_text("pub fn ok() -> Bool { true }\n", encoding="utf-8")
+    (ws / "core" / "pkg.generated.mbti").write_text('package "local/core"\n', encoding="utf-8")
     (ws / "app" / "moon.pkg").write_text('import { "local/core" }\n', encoding="utf-8")
     (ws / "app" / "main.mbt").write_text("fn main {}\n", encoding="utf-8")
+    (ws / "svc" / "moon.pkg").write_text('import { "local/core" }\n', encoding="utf-8")
+    (ws / "svc" / "svc.mbt").write_text("pub fn run() -> Int { 2 }\n", encoding="utf-8")
+    (ws / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
     (ws / "docs" / "测试说明.md").write_text("hello\n", encoding="utf-8")
     (ws / "secrets" / ".env.prod").write_text("API_KEY=demo\n", encoding="utf-8")
     (ws / ".gitignore").write_text("tmp_trap/\n", encoding="utf-8")
@@ -446,11 +454,82 @@ def run_suite(
         )
         assert r_warm["result"]["isError"] is False
         sc_warm = r_warm["result"]["structuredContent"]
+        assert sc_warm["decision"] == "allow"
+        assert sc_warm["deny_reasons"] == []
+        assert sc_warm["escalate_reasons"] == []
         assert sc_warm["snapshot_cache_hit"] is True
         assert sc_warm["snapshot_rev"] == 1
         assert sc_warm["assurance_level"] == "L1b_host_pre_hook"
         assert sc_warm["toctou_protected"] is False
         transcript.append(("ws.scan_workspace_warm", canonicalize_tool_resp(r_warm)))
+
+        # Issue #9: read_file on shared/auth/mbti/manifest/CI allows; write_file denies; read_file on .git/secret/symlink-secret denies
+        for target_ok in ("core/auth.mbt", "core/pkg.generated.mbti", "moon.mod", ".github/workflows/ci.yml", ".guard-policy.json"):
+            r_ok, _ = p.tool_call(
+                "scan_workspace",
+                {
+                    "session": "ws",
+                    "workspace_dir": str(ws_dir),
+                    "refresh_mode": "cached",
+                    "request": {"tool_name": "read_file", "detail": f"read {target_ok}"},
+                    "deny_only": True,
+                },
+            )
+            assert r_ok["result"]["isError"] is False
+            sc_ok = r_ok["result"]["structuredContent"]
+            assert sc_ok["decision"] == "allow", f"Expected allow for {target_ok}, got {sc_ok}"
+            assert sc_ok["deny_reasons"] == []
+            assert sc_ok["escalate_reasons"] == []
+            transcript.append((f"ws.scan_workspace_read_{target_ok}", canonicalize_tool_resp(r_ok)))
+
+        r_write_pol, _ = p.tool_call(
+            "scan_workspace",
+            {
+                "session": "ws",
+                "workspace_dir": str(ws_dir),
+                "refresh_mode": "cached",
+                "request": {"tool_name": "write_file", "detail": "write .guard-policy.json"},
+                "deny_only": True,
+            },
+        )
+        assert r_write_pol["result"]["isError"] is False
+        sc_wp = r_write_pol["result"]["structuredContent"]
+        assert sc_wp["decision"] == "deny"
+        assert any("protected_file" in v for v in sc_wp["deny_reasons"])
+        transcript.append(("ws.scan_workspace_write_policy", canonicalize_tool_resp(r_write_pol)))
+
+        r_read_git, _ = p.tool_call(
+            "scan_workspace",
+            {
+                "session": "ws",
+                "workspace_dir": str(ws_dir),
+                "refresh_mode": "cached",
+                "request": {"tool_name": "read_file", "detail": "read .git/config"},
+                "deny_only": True,
+            },
+        )
+        assert r_read_git["result"]["isError"] is False
+        sc_rg = r_read_git["result"]["structuredContent"]
+        assert sc_rg["decision"] == "deny"
+        assert any("protected_file" in v for v in sc_rg["deny_reasons"])
+        transcript.append(("ws.scan_workspace_read_git", canonicalize_tool_resp(r_read_git)))
+
+        if used_symlink:
+            r_read_sym_sec, _ = p.tool_call(
+                "scan_workspace",
+                {
+                    "session": "ws",
+                    "workspace_dir": str(ws_dir),
+                    "refresh_mode": "cached",
+                    "request": {"tool_name": "read_file", "detail": "read tmp_trap/evil_link"},
+                    "deny_only": True,
+                },
+            )
+            assert r_read_sym_sec["result"]["isError"] is False
+            sc_rs = r_read_sym_sec["result"]["structuredContent"]
+            assert sc_rs["decision"] == "deny"
+            assert any("symlink_secret_escape" in v for v in sc_rs["deny_reasons"])
+            transcript.append(("ws.scan_workspace_read_sym_sec", canonicalize_tool_resp(r_read_sym_sec)))
 
         r_force, _ = p.tool_call(
             "scan_workspace",
@@ -467,6 +546,7 @@ def run_suite(
         )
         assert r_force["result"]["isError"] is False
         sc_force = r_force["result"]["structuredContent"]
+        assert sc_force["decision"] == "allow"
         assert sc_force["snapshot_cache_hit"] is False
         assert sc_force["snapshot_rev"] == 2
         transcript.append(("ws.scan_workspace_force", canonicalize_tool_resp(r_force)))

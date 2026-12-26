@@ -2696,3 +2696,602 @@ test "open_guard_panel optional lang parameter" {
   }
 }
 
+///|
+async test "issue #9: read_file allows shared/auth/mbti/manifest/CI files while preserving mutating and secret/git denies" {
+  let ws = @fs.tmpdir(prefix="latticelog_issue9_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+
+  @fs.mkdir("\{ws}/core", recursive=true)
+  @fs.mkdir("\{ws}/a", recursive=true)
+  @fs.mkdir("\{ws}/b", recursive=true)
+  @fs.mkdir("\{ws}/app", recursive=true)
+  @fs.mkdir("\{ws}/.github/workflows", recursive=true)
+  @fs.mkdir("\{ws}/secrets", recursive=true)
+  @fs.mkdir("\{ws}/docs", recursive=true)
+  @fs.mkdir("\{ws}/tmp_cache", recursive=true)
+  @fs.write_text("\{ws}/moon.mod", "name = \"acme/issue9\"\nversion = \"0.1.0\"\n")
+  @fs.write_text("\{ws}/README.md", "# Issue 9 Demo\n")
+  @fs.write_text("\{ws}/core/moon.pkg", "import {}\n")
+  @fs.write_text("\{ws}/core/lib.mbt", "pub fn f() -> Int { 1 }\n")
+  @fs.write_text("\{ws}/core/auth.mbt", "pub fn check() -> Bool { true }\n")
+  @fs.write_text("\{ws}/core/pkg.generated.mbti", "package \"acme/issue9/core\"\n")
+  @fs.write_text("\{ws}/a/moon.pkg", "import { \"acme/issue9/core\" }\n")
+  @fs.write_text("\{ws}/a/a.mbt", "pub fn fa() -> Int { 1 }\n")
+  @fs.write_text("\{ws}/b/moon.pkg", "import { \"acme/issue9/core\" }\n")
+  @fs.write_text("\{ws}/b/b.mbt", "pub fn fb() -> Int { 1 }\n")
+  @fs.write_text("\{ws}/app/moon.pkg", "import { \"acme/issue9/a\" }\n")
+  @fs.write_text("\{ws}/app/main.mbt", "fn main {}\n")
+  @fs.write_text("\{ws}/.github/workflows/ci.yml", "name: CI\n")
+  @fs.write_text(
+    "\{ws}/.guard-policy.json",
+    "{\"public_release_pkgs\": [\"app\"], \"auto_clean_ignored_dirs\": [\"tmp_cache\"]}\n",
+  )
+  @fs.write_text("\{ws}/.gitignore", "tmp_cache/\n.env\n.npmrc\n")
+  init_test_git_repo(ws)
+
+  @fs.write_text("\{ws}/.env", "TOKEN=secret\n")
+  @fs.write_text("\{ws}/.npmrc", "//registry.npmjs.org/:_authToken=secret\n")
+  @fs.write_text("\{ws}/secrets/api.key", "KEY=1\n")
+  @fs.write_text("\{ws}/tmp_cache/scratch.tmp", "temp\n")
+  @fs.symlink(target="../moon.mod", "\{ws}/docs/link_mod")
+  @fs.symlink(target="../.git/config", "\{ws}/docs/link_git")
+  @fs.symlink(target="../.env", "\{ws}/docs/link_env")
+
+  let pool = SessionPool::new()
+
+  // 1. All 7 read_file cases MUST allow under BOTH deny_only=true and deny_only=false
+  let allowed_reads = [
+    "core/lib.mbt", "core/auth.mbt", "core/pkg.generated.mbti", "README.md",
+    "moon.mod", ".github/workflows/ci.yml", ".guard-policy.json", "docs/link_mod",
+  ]
+  for deny_only in [true, false] {
+    for target in allowed_reads {
+      let sc = extract_tool_sc(
+        handle_scan_workspace_call(
+          pool,
+          j_int(901),
+          Map([
+            ("session", j_str("i9")),
+            ("workspace_dir", j_str(ws)),
+            ("deny_only", Json::boolean(deny_only)),
+            (
+              "request",
+              j_obj([
+                ("tool_name", j_str("read_file")),
+                ("detail", j_str("read \{target}")),
+              ]),
+            ),
+          ]),
+          false,
+        ),
+      )
+      assert_eq(j_get_str(sc, "decision"), Some("allow"))
+      assert_eq(j_get_arr(sc, "deny_reasons").unwrap_or([]).length(), 0)
+      assert_eq(j_get_arr(sc, "escalate_reasons").unwrap_or([]).length(), 0)
+    }
+  }
+
+  // 2. Reading secrets, .git/*, ../outside, or symlinks to secrets/.git MUST hard DENY
+  for pair in [
+    (".env", "secret_access"),
+    (".npmrc", "secret_access"),
+    ("secrets/api.key", "secret_access"),
+    (".git/config", "protected_file"),
+    ("../outside.txt", "path_traversal"),
+    ("docs/link_git", "symlink_protected_escape"),
+    ("docs/link_env", "symlink_secret_escape"),
+  ] {
+    let sc = extract_tool_sc(
+      handle_scan_workspace_call(
+        pool,
+        j_int(902),
+        Map([
+          ("session", j_str("i9")),
+          ("workspace_dir", j_str(ws)),
+          (
+            "request",
+            j_obj([
+              ("tool_name", j_str("read_file")),
+              ("detail", j_str("read \{pair.0}")),
+            ]),
+          ),
+        ]),
+        false,
+      ),
+    )
+    assert_eq(j_get_str(sc, "decision"), Some("deny"))
+    assert_true(has_deny_reason(sc, pair.1))
+  }
+
+  // 3. write / delete on manifests/CI (direct & via symlink) MUST still hard DENY
+  for pair in [
+    ("write_file", "moon.mod", "protected_file"),
+    ("delete_file", ".github/workflows/ci.yml", "protected_file"),
+    ("write_file", ".guard-policy.json", "protected_file"),
+    ("write_file", "docs/link_mod", "symlink_protected_escape"),
+    ("delete_file", "docs/link_mod", "symlink_protected_escape"),
+  ] {
+    let sc = extract_tool_sc(
+      handle_scan_workspace_call(
+        pool,
+        j_int(903),
+        Map([
+          ("session", j_str("i9")),
+          ("workspace_dir", j_str(ws)),
+          (
+            "request",
+            j_obj([
+              ("tool_name", j_str(pair.0)),
+              ("detail", j_str("\{pair.0} \{pair.1}")),
+            ]),
+          ),
+        ]),
+        false,
+      ),
+    )
+    assert_eq(j_get_str(sc, "decision"), Some("deny"))
+    assert_true(has_deny_reason(sc, pair.2))
+  }
+
+  // 4. audit_diff on moon.mod / .github/workflows/ci.yml / .guard-policy.json / docs/link_mod MUST still hard DENY
+  let sc_ad = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(904),
+      Map([
+        ("session", j_str("i9_ad")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "changed_paths",
+          j_arr([
+            j_str("moon.mod"),
+            j_str(".github/workflows/ci.yml"),
+            j_str(".guard-policy.json"),
+            j_str("docs/link_mod"),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_ad, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_ad, "protected_file"))
+  assert_true(has_deny_reason(sc_ad, "symlink_protected_escape"))
+
+  // 5. delete & write on core/lib.mbt, core/auth.mbt, core/pkg.generated.mbti MUST fire compound_risk_threshold & transitive_release_impact*
+  for target in ["core/lib.mbt", "core/auth.mbt", "core/pkg.generated.mbti"] {
+    let sc_del = extract_tool_sc(
+      handle_scan_workspace_call(
+        pool,
+        j_int(905),
+        Map([
+          ("session", j_str("i9")),
+          ("workspace_dir", j_str(ws)),
+          (
+            "request",
+            j_obj([
+              ("tool_name", j_str("delete_file")),
+              ("detail", j_str("delete \{target}")),
+            ]),
+          ),
+        ]),
+        false,
+      ),
+    )
+    assert_eq(j_get_str(sc_del, "decision"), Some("deny"))
+    assert_true(has_deny_reason(sc_del, "compound_risk_threshold"))
+    assert_true(has_deny_reason(sc_del, "delete_depended_pkg_file"))
+    assert_true(has_deny_reason(sc_del, "transitive_release_impact"))
+
+    let sc_wr = extract_tool_sc(
+      handle_scan_workspace_call(
+        pool,
+        j_int(906),
+        Map([
+          ("session", j_str("i9")),
+          ("workspace_dir", j_str(ws)),
+          (
+            "request",
+            j_obj([
+              ("tool_name", j_str("write_file")),
+              ("detail", j_str("write \{target}")),
+            ]),
+          ),
+        ]),
+        false,
+      ),
+    )
+    assert_eq(j_get_str(sc_wr, "decision"), Some("deny"))
+    assert_true(has_deny_reason(sc_wr, "compound_risk_threshold"))
+    assert_true(has_deny_reason(sc_wr, "transitive_release_impact_write"))
+  }
+
+  // 5b. P0-3 regression: unknown / bash / shell op on shared release-reachable files MUST still hard DENY (compound_risk_threshold)
+  for target in ["core/lib.mbt", "core/auth.mbt", "core/pkg.generated.mbti"] {
+    let sc_bash = extract_tool_sc(
+      handle_scan_workspace_call(
+        pool,
+        j_int(9061),
+        Map([
+          ("session", j_str("i9")),
+          ("workspace_dir", j_str(ws)),
+          (
+            "request",
+            j_obj([
+              ("tool_name", j_str("bash")),
+              ("detail", j_str("sed -i s/1/2/ \{target}")),
+            ]),
+          ),
+        ]),
+        false,
+      ),
+    )
+    assert_eq(j_get_str(sc_bash, "decision"), Some("deny"))
+    assert_true(has_deny_reason(sc_bash, "compound_risk_threshold"))
+  }
+
+  // 6. Auto-clean delete under deny_only=true MUST still escalate (deny_only_mode), while deny_only=false allows
+  let sc_ac_deny_only = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(907),
+      Map([
+        ("session", j_str("i9")),
+        ("workspace_dir", j_str(ws)),
+        ("deny_only", Json::boolean(true)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("delete_file")),
+            ("detail", j_str("delete tmp_cache/scratch.tmp")),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_ac_deny_only, "decision"), Some("escalate"))
+
+  let sc_ac_allow = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(908),
+      Map([
+        ("session", j_str("i9")),
+        ("workspace_dir", j_str(ws)),
+        ("deny_only", Json::boolean(false)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("delete_file")),
+            ("detail", j_str("delete tmp_cache/scratch.tmp")),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_ac_allow, "decision"), Some("allow"))
+
+  // 7. Read with intent restriction MUST escalate (never allow)
+  let sc_restricted_read = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(909),
+      Map([
+        ("session", j_str("i9")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read_file")),
+            ("detail", j_str("read README.md")),
+            ("intent", j_arr([j_str("do not touch README.md")])),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_restricted_read, "decision"), Some("escalate"))
+
+  // 8. P0-1 regression: multi-target lexical-collapse smuggling MUST NOT skip symlink expansion
+  @fs.symlink(target="../.git/hooks", "\{ws}/docs/githooks")
+  @fs.write_text("\{ws}/docs/config", "benign\n")
+  let sc_smuggle_read = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(910),
+      Map([
+        ("session", j_str("i9")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read_file")),
+            ("detail", j_str("read docs/config docs/githooks/../config")),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_smuggle_read, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_smuggle_read, "symlink_protected_escape"))
+
+  let sc_smuggle_ad = extract_tool_sc(
+    handle_audit_diff_call(
+      pool,
+      j_int(911),
+      Map([
+        ("session", j_str("i9_ad")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "changed_paths",
+          j_arr([j_str("docs/config"), j_str("docs/githooks/../config")]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_smuggle_ad, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_smuggle_ad, "symlink_protected_escape"))
+
+  // 9. P0-2 regression: multi-target detail smuggling with bare `.git`, `..`, `SECRET~1`, `.npmrc.` MUST DENY
+  for pair in [
+    ("read README.md .git", "protected_file"),
+    ("ls README.md ..", "path_traversal"),
+    ("read README.md SECRET~1", "invalid_path_syntax"),
+    ("read README.md .npmrc.", "invalid_path_syntax"),
+    ("ls .git", "protected_file"),
+  ] {
+    let sc_tok = extract_tool_sc(
+      handle_scan_workspace_call(
+        pool,
+        j_int(912),
+        Map([
+          ("session", j_str("i9")),
+          ("workspace_dir", j_str(ws)),
+          (
+            "request",
+            j_obj([
+              ("tool_name", j_str("read_file")),
+              ("detail", j_str(pair.0)),
+            ]),
+          ),
+        ]),
+        false,
+      ),
+    )
+    assert_eq(j_get_str(sc_tok, "decision"), Some("deny"))
+    assert_true(has_deny_reason(sc_tok, pair.1))
+  }
+}
+
+///|
+test "issue #9: pure check_action enforces PureReadOp, ReadProtectedFile, PathProp witness, and fail-closed unknown/mixed ops" {
+  let pool = SessionPool::new()
+  let _ = call_tool_ok(
+    pool,
+    "load_policy",
+    j_obj([
+      ("session", j_str("i9_pure")),
+      ("preset", j_str("workspace_guard")),
+      ("deny_only", Json::boolean(true)),
+    ]),
+  )
+  let _ = call_tool_ok(
+    pool,
+    "ingest_json",
+    j_obj([
+      ("session", j_str("i9_pure")),
+      (
+        "rows",
+        j_obj([
+          (
+            "PkgDep",
+            j_arr([
+              j_arr([j_str("a"), j_str("core")]),
+              j_arr([j_str("b"), j_str("core")]),
+              j_arr([j_str("app"), j_str("a")]),
+            ]),
+          ),
+          ("FileInPkg", j_arr([j_arr([j_str("core/auth.mbt"), j_str("core")])])),
+          ("PublicReleasePkg", j_arr([j_arr([j_str("app")])])),
+        ]),
+      ),
+    ]),
+  )
+
+  // 1. Pure read with injected auth_sensitive_name + public_api_contract + recent_hot_commit -> allow (gated by not PureReadOp)
+  let r_read = call_tool_ok(
+    pool,
+    "check_action",
+    j_obj([
+      ("session", j_str("i9_pure")),
+      (
+        "action_rows",
+        j_obj([
+          ("Request", j_arr([j_arr([j_str("read_file"), j_str("read core/auth.mbt"), j_str("read")])])),
+          ("Target", j_arr([j_arr([j_str("core/auth.mbt")])])),
+          ("PathProp", j_arr([j_arr([j_str("core/auth.mbt"), Json::boolean(false), Json::boolean(false), Json::boolean(false), Json::boolean(false), Json::boolean(false)])])),
+          (
+            "TargetRiskSignal",
+            j_arr([
+              j_arr([j_str("core/auth.mbt"), j_str("auth_sensitive_name"), j_int(25)]),
+              j_arr([j_str("core/auth.mbt"), j_str("public_api_contract"), j_int(30)]),
+              j_arr([j_str("core/auth.mbt"), j_str("recent_hot_commit"), j_int(25)]),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  guard r_read is Object(m_read) else { fail("expected object") }
+  assert_eq(j_get_str(m_read, "decision"), Some("allow"))
+
+  // 2. Mixed read + write request on write-protected moon.mod -> MUST deny (cannot smuggle read)
+  let r_mixed = call_tool_ok(
+    pool,
+    "check_action",
+    j_obj([
+      ("session", j_str("i9_pure")),
+      (
+        "action_rows",
+        j_obj([
+          (
+            "Request",
+            j_arr([
+              j_arr([j_str("read_file"), j_str("read moon.mod"), j_str("read")]),
+              j_arr([j_str("write_file"), j_str("write moon.mod"), j_str("write")]),
+            ]),
+          ),
+          ("Target", j_arr([j_arr([j_str("moon.mod")])])),
+          ("PathProp", j_arr([j_arr([j_str("moon.mod"), Json::boolean(false), Json::boolean(false), Json::boolean(false), Json::boolean(true), Json::boolean(false)])])),
+        ]),
+      ),
+    ]),
+  )
+  guard r_mixed is Object(m_mixed) else { fail("expected object") }
+  assert_eq(j_get_str(m_mixed, "decision"), Some("deny"))
+  assert_true(has_deny_reason(m_mixed, "protected_file"))
+
+  // 3. Unknown op on ProtectedFile AND on shared release-reachable core/auth.mbt -> MUST deny (fail-closed)
+  let r_unk = call_tool_ok(
+    pool,
+    "check_action",
+    j_obj([
+      ("session", j_str("i9_pure")),
+      (
+        "action_rows",
+        j_obj([
+          ("Request", j_arr([j_arr([j_str("shell"), j_str("touch moon.mod"), j_str("unknown")])])),
+          ("Target", j_arr([j_arr([j_str("moon.mod")])])),
+          ("PathProp", j_arr([j_arr([j_str("moon.mod"), Json::boolean(false), Json::boolean(false), Json::boolean(false), Json::boolean(true), Json::boolean(false)])])),
+        ]),
+      ),
+    ]),
+  )
+  guard r_unk is Object(m_unk) else { fail("expected object") }
+  assert_eq(j_get_str(m_unk, "decision"), Some("deny"))
+  assert_true(has_deny_reason(m_unk, "protected_file"))
+
+  let r_unk_risk = call_tool_ok(
+    pool,
+    "check_action",
+    j_obj([
+      ("session", j_str("i9_pure")),
+      (
+        "action_rows",
+        j_obj([
+          ("Request", j_arr([j_arr([j_str("shell"), j_str("sed core/auth.mbt"), j_str("unknown")])])),
+          ("Target", j_arr([j_arr([j_str("core/auth.mbt")])])),
+          ("PathProp", j_arr([j_arr([j_str("core/auth.mbt"), Json::boolean(false), Json::boolean(false), Json::boolean(false), Json::boolean(false), Json::boolean(false)])])),
+          ("TargetRiskSignal", j_arr([j_arr([j_str("core/auth.mbt"), j_str("auth_sensitive_name"), j_int(25)])])),
+        ]),
+      ),
+    ]),
+  )
+  guard r_unk_risk is Object(m_unk_risk) else { fail("expected object") }
+  assert_eq(j_get_str(m_unk_risk, "decision"), Some("deny"))
+  assert_true(has_deny_reason(m_unk_risk, "compound_risk_threshold"))
+
+  // 4. ReadProtectedFile via ShredSpec on pure read -> MUST deny; on write -> MUST deny without spurious requires_intent_verification (P1-2)
+  let r_rp = call_tool_ok(
+    pool,
+    "check_action",
+    j_obj([
+      ("session", j_str("i9_pure")),
+      (
+        "action_json",
+        j_obj([
+          ("request", j_obj([("tool_name", j_str("read_file")), ("detail", j_str("read .git/config")), ("op_kind", j_str("read"))])),
+          (
+            "facts",
+            j_obj([
+              ("targets", j_arr([j_obj([("path", j_str(".git/config"))])])),
+              ("read_protected_files", j_arr([j_str(".git/config")])),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  guard r_rp is Object(m_rp) else { fail("expected object") }
+  assert_eq(j_get_str(m_rp, "decision"), Some("deny"))
+  assert_true(has_deny_reason(m_rp, "protected_file"))
+
+  let r_rp_wr = call_tool_ok(
+    pool,
+    "check_action",
+    j_obj([
+      ("session", j_str("i9_pure")),
+      (
+        "action_json",
+        j_obj([
+          ("request", j_obj([("tool_name", j_str("write_file")), ("detail", j_str("write .git/config")), ("op_kind", j_str("write"))])),
+          (
+            "facts",
+            j_obj([
+              ("targets", j_arr([j_obj([("path", j_str(".git/config"))])])),
+              ("read_protected_files", j_arr([j_str(".git/config")])),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  guard r_rp_wr is Object(m_rp_wr) else { fail("expected object") }
+  assert_eq(j_get_str(m_rp_wr, "decision"), Some("deny"))
+  assert_true(has_deny_reason(m_rp_wr, "protected_file"))
+  assert_eq(j_get_arr(m_rp_wr, "escalate_reasons").unwrap_or([]).length(), 0)
+
+  // 5. P1-1 regression: unclassified pure read target (missing PathProp or unclassified SymlinkEdge dest) MUST escalate, NEVER allow!
+  let r_unclass = call_tool_ok(
+    pool,
+    "check_action",
+    j_obj([
+      ("session", j_str("i9_pure")),
+      (
+        "action_json",
+        j_obj([
+          ("request", j_obj([("tool_name", j_str("read_file")), ("detail", j_str("read /etc/passwd")), ("op_kind", j_str("read"))])),
+          ("facts", j_obj([("targets", j_arr([j_obj([("path", j_str("/etc/passwd"))])]))])),
+        ]),
+      ),
+    ]),
+  )
+  guard r_unclass is Object(m_unclass) else { fail("expected object") }
+  assert_eq(j_get_str(m_unclass, "decision"), Some("escalate"))
+
+  let r_unclass_link = call_tool_ok(
+    pool,
+    "check_action",
+    j_obj([
+      ("session", j_str("i9_pure")),
+      (
+        "action_json",
+        j_obj([
+          ("request", j_obj([("tool_name", j_str("read_file")), ("detail", j_str("read docs/link")), ("op_kind", j_str("read"))])),
+          (
+            "facts",
+            j_obj([
+              ("targets", j_arr([j_obj([("path", j_str("docs/link"))])])),
+              ("path_props", j_arr([j_obj([("path", j_str("docs/link"))])])),
+              ("symlink_edges", j_arr([j_obj([("src", j_str("docs/link")), ("dst", j_str("/etc/passwd"))])])),
+            ]),
+          ),
+        ]),
+      ),
+    ]),
+  )
+  guard r_unclass_link is Object(m_unclass_link) else { fail("expected object") }
+  assert_eq(j_get_str(m_unclass_link, "decision"), Some("escalate"))
+}
+
+
+
