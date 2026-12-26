@@ -4575,3 +4575,716 @@ async test "issue #11: audit_diff skips ignored build/dependency caches without 
   }
 }
 
+///|
+test "issue #12: canonical ShredSpec v1 CYCLONEDX_SHRED_SPEC, lossless Int64 precision/overflow, and canonical lattice sentinels" {
+  // 1. Canonical ShredSpec v1 (`op`, `eachElem`, `self`, `maxDepth`, ordered `bind: [[k, expr]]`)
+  //    mirroring `@latticelog/core` `CYCLONEDX_SHRED_SPEC` (paired with wehhew/latticelog#92)
+  let cdx_spec_str =
+    #|{
+    #|  "maxDepth": 64,
+    #|  "rules": [
+    #|    {
+    #|      "rel": "CdxMetaRoot",
+    #|      "path": [{"op": "field", "name": "metadata"}, {"op": "field", "name": "component"}],
+    #|      "cols": [{
+    #|        "op": "coalesce",
+    #|        "exprs": [
+    #|          {"op": "field", "name": "bom-ref"},
+    #|          {"op": "field", "name": "purl"},
+    #|          {"op": "field", "name": "name"}
+    #|        ]
+    #|      }],
+    #|      "optional": true
+    #|    },
+    #|    {
+    #|      "path": [{"op": "field", "name": "components"}, {"op": "eachElem"}],
+    #|      "bind": [["pkg", {
+    #|        "op": "coalesce",
+    #|        "exprs": [
+    #|          {"op": "field", "name": "bom-ref"},
+    #|          {"op": "field", "name": "purl"},
+    #|          {"op": "field", "name": "name"}
+    #|        ]
+    #|      }]],
+    #|      "children": [
+    #|        {
+    #|          "rel": "CdxRawLicense",
+    #|          "path": [{"op": "field", "name": "licenses"}, {"op": "eachElem"}],
+    #|          "cols": [
+    #|            {"op": "ctx", "name": "pkg"},
+    #|            {
+    #|              "op": "coalesce",
+    #|              "exprs": [
+    #|                {"op": "field", "name": "expression"},
+    #|                {"op": "path", "segments": ["license", "id"]},
+    #|                {"op": "path", "segments": ["license", "name"]},
+    #|                {"op": "const", "value": "UNKNOWN"}
+    #|              ]
+    #|            }
+    #|          ],
+    #|          "optional": true
+    #|        }
+    #|      ],
+    #|      "optional": true
+    #|    },
+    #|    {
+    #|      "path": [{"op": "field", "name": "dependencies"}, {"op": "eachElem"}],
+    #|      "bind": [["parent", {"op": "field", "name": "ref"}]],
+    #|      "children": [
+    #|        {
+    #|          "rel": "Dep",
+    #|          "path": [{"op": "field", "name": "dependsOn"}, {"op": "eachElem"}],
+    #|          "cols": [{"op": "ctx", "name": "parent"}, {"op": "self"}],
+    #|          "optional": true
+    #|        }
+    #|      ],
+    #|      "optional": true
+    #|    }
+    #|  ]
+    #|}
+  let cdx_spec = @json.parse(cdx_spec_str, preserve_number_repr=true)
+  let cdx_bom_str =
+    #|{
+    #|  "bomFormat": "CycloneDX",
+    #|  "specVersion": "1.5",
+    #|  "metadata": { "component": { "bom-ref": "pkg:npm/acme-svc@1.0.0", "name": "acme-svc" } },
+    #|  "components": [
+    #|    { "bom-ref": "pkg:npm/acme-svc@1.0.0", "name": "acme-svc", "licenses": [{ "license": { "id": "Apache-2.0" } }] },
+    #|    { "bom-ref": "pkg:npm/xml-core@3.1.0", "name": "xml-core", "licenses": [{ "expression": "MIT OR GPL-3.0-only" }] },
+    #|    { "bom-ref": "pkg:npm/strict-gpl@0.9.0", "name": "strict-gpl", "licenses": [{ "license": { "id": "GPL-3.0-only" } }] }
+    #|  ],
+    #|  "dependencies": [
+    #|    { "ref": "pkg:npm/acme-svc@1.0.0", "dependsOn": ["pkg:npm/xml-core@3.1.0"] },
+    #|    { "ref": "pkg:npm/xml-core@3.1.0", "dependsOn": ["pkg:npm/strict-gpl@0.9.0"] }
+    #|  ]
+    #|}
+  let cdx_bom = @json.parse(cdx_bom_str, preserve_number_repr=true)
+  let pool = SessionPool::new()
+  let _ = call_tool_ok(
+    pool,
+    "load_policy",
+    j_obj([
+      ("session", j_str("cdx")),
+      (
+        "program",
+        j_str(
+          "rel CdxMetaRoot(r: Str).\nrel CdxRawLicense(p: Str, l: Str).\nrel Dep(a: Str, b: Str).\nrel Decision(d: Str).\nDecision(\"ok\") :- CdxMetaRoot(_).",
+        ),
+      ),
+    ]),
+  )
+  guard call_tool_ok(
+      pool,
+      "ingest_json",
+      j_obj([
+        ("session", j_str("cdx")),
+        ("json_data", cdx_bom),
+        ("shred_rules", cdx_spec),
+      ]),
+    )
+    is Object(ing_cdx) else {
+    abort("expected object from ingest_json")
+  }
+  assert_eq(j_get_int32(ing_cdx, "shred_facts_loaded"), Some(6))
+  // Verify exact shredded facts match @latticelog/core CYCLONEDX_SHRED_SPEC
+  guard call_tool_ok(
+      pool,
+      "check_action",
+      j_obj([
+        ("session", j_str("cdx")),
+        (
+          "query_relations",
+          j_arr([j_str("CdxMetaRoot"), j_str("CdxRawLicense"), j_str("Dep")]),
+        ),
+      ]),
+    )
+    is Object(cdx_chk) else {
+    abort("expected object from check_action")
+  }
+  guard j_get_obj(cdx_chk, "queried") is Some(cdx_q) else {
+    abort("expected queried map")
+  }
+  assert_eq(j_get_arr(cdx_q, "CdxMetaRoot").unwrap_or([]).length(), 1)
+  assert_eq(j_get_arr(cdx_q, "CdxRawLicense").unwrap_or([]).length(), 3)
+  assert_eq(j_get_arr(cdx_q, "Dep").unwrap_or([]).length(), 2)
+  let cdx_q_str = Json::object(cdx_q).stringify()
+  assert_true(cdx_q_str.contains("pkg:npm/acme-svc@1.0.0"))
+  assert_true(cdx_q_str.contains("Apache-2.0"))
+  assert_true(cdx_q_str.contains("MIT OR GPL-3.0-only"))
+  assert_true(cdx_q_str.contains("GPL-3.0-only"))
+  assert_true(cdx_q_str.contains("pkg:npm/strict-gpl@0.9.0"))
+
+  // 2. Lossless Int64 across > 2^53-1, INT64_MAX, INT64_MIN (ingest rows, shred Const, check_action, explain_verdict, simulate_what_if)
+  let _ = call_tool_ok(
+    pool,
+    "load_policy",
+    j_obj([
+      ("session", j_str("big")),
+      (
+        "program",
+        j_str(
+          "rel Big(x: Int).\nrel DenyReason(tag: Str, v: Int).\nrel Decision(d: Str).\nDenyReason(\"big\", x) :- Big(x).\nDecision(\"deny\") :- DenyReason(_, _).\nDecision(\"allow\") :- not DenyReason(_, _).",
+        ),
+      ),
+    ]),
+  )
+  let big_cases = [
+    ("9007199254740993", 9007199254740993L),
+    ("-9007199254740993", -9007199254740993L),
+    ("9223372036854775807", 9223372036854775807L),
+    ("-9223372036854775808", -9223372036854775808L),
+  ]
+  for pair in big_cases {
+    let raw_s = pair.0
+    let expected_i = pair.1
+    // Direct json_to_value + value_to_json round-trip
+    let num_j = @json.parse(raw_s, preserve_number_repr=true)
+    assert_eq(json_to_value(num_j), @latticelog.Value::Int(expected_i))
+    let wrapped_num = @json.parse("{\"int\": \{raw_s}}", preserve_number_repr=true)
+    assert_eq(json_to_value(wrapped_num), @latticelog.Value::Int(expected_i))
+    let wrapped_str = @json.parse("{\"int\": \"\{raw_s}\"}", preserve_number_repr=true)
+    assert_eq(json_to_value(wrapped_str), @latticelog.Value::Int(expected_i))
+    // Output must be decimal string for |i| > 2^53-1 so JS JSON.parse stays lossless!
+    assert_eq(value_to_json(@latticelog.Value::Int(expected_i)), Json::string(raw_s))
+
+    // Live full round-trip via ingest_json rows + check_action + explain_verdict (both raw number & string) + simulate_what_if retract_rows
+    let ing_rows_args = @json.parse(
+      "{\"session\":\"big\",\"clear_first\":true,\"rows\":{\"Big\":[{\"x\":\{raw_s}}]}}",
+      preserve_number_repr=true,
+    )
+    let _ = call_tool_ok(pool, "ingest_json", ing_rows_args)
+    guard call_tool_ok(
+        pool,
+        "check_action",
+        j_obj([
+          ("session", j_str("big")),
+          ("query_relations", j_arr([j_str("Big")])),
+        ]),
+      )
+      is Object(chk_r) else {
+      abort("expected object from check_action")
+    }
+    assert_eq(j_get_str(chk_r, "decision"), Some("deny"))
+    let dr_str = chk_r.get("deny_reasons").unwrap().stringify()
+    assert_true(dr_str.contains(raw_s))
+    let proofs_str = chk_r.get("proofs").unwrap().stringify()
+    assert_true(proofs_str.contains("\"\{raw_s}\""))
+
+    guard call_tool_ok(
+        pool,
+        "explain_verdict",
+        @json.parse(
+          "{\"session\":\"big\",\"relation\":\"DenyReason\",\"tuple\":[\"big\",\{raw_s}]}",
+          preserve_number_repr=true,
+        ),
+      )
+      is Object(exp_num) else {
+      abort("expected object from explain_verdict")
+    }
+    assert_eq(j_get_bool(exp_num, "found"), Some(true))
+    // Echoed tuple must serialize unsafe Int64 as decimal string for JS JSON.parse
+    assert_true(exp_num.get("tuple").unwrap().stringify().contains("\"\{raw_s}\""))
+
+    for retract_json_str in [
+      "{\"session\":\"big\",\"retract_rows\":{\"Big\":[[\{raw_s}]]}}",
+      "{\"session\":\"big\",\"retract_rows\":{\"Big\":[[{\"int\":\{raw_s}}]]}}",
+      "{\"session\":\"big\",\"retract_rows\":{\"Big\":[[{\"int\":\"\{raw_s}\"}]]}}",
+      "{\"session\":\"big\",\"retract_rows\":{\"Big\":[[\"\{raw_s}\"]]}}",
+    ] {
+      guard call_tool_ok(
+          pool,
+          "simulate_what_if",
+          @json.parse(retract_json_str, preserve_number_repr=true),
+        )
+        is Object(wif) else {
+        abort("expected object from simulate_what_if")
+      }
+      assert_eq(j_get_str(wif, "before_decision"), Some("deny"))
+      assert_eq(j_get_str(wif, "after_decision"), Some("allow"))
+    }
+  }
+  // Safe Int64 stays JSON number
+  assert_eq(value_to_json(@latticelog.Value::Int(42L)), Json::number(42.0))
+  assert_eq(
+    value_to_json(@latticelog.Value::Int(9007199254740991L)),
+    Json::number(9007199254740991.0),
+  )
+  assert_eq(
+    value_to_json(@latticelog.Value::Int(-9007199254740991L)),
+    Json::number(-9007199254740991.0),
+  )
+
+  // Live tool round-trip with 9007199254740993 via shred Const + check_action + explain_verdict + simulate_what_if retract_rows
+  let shred_const_str =
+    #|{
+    #|  "session": "big",
+    #|  "clear_first": true,
+    #|  "json_data": {"k": 1},
+    #|  "shred_rules": {
+    #|    "rules": [{
+    #|      "rel": "Big",
+    #|      "cols": [{"op": "const", "value": 9007199254740993}]
+    #|    }]
+    #|  }
+    #|}
+  let shred_const_args = @json.parse(shred_const_str, preserve_number_repr=true)
+  let _ = call_tool_ok(pool, "ingest_json", shred_const_args)
+  guard call_tool_ok(
+      pool,
+      "check_action",
+      j_obj([
+        ("session", j_str("big")),
+        ("query_relations", j_arr([j_str("Big")])),
+      ]),
+    )
+    is Object(chk) else {
+    abort("expected object from check_action")
+  }
+  assert_eq(j_get_str(chk, "decision"), Some("deny"))
+  let deny_str = chk.get("deny_reasons").unwrap().stringify()
+  assert_true(deny_str.contains("9007199254740993"))
+  assert_false(deny_str.contains("9007199254740992"))
+
+  // explain_verdict with exact string tuple returned by check_action
+  guard call_tool_ok(
+      pool,
+      "explain_verdict",
+      j_obj([
+        ("session", j_str("big")),
+        ("relation", j_str("DenyReason")),
+        ("tuple", j_arr([j_str("big"), j_str("9007199254740993")])),
+      ]),
+    )
+    is Object(exp) else {
+    abort("expected object from explain_verdict")
+  }
+  assert_eq(j_get_bool(exp, "found"), Some(true))
+
+  // 3. Overflow & invalid Int64 / sentinel inputs MUST fail cleanly with ToolError (isError: true)
+  for bad_val_str in [
+    "99999999999999999999",
+    "9223372036854775808",
+    "-9223372036854775809",
+    "{\"int\": \"99999999999999999999\"}",
+    "{\"int\": \"9223372036854775808\"}",
+    "{\"int\": \"-9223372036854775809\"}",
+    "{\"int\": 9223372036854775808}",
+    "{\"int\": 1.5}",
+    "{\"int\": 1, \"extra\": 2}",
+    "{\"int\": \" 123 \"}",
+    "{\"int\": \"+123\"}",
+    "{\"$top\": false}",
+    "{\"$top\": true, \"extra\": 1}",
+    "{\"$interval\": \"bad\"}",
+    "{\"$interval\": {\"lo\": 1}}",
+    "{\"$interval\": {\"lo\": 1, \"hi\": 1.5}}",
+    "{\"$interval\": {\"lo\": \"9223372036854775808\", \"hi\": null}}",
+    "{\"$custom\": 1}",
+    "{\"$custom\": 1, \"payload\": \"abc\"}",
+    "{\"$custom\": 1, \"payload\": \"zzzz\"}",
+    "{\"$custom\": 2147483648, \"payload\": \"\"}",
+  ] {
+    let parsed = @json.parse(bad_val_str, preserve_number_repr=true)
+    let mut failed = false
+    try {
+      let _ = json_to_value(parsed)
+    } catch {
+      ToolError(_) => failed = true
+    }
+    assert_true(failed)
+  }
+
+  // Also verify end-to-end tool calls return isError: true on overflow / fractional int
+  let _ = call_tool_expect_err(
+    pool,
+    "simulate_what_if",
+    @json.parse(
+      "{\"session\":\"big\",\"retract_rows\":{\"Big\":[[{\"int\":\"99999999999999999999\"}]]}}",
+      preserve_number_repr=true,
+    ),
+  )
+  let _ = call_tool_expect_err(
+    pool,
+    "simulate_what_if",
+    @json.parse(
+      "{\"session\":\"big\",\"retract_rows\":{\"Big\":[[{\"int\":1.5}]]}}",
+      preserve_number_repr=true,
+    ),
+  )
+
+  // 4. Canonical lattice sentinels ($interval, $top, $custom) + nested Set round-trip losslessly
+  let sentinels : Array[@latticelog.Value] = [
+    IntervalEmpty,
+    Interval(lo=Some(-10L), hi=Some(42L)),
+    Interval(lo=Some(-9223372036854775808L), hi=Some(9223372036854775807L)),
+    Interval(lo=Some(9007199254740993L), hi=None),
+    Interval(lo=None, hi=Some(-9007199254740993L)),
+    Interval(lo=None, hi=None),
+    Top,
+    Custom(tag=7, payload=b"\xde\xad\xbe\xef"),
+    Custom(tag=0, payload=b""),
+    Custom(tag=-42, payload=b"\x01\x02\xab"),
+    Set([
+      Int(42L),
+      Interval(lo=Some(9007199254740993L), hi=Some(9223372036854775807L)),
+      Top,
+      Custom(tag=3, payload=b"\xab"),
+    ]),
+  ]
+  for v in sentinels {
+    let encoded = value_to_json(v)
+    let reparsed = @json.parse(encoded.stringify(), preserve_number_repr=true)
+    assert_eq(json_to_value(reparsed), v)
+  }
+  // Unsafe Int64 inside Set serializes as decimal string for JS safety, and decodes via raw JSON number or {"int": ...}
+  assert_eq(
+    value_to_json(@latticelog.Value::Set([Int(9007199254740993L)])),
+    j_arr([j_str("9007199254740993")]),
+  )
+  assert_eq(
+    json_to_value(@json.parse("[9007199254740993,{\"int\":\"-9223372036854775808\"}]", preserve_number_repr=true)),
+    @latticelog.Value::Set([Int(9007199254740993L), Int(-9223372036854775808L)]),
+  )
+  // Inverted interval lo > hi normalizes to IntervalEmpty
+  let inverted = @json.parse(
+    "{\"$interval\":{\"lo\":10,\"hi\":5}}",
+    preserve_number_repr=true,
+  )
+  assert_eq(json_to_value(inverted), @latticelog.Value::IntervalEmpty)
+
+  // 5. ShredSpec v1 strict validation & legacy alias parity + iterative coalesce depth cap
+  let legacy_spec_str =
+    #|{
+    #|  "max_depth": 48,
+    #|  "rules": [
+    #|    {
+    #|      "path": [
+    #|        {"kind": "Field", "name": "items"},
+    #|        {"type": "each_elem_indexed", "bind": "idx"},
+    #|        {"step": "EachEntry", "name": "k"}
+    #|      ],
+    #|      "bind": {"v": {"kind": "selfVal"}},
+    #|      "rel": "Out",
+    #|      "cols": [
+    #|        {"expr": "Ctx", "ctx": "idx"},
+    #|        {"kind": "ctx", "name": "k"},
+    #|        {"kind": "coalesce", "coalesce": ["$self", {"const": 7}]}
+    #|      ]
+    #|    }
+    #|  ]
+    #|}
+  let _ = decode_shred_spec(@json.parse(legacy_spec_str, preserve_number_repr=true))
+
+  // Reject conflicting maxDepth/max_depth, invalid maxDepth, fractional index, unknown keys, deep coalesce
+  for bad_spec_str in [
+    "{\"rules\":[],\"maxDepth\":10,\"max_depth\":20}",
+    "{\"rules\":[],\"maxDepth\":0}",
+    "{\"rules\":[],\"maxDepth\":-1}",
+    "{\"rules\":[],\"maxDepth\":1.5}",
+    "{\"rules\":[],\"maxDepth\":2147483648}",
+    "{\"rules\":[],\"typo\":1}",
+    "{\"rules\":[{\"rel\":\"R\",\"unknown\":1}]}",
+    "{\"rules\":[{\"rel\":\"R\",\"optional\":\"yes\"}]}",
+    "{\"rules\":[{\"rel\":\"R\",\"path\":[{\"op\":\"index\",\"index\":1.5}]}]}",
+    "{\"rules\":[{\"rel\":\"R\",\"path\":[{\"op\":\"field\",\"name\":\"a\",\"extra\":1}]}]}",
+    "{\"rules\":[{\"rel\":\"R\",\"cols\":[{\"op\":\"self\",\"extra\":1}]}]}",
+    "{\"rules\":[{\"rel\":\"R\",\"path\":[{\"op\":\"field\",\"kind\":\"field\",\"name\":\"a\"}]}]}",
+  ] {
+    let sp = @json.parse(bad_spec_str, preserve_number_repr=true)
+    let mut failed = false
+    try {
+      let _ = decode_shred_spec(sp)
+    } catch {
+      ToolError(_) => failed = true
+    }
+    assert_true(failed)
+  }
+
+  // Canonical ShredSpec v1 parity with @latticelog/core: maxDepth > 256 and empty coalesce accepted
+  let _ = decode_shred_spec(
+    @json.parse(
+      "{\"maxDepth\":512,\"rules\":[{\"rel\":\"R\",\"cols\":[{\"op\":\"coalesce\",\"exprs\":[]}]}]}",
+      preserve_number_repr=true,
+    ),
+  )
+
+  // Deeply nested coalesce (> MaxShredDepth=32) must fail cleanly iteratively
+  let mut deep_coal = j_obj([("op", j_str("self"))])
+  for _ in 0..<35 {
+    deep_coal = j_obj([("op", j_str("coalesce")), ("exprs", j_arr([deep_coal]))])
+  }
+  let mut coal_depth_failed = false
+  try {
+    let _ = decode_shred_spec(
+      j_obj([("rules", j_arr([j_obj([("rel", j_str("R")), ("cols", j_arr([deep_coal]))])]))]),
+    )
+  } catch {
+    ToolError(msg) => coal_depth_failed = msg.contains("depth")
+  }
+  assert_true(coal_depth_failed)
+
+  // 6. P0-1: Float repr preservation (0.0, -0.0, 1.0, 9007199254740992.0, 1.0e20) & Int vs Float key distinction
+  for f in [0.0, -0.0, 1.0, -5.0, 3.25, 9007199254740992.0, 1.0e20] {
+    let expected_f = if f == 0.0 { 0.0 } else { f }
+    let encoded = value_to_json(@latticelog.Value::Float(f))
+    let reparsed = @json.parse(encoded.stringify(), preserve_number_repr=true)
+    assert_eq(json_to_value(reparsed), @latticelog.Value::Float(expected_f))
+  }
+  assert_not_eq(
+    tuple_to_key_string([@latticelog.Value::Float(1.0)][:]),
+    tuple_to_key_string([@latticelog.Value::Int(1L)][:]),
+  )
+  // NaN / Inf rejected on input
+  let mut nan_failed = false
+  try {
+    let _ = json_to_value(Json::number(0.0 / 0.0))
+  } catch {
+    ToolError(_) => nan_failed = true
+  }
+  assert_true(nan_failed)
+  let mut inf_failed = false
+  try {
+    let _ = json_to_value(Json::number(1.0 / 0.0))
+  } catch {
+    ToolError(_) => inf_failed = true
+  }
+  assert_true(inf_failed)
+
+  // 7. P0-2: explain_verdict canonicalizes decimal/exponent Int64, strips ignored object keys, and handles depth-64 Set / depth-62 Set+$interval
+  let _ = call_tool_ok(
+    pool,
+    "ingest_json",
+    @json.parse(
+      "{\"session\":\"big\",\"clear_first\":true,\"rows\":{\"Big\":[{\"x\":9007199254740993},{\"x\":9223372036854775807}]}}",
+      preserve_number_repr=true,
+    ),
+  )
+  let _ = call_tool_ok(pool, "check_action", j_obj([("session", j_str("big"))]))
+  guard call_tool_ok(
+      pool,
+      "explain_verdict",
+      @json.parse(
+        "{\"session\":\"big\",\"relation\":\"DenyReason\",\"tuple\":[\"big\",9007199254740993.0]}",
+        preserve_number_repr=true,
+      ),
+    )
+    is Object(exp_dec) else {
+    abort("expected object from explain_verdict")
+  }
+  assert_eq(j_get_bool(exp_dec, "found"), Some(true))
+  assert_eq(
+    exp_dec.get("tuple").unwrap().stringify(),
+    "[\"big\",\"9007199254740993\"]",
+  )
+
+  guard call_tool_ok(
+      pool,
+      "explain_verdict",
+      @json.parse(
+        "{\"session\":\"big\",\"relation\":\"DenyReason\",\"tuple\":{\"tag\":\"big\",\"v\":9.223372036854775807e18,\"pad\":[0,1,2,3,4,5]}}",
+        preserve_number_repr=true,
+      ),
+    )
+    is Object(exp_obj) else {
+    abort("expected object from explain_verdict")
+  }
+  assert_eq(j_get_bool(exp_obj, "found"), Some(true))
+  let exp_obj_tuple = exp_obj.get("tuple").unwrap().stringify()
+  assert_true(exp_obj_tuple.contains("\"9223372036854775807\""))
+  assert_false(exp_obj_tuple.contains("pad"))
+
+  // Depth-64 Set with unsafe Int64 and depth-62 Set with $interval in explain_verdict
+  let _ = call_tool_ok(
+    pool,
+    "load_policy",
+    j_obj([
+      ("session", j_str("deep_set")),
+      (
+        "program",
+        j_str(
+          "rel S(x: Set).\nrel Decision(d: Str).\nDecision(\"ok\") :- S(_).",
+        ),
+      ),
+    ]),
+  )
+  let mut deep64_str = "9007199254740993"
+  for _ in 0..<64 {
+    deep64_str = "[\{deep64_str}]"
+  }
+  let _ = call_tool_ok(
+    pool,
+    "ingest_json",
+    @json.parse(
+      "{\"session\":\"deep_set\",\"rows\":{\"S\":[{\"x\":\{deep64_str}}]}}",
+      preserve_number_repr=true,
+    ),
+  )
+  guard call_tool_ok(
+      pool,
+      "explain_verdict",
+      @json.parse(
+        "{\"session\":\"deep_set\",\"relation\":\"S\",\"tuple\":[\{deep64_str}]}",
+        preserve_number_repr=true,
+      ),
+    )
+    is Object(exp_deep64) else {
+    abort("expected object from explain_verdict")
+  }
+  assert_eq(j_get_bool(exp_deep64, "found"), Some(true))
+  assert_true(
+    exp_deep64.get("tuple").unwrap().stringify().contains("\"9007199254740993\""),
+  )
+
+  let mut deep62_iv_str = "{\"$interval\":{\"lo\":9007199254740993,\"hi\":null}}"
+  for _ in 0..<62 {
+    deep62_iv_str = "[\{deep62_iv_str}]"
+  }
+  let _ = call_tool_ok(
+    pool,
+    "ingest_json",
+    @json.parse(
+      "{\"session\":\"deep_set\",\"rows\":{\"S\":[{\"x\":\{deep62_iv_str}}]}}",
+      preserve_number_repr=true,
+    ),
+  )
+  guard call_tool_ok(
+      pool,
+      "explain_verdict",
+      @json.parse(
+        "{\"session\":\"deep_set\",\"relation\":\"S\",\"tuple\":[\{deep62_iv_str}]}",
+        preserve_number_repr=true,
+      ),
+    )
+    is Object(exp_deep62) else {
+    abort("expected object from explain_verdict")
+  }
+  assert_eq(j_get_bool(exp_deep62, "found"), Some(true))
+  assert_true(
+    exp_deep62.get("tuple").unwrap().stringify().contains("\"9007199254740993\""),
+  )
+
+  // 8. P1-2: retract_rows accepts exact decimal/exp Int64 on Int column and rejects unsafe bare int on Float column
+  guard call_tool_ok(
+      pool,
+      "simulate_what_if",
+      @json.parse(
+        "{\"session\":\"big\",\"retract_rows\":{\"Big\":[[9007199254740993.0],[9.223372036854775807e18]]}}",
+        preserve_number_repr=true,
+      ),
+    )
+    is Object(wif_dec) else {
+    abort("expected object from simulate_what_if")
+  }
+  assert_eq(j_get_str(wif_dec, "before_decision"), Some("deny"))
+  assert_eq(j_get_str(wif_dec, "after_decision"), Some("allow"))
+
+  let _ = call_tool_ok(
+    pool,
+    "load_policy",
+    j_obj([
+      ("session", j_str("flt")),
+      (
+        "program",
+        j_str("rel F(x: Float).\nrel Decision(d: Str).\nDecision(\"ok\") :- F(_)."),
+      ),
+    ]),
+  )
+  let _ = call_tool_expect_err(
+    pool,
+    "simulate_what_if",
+    @json.parse(
+      "{\"session\":\"flt\",\"retract_rows\":{\"F\":[[9007199254740993]]}}",
+      preserve_number_repr=true,
+    ),
+  )
+
+  // 9. P2-2/P2-4: $custom Int32 boundaries, uppercase hex -> lowercase hex, raw-first huge int, Set depth > 64, and MaxShredExprs cap
+  let c_min = @json.parse(
+    "{\"$custom\":-2147483648,\"payload\":\"DEADBEEF\"}",
+    preserve_number_repr=true,
+  )
+  assert_eq(
+    json_to_value(c_min),
+    @latticelog.Value::Custom(tag=-2147483648, payload=b"\xde\xad\xbe\xef"),
+  )
+  assert_eq(
+    value_to_json(json_to_value(c_min)).stringify(),
+    "{\"$custom\":-2147483648,\"payload\":\"deadbeef\"}",
+  )
+  let c_max = @json.parse(
+    "{\"$custom\":2147483647,\"payload\":\"\"}",
+    preserve_number_repr=true,
+  )
+  assert_eq(
+    json_to_value(c_max),
+    @latticelog.Value::Custom(tag=2147483647, payload=b""),
+  )
+  let c_under_j = @json.parse(
+    "{\"$custom\":-2147483649,\"payload\":\"\"}",
+    preserve_number_repr=true,
+  )
+  let mut c_underflow = false
+  try {
+    let _ = json_to_value(c_under_j)
+  } catch {
+    ToolError(_) => c_underflow = true
+  }
+  assert_true(c_underflow)
+
+  // Raw-first exact Int64 handles "1" + 310 zeros + "e-310" == 1L
+  let sb310 = StringBuilder(capacity=320)
+  sb310.write_string("{\"int\":1")
+  for _ in 0..<310 {
+    sb310.write_char('0')
+  }
+  sb310.write_string("e-310}")
+  assert_eq(
+    json_to_value(@json.parse(sb310.to_string(), preserve_number_repr=true)),
+    @latticelog.Value::Int(1L),
+  )
+
+  // Set nesting depth > 64 rejected
+  let mut deep65 = j_int(1)
+  for _ in 0..<65 {
+    deep65 = j_arr([deep65])
+  }
+  let mut set_depth_err = false
+  try {
+    let _ = json_to_value(deep65)
+  } catch {
+    ToolError(msg) => set_depth_err = msg.contains("depth")
+  }
+  assert_true(set_depth_err)
+
+  // MaxShredExprs (4096) budget exhausted cleanly
+  let many_cols : Array[Json] = []
+  for _ in 0..<4100 {
+    many_cols.push(j_obj([("op", j_str("self"))]))
+  }
+  let mut expr_budget_err = false
+  try {
+    let _ = decode_shred_spec(
+      j_obj([("rules", j_arr([j_obj([("rel", j_str("R")), ("cols", j_arr(many_cols))])]))]),
+    )
+  } catch {
+    ToolError(msg) => expr_budget_err = msg.contains("expression count")
+  }
+  assert_true(expr_budget_err)
+
+  // MaxValueJsonNodes budget exhausted cleanly
+  let huge_set : Array[Json] = []
+  for _ in 0..<65600 {
+    huge_set.push(j_int(1))
+  }
+  let mut node_budget_err = false
+  try {
+    let _ = json_to_value(j_arr(huge_set))
+  } catch {
+    ToolError(msg) => node_budget_err = msg.contains("node budget")
+  }
+  assert_true(node_budget_err)
+}
+
+
+
+
