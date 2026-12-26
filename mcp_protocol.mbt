@@ -140,7 +140,12 @@ fn build_tools_list() -> Json {
     ("description", j_str("Named policy session (default: \"default\", max 16 LRU slots).")),
   ])
   let shred_rules_prop = j_obj([
-    ("description", j_str("Optional ShredSpec JSON (array of rules or {rules, max_depth}) covering Field/Index/EachElem/EachElemIndexed/EachEntry and SelfVal/Field/Path/Ctx/Const/Coalesce.")),
+    (
+      "description",
+      j_str(
+        "Optional canonical ShredSpec v1 JSON ({rules, maxDepth?: Int32 >= 1, default 256}) with op steps (field/index/eachElem/eachElemIndexed/eachEntry), op exprs (self/field/path/ctx/const/coalesce), and bind [[name, expr]]; MCP enforces AST caps (depth<=32, rules<=128, exprs<=4096, path/coalesce<=32). Legacy aliases (kind/snake_case/max_depth/object bind/top-level array) also accepted.",
+      ),
+    ),
   ])
   j_arr([
     j_obj([
@@ -995,6 +1000,7 @@ fn tool_explain_verdict(
       let dag_opt = eng.explain_json(rel_name, tuple_json) catch {
         err => raise ToolError(format_datalog_error(err))
       }
+      let echoed_tuple = canonicalize_explain_tuple(eng, rel_name, tuple_json)
       match dag_opt {
         Some(dag) => {
           let (pruned, summary) = prune_and_render_proof(
@@ -1006,7 +1012,7 @@ fn tool_explain_verdict(
             ("session", j_str(sess.name)),
             ("found", j_bool(true)),
             ("relation", j_str(rel_name)),
-            ("tuple", tuple_json),
+            ("tuple", echoed_tuple),
             ("summary", j_str(summary)),
             ("proof", pruned),
           ])
@@ -1017,7 +1023,7 @@ fn tool_explain_verdict(
             ("session", j_str(sess.name)),
             ("found", j_bool(false)),
             ("relation", j_str(rel_name)),
-            ("tuple", tuple_json),
+            ("tuple", echoed_tuple),
             ("summary", j_str("Tuple not derived or absent.")),
             ("proof", Json::null()),
           ])

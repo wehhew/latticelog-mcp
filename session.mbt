@@ -215,20 +215,26 @@ fn retract_rows_from_engine(
   eng : @latticelog.Engine,
   rows_map : Map[String, Json],
 ) -> Int32 raise McpToolError {
+  let plan = eng.explain_plan()
   let mut removed : Int32 = 0
   for rel_name, rows_json in rows_map {
     guard rows_json is Array(raw_rows) else {
       raise ToolError("retract_rows['\{rel_name}'] must be an array")
     }
+    let schema_opt = find_schema(plan, rel_name)
     for row in raw_rows {
       guard row is Array(cells) else {
         raise ToolError(
           "retract_rows['\{rel_name}'] entries must be positional arrays (use retract_keys for named objects)",
         )
       }
-      let vals : Array[@latticelog.Value] = []
-      for c in cells {
-        vals.push(json_to_value(c))
+      let vals : Array[@latticelog.Value] = Array(capacity=cells.length())
+      for i = 0; i < cells.length(); i = i + 1 {
+        let col_type = match schema_opt {
+          Some(schema) => schema_col_type_at(schema, i)
+          None => None
+        }
+        vals.push(json_to_value_for_col(cells[i], col_type))
       }
       let ok = eng.retract(rel_name, vals[:]) catch {
         err => raise ToolError(format_datalog_error(err))

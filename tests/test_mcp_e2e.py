@@ -702,6 +702,233 @@ def run_suite(
         assert err_big["error"]["code"] == -32600
         transcript.append(("err.too_long", canonicalize_tool_resp(err_big)))
 
+        # 6b. Issue #12: Canonical ShredSpec v1 (CYCLONEDX_SHRED_SPEC) + lossless Int64 & overflow over live stdio
+        r_cdx_pol, _ = p.tool_call(
+            "load_policy",
+            {
+                "session": "cdx12",
+                "program": (
+                    'rel CdxMetaRoot(r: Str).\n'
+                    'rel CdxRawLicense(p: Str, l: Str).\n'
+                    'rel Dep(a: Str, b: Str).\n'
+                    'rel Decision(d: Str).\n'
+                    'Decision("ok") :- CdxMetaRoot(_).'
+                ),
+            },
+        )
+        assert r_cdx_pol["result"]["isError"] is False
+        cdx_spec_v1 = {
+            "maxDepth": 64,
+            "rules": [
+                {
+                    "rel": "CdxMetaRoot",
+                    "path": [{"op": "field", "name": "metadata"}, {"op": "field", "name": "component"}],
+                    "cols": [{
+                        "op": "coalesce",
+                        "exprs": [
+                            {"op": "field", "name": "bom-ref"},
+                            {"op": "field", "name": "purl"},
+                            {"op": "field", "name": "name"},
+                        ],
+                    }],
+                    "optional": True,
+                },
+                {
+                    "path": [{"op": "field", "name": "components"}, {"op": "eachElem"}],
+                    "bind": [["pkg", {
+                        "op": "coalesce",
+                        "exprs": [
+                            {"op": "field", "name": "bom-ref"},
+                            {"op": "field", "name": "purl"},
+                            {"op": "field", "name": "name"},
+                        ],
+                    }]],
+                    "children": [{
+                        "rel": "CdxRawLicense",
+                        "path": [{"op": "field", "name": "licenses"}, {"op": "eachElem"}],
+                        "cols": [
+                            {"op": "ctx", "name": "pkg"},
+                            {
+                                "op": "coalesce",
+                                "exprs": [
+                                    {"op": "field", "name": "expression"},
+                                    {"op": "path", "segments": ["license", "id"]},
+                                    {"op": "path", "segments": ["license", "name"]},
+                                    {"op": "const", "value": "UNKNOWN"},
+                                ],
+                            },
+                        ],
+                        "optional": True,
+                    }],
+                    "optional": True,
+                },
+                {
+                    "path": [{"op": "field", "name": "dependencies"}, {"op": "eachElem"}],
+                    "bind": [["parent", {"op": "field", "name": "ref"}]],
+                    "children": [{
+                        "rel": "Dep",
+                        "path": [{"op": "field", "name": "dependsOn"}, {"op": "eachElem"}],
+                        "cols": [{"op": "ctx", "name": "parent"}, {"op": "self"}],
+                        "optional": True,
+                    }],
+                    "optional": True,
+                },
+            ],
+        }
+        cdx_bom_v1 = {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+            "metadata": {"component": {"bom-ref": "pkg:npm/acme-svc@1.0.0", "name": "acme-svc"}},
+            "components": [
+                {"bom-ref": "pkg:npm/acme-svc@1.0.0", "name": "acme-svc", "licenses": [{"license": {"id": "Apache-2.0"}}]},
+                {"bom-ref": "pkg:npm/xml-core@3.1.0", "name": "xml-core", "licenses": [{"expression": "MIT OR GPL-3.0-only"}]},
+                {"bom-ref": "pkg:npm/strict-gpl@0.9.0", "name": "strict-gpl", "licenses": [{"license": {"id": "GPL-3.0-only"}}]},
+            ],
+            "dependencies": [
+                {"ref": "pkg:npm/acme-svc@1.0.0", "dependsOn": ["pkg:npm/xml-core@3.1.0"]},
+                {"ref": "pkg:npm/xml-core@3.1.0", "dependsOn": ["pkg:npm/strict-gpl@0.9.0"]},
+            ],
+        }
+        r_cdx_ing, _ = p.tool_call(
+            "ingest_json",
+            {"session": "cdx12", "json_data": cdx_bom_v1, "shred_rules": cdx_spec_v1},
+        )
+        assert r_cdx_ing["result"]["isError"] is False
+        assert r_cdx_ing["result"]["structuredContent"]["shred_facts_loaded"] == 6
+        transcript.append(("interop.cdx_shred_v1", canonicalize_tool_resp(r_cdx_ing)))
+
+        r_big_pol, _ = p.tool_call(
+            "load_policy",
+            {
+                "session": "big12",
+                "program": (
+                    'rel Big(x: Int).\n'
+                    'rel DenyReason(tag: Str, v: Int).\n'
+                    'rel Decision(d: Str).\n'
+                    'DenyReason("big", x) :- Big(x).\n'
+                    'Decision("deny") :- DenyReason(_, _).\n'
+                    'Decision("allow") :- not DenyReason(_, _).'
+                ),
+            },
+        )
+        assert r_big_pol["result"]["isError"] is False
+        r_big_ing, _ = p.tool_call(
+            "ingest_json",
+            {
+                "session": "big12",
+                "json_data": {"k": 1},
+                "shred_rules": {
+                    "rules": [{
+                        "rel": "Big",
+                        "cols": [{"op": "const", "value": 9007199254740993}],
+                    }]
+                },
+            },
+        )
+        assert r_big_ing["result"]["isError"] is False
+        r_big_chk, _ = p.tool_call("check_action", {"session": "big12", "query_relations": ["Big"]})
+        sc_big = r_big_chk["result"]["structuredContent"]
+        assert sc_big["decision"] == "deny"
+        assert '["big","9007199254740993"]' in sc_big["deny_reasons"]
+        assert sc_big["proofs"][0]["tuple"] == ["big", "9007199254740993"]
+        transcript.append(("interop.big_int64_check", canonicalize_tool_resp(r_big_chk)))
+
+        r_big_wif, _ = p.tool_call(
+            "simulate_what_if",
+            {"session": "big12", "retract_rows": {"Big": [[9007199254740993]]}},
+        )
+        assert r_big_wif["result"]["isError"] is False
+        assert r_big_wif["result"]["structuredContent"]["before_decision"] == "deny"
+        assert r_big_wif["result"]["structuredContent"]["after_decision"] == "allow"
+        transcript.append(("interop.big_int64_retract", canonicalize_tool_resp(r_big_wif)))
+
+        r_big_ovf, _ = p.tool_call(
+            "simulate_what_if",
+            {"session": "big12", "retract_rows": {"Big": [[{"int": "99999999999999999999"}]]}},
+        )
+        assert r_big_ovf["result"]["isError"] is True
+        transcript.append(("interop.big_int64_overflow", canonicalize_tool_resp(r_big_ovf)))
+
+        # Verify all 4 Int64 boundaries (-9007199254740993, INT64_MAX, INT64_MIN) + explain_verdict + retract_keys over stdio
+        for boundary_val in (-9007199254740993, 9223372036854775807, -9223372036854775808):
+            b_str = str(boundary_val)
+            r_bi, _ = p.tool_call(
+                "ingest_json",
+                {"session": "big12", "clear_first": True, "rows": {"Big": [{"x": boundary_val}]}},
+            )
+            assert r_bi["result"]["isError"] is False
+            r_bc, _ = p.tool_call("check_action", {"session": "big12"})
+            sc_bc = r_bc["result"]["structuredContent"]
+            assert sc_bc["decision"] == "deny"
+            assert f'["big","{b_str}"]' in sc_bc["deny_reasons"]
+            assert sc_bc["proofs"][0]["tuple"] == ["big", b_str]
+            r_be, _ = p.tool_call(
+                "explain_verdict",
+                {"session": "big12", "relation": "DenyReason", "tuple": ["big", boundary_val]},
+            )
+            assert r_be["result"]["isError"] is False
+            assert r_be["result"]["structuredContent"]["found"] is True
+            assert r_be["result"]["structuredContent"]["tuple"] == ["big", b_str]
+            r_rk, _ = p.tool_call(
+                "simulate_what_if",
+                {"session": "big12", "retract_keys": {"Big": [[boundary_val]]}},
+            )
+            assert r_rk["result"]["isError"] is False
+            assert r_rk["result"]["structuredContent"]["before_decision"] == "deny"
+            assert r_rk["result"]["structuredContent"]["after_decision"] == "allow"
+        transcript.append(("interop.big_int64_boundaries", canonicalize_tool_resp(r_rk)))
+
+        # Canonical $interval & $top sentinels over live stdio
+        r_lat_pol, _ = p.tool_call(
+            "load_policy",
+            {
+                "session": "lat12",
+                "program": (
+                    'lat Range(k: Str; r: Interval).\n'
+                    'rel DenyReason(k: Str, r: Interval).\n'
+                    'rel Decision(d: Str).\n'
+                    'DenyReason(k, r) :- Range(k; r).\n'
+                    'Decision("deny") :- DenyReason(_, _).\n'
+                    'Decision("allow") :- not DenyReason(_, _).'
+                ),
+            },
+        )
+        assert r_lat_pol["result"]["isError"] is False
+        r_lat_ing, _ = p.tool_call(
+            "ingest_json",
+            {
+                "session": "lat12",
+                "rows": {
+                    "Range": [
+                        {"k": "iv", "r": {"$interval": {"lo": 9007199254740993, "hi": 9223372036854775807}}},
+                    ]
+                },
+            },
+        )
+        assert r_lat_ing["result"]["isError"] is False
+        r_lat_chk, _ = p.tool_call("check_action", {"session": "lat12"})
+        sc_lat = r_lat_chk["result"]["structuredContent"]
+        assert sc_lat["decision"] == "deny"
+        assert sc_lat["proofs"][0]["tuple"] == [
+            "iv",
+            {"$interval": {"lo": "9007199254740993", "hi": "9223372036854775807"}},
+        ]
+        r_lat_wif, _ = p.tool_call(
+            "simulate_what_if",
+            {
+                "session": "lat12",
+                "retract_rows": {
+                    "Range": [
+                        ["iv", {"$interval": {"lo": "9007199254740993", "hi": "9223372036854775807"}}],
+                    ]
+                },
+            },
+        )
+        assert r_lat_wif["result"]["isError"] is False
+        assert r_lat_wif["result"]["structuredContent"]["before_decision"] == "deny"
+        assert r_lat_wif["result"]["structuredContent"]["after_decision"] == "allow"
+        transcript.append(("interop.interval_sentinel", canonicalize_tool_resp(r_lat_wif)))
+
         # 7. Scale-500 release-mode demand-driven benchmark
         r, _ = p.tool_call(
             "load_policy",

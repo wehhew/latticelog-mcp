@@ -478,7 +478,7 @@ async fn serve_stdio_loop() -> Unit {
     if line.is_empty() {
       continue
     }
-    let parsed = @json.parse(line) catch {
+    let parsed = @json.parse(line, preserve_number_repr=true) catch {
       err => {
         let resp = jsonrpc_error(Json::null(), -32700, "Parse error: \{err}")
         @stdio.stdout.text.write(resp.stringify() + "\n") catch { _ => break }
