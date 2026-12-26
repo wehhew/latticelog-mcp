@@ -433,11 +433,11 @@ button.ghost:hover:not(:disabled) {
 }
 
 .lang-toggle {
-  padding: 4px 7px;
+  padding: 3px 6px;
   font-size: 11px;
   line-height: 1.2;
-  background: transparent;
-  border-color: var(--ll-hairline);
+  background: var(--ll-surface-2);
+  border-color: var(--ll-hairline-hi);
   color: var(--ll-fg-muted);
 }
 

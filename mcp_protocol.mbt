@@ -427,6 +427,17 @@ fn build_tools_list() -> Json {
                   ),
                 ]),
               ),
+              (
+                "lang",
+                j_obj([
+                  ("type", j_str("string")),
+                  ("enum", j_arr([j_str("zh"), j_str("en")])),
+                  (
+                    "description",
+                    j_str("Optional initial UI display language ('zh' or 'en')."),
+                  ),
+                ]),
+              ),
             ]),
           ),
         ]),
@@ -1247,7 +1258,7 @@ fn tool_open_guard_panel(
   args : Map[String, Json],
 ) -> (String, Json) raise McpToolError {
   let requested_session = j_get_str(args, "session")
-  match j_get_str(args, "preset") {
+  let (summary, base_sc) = match j_get_str(args, "preset") {
     Some(p) => {
       let target_sess = match requested_session {
         Some(s) if !s.trim().is_empty() => s.trim().to_owned()
@@ -1263,6 +1274,12 @@ fn tool_open_guard_panel(
     }
     None => build_pool_state_snapshot(pool, requested_session, "panel")
   }
+  let sc = match j_get_str(args, "lang") {
+    Some("zh") => attach_field(base_sc, "lang", j_str("zh"))
+    Some("en") => attach_field(base_sc, "lang", j_str("en"))
+    _ => base_sc
+  }
+  (summary, sc)
 }
 
 ///|

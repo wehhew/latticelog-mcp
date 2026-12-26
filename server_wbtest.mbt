@@ -2671,3 +2671,28 @@ test "hardened git args include safe.directory=* alongside read-only safety over
   assert_eq(args[args.length() - 3], "status")
 }
 
+///|
+test "open_guard_panel optional lang parameter" {
+  let pool = SessionPool::new()
+  let (_, sc_empty) = tool_open_guard_panel(pool, Map([]))
+  match sc_empty {
+    Object(m) => assert_true(m.get("lang") is None)
+    _ => fail("expected object")
+  }
+  let (_, sc_zh) = tool_open_guard_panel(pool, Map([("lang", j_str("zh"))]))
+  match sc_zh {
+    Object(m) => assert_eq(j_get_str(m, "lang"), Some("zh"))
+    _ => fail("expected object")
+  }
+  let (_, sc_en) = tool_open_guard_panel(pool, Map([("lang", j_str("en"))]))
+  match sc_en {
+    Object(m) => assert_eq(j_get_str(m, "lang"), Some("en"))
+    _ => fail("expected object")
+  }
+  let (_, sc_bad) = tool_open_guard_panel(pool, Map([("lang", j_str("fr"))]))
+  match sc_bad {
+    Object(m) => assert_true(m.get("lang") is None)
+    _ => fail("expected object")
+  }
+}
+

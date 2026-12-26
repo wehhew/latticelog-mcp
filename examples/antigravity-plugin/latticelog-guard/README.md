@@ -1,6 +1,8 @@
 # LatticeLog Guard — Antigravity UI Plugin
 
-Interactive MCP App (SEP-1865) plugin for Antigravity backed by `wehhew/latticelog_mcp@0.2.1` (Carbon Graphite & Swiss Editorial panel with pure-SVG Proof DAG, immutable snapshot cache, and L3 `audit_diff`).
+> [简体中文说明](README.zh-CN.md)
+
+Interactive MCP App (SEP-1865) plugin for Antigravity backed by `wehhew/latticelog_mcp@0.2.1` (Carbon Graphite & Swiss Editorial panel with pure-SVG Proof DAG, full Chinese/English UI localization, immutable snapshot cache, and L3 `audit_diff`).
 
 ## Quick Install
 

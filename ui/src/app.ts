@@ -101,18 +101,32 @@ interface Messages {
   viewJson: string;
   camFit: string;
   camFocus: string;
+  zoomInLabel: string;
+  zoomOutLabel: string;
   noProofYet: string;
   proofAbsent: string;
   proofSummaryTag: string;
   proofPruned: string;
+  proofRefTag: string;
+  proofAbsentReason: string;
   cardWhatIf: string;
   simVex: string;
   simVexGpl: string;
   simRetractDeny: string;
+  simWsApprove: string;
   labelAddRows: string;
   labelRetractKeys: string;
+  wifAddPlaceholder: string;
+  wifRetractPlaceholder: string;
   runWhatIfBtn: string;
   noViolationChange: string;
+  verdictDenyBanner: (count: number) => string;
+  verdictEscalateBanner: (count: number) => string;
+  verdictAllowBanner: string;
+  verdictEvaluatedBanner: (session: string) => string;
+  chatVerdictHeader: (session: string, dec: string) => string;
+  chatAssuranceLine: (level: string, toctou: boolean) => string;
+  ctxPrefix: (session: string, dec: string, level: string) => string;
   cardWorkbench: string;
   labelSession: string;
   sessionPlaceholder: string;
@@ -199,18 +213,40 @@ const I18N: Record<Lang, Messages> = {
     viewJson: "JSON",
     camFit: "适配",
     camFocus: "聚焦",
+    zoomInLabel: "放大图谱",
+    zoomOutLabel: "缩小图谱",
     noProofYet: "尚未加载因果证明图。",
     proofAbsent: "该元组未推导或无可用证明。",
     proofSummaryTag: "摘要",
     proofPruned: "(已裁剪)",
+    proofRefTag: " (复用引用)",
+    proofAbsentReason: "基表中不存在",
     cardWhatIf: "What-If 反事实模拟",
     simVex: "模拟 VEX 豁免",
     simVexGpl: "模拟 VEX + 替换 GPL",
     simRetractDeny: "模拟撤销显式拒绝",
+    simWsApprove: "模拟用户点名授权",
     labelAddRows: "新增事实 add_rows (JSON)",
     labelRetractKeys: "回撤主键 retract_keys (JSON)",
+    wifAddPlaceholder: '{"关系名": [["列1", "列2"]]}',
+    wifRetractPlaceholder: '{"关系名": [["主键1", "主键2"]]}',
     runWhatIfBtn: "运行模拟 (fork)",
     noViolationChange: "违例集合无变化。",
+    verdictDenyBanner: (n) =>
+      `已拦截（DENY）：命中 ${n} 项策略违例，点击下方条目查看因果证明图。`,
+    verdictEscalateBanner: (n) =>
+      n > 0
+        ? `需人工复核（ESCALATE）：命中 ${n} 项待确认风险，请核查后决定是否放行。`
+        : "需人工复核（ESCALATE）：当前操作未命中自动放行条件，请人工确认。",
+    verdictAllowBanner: "已放行（ALLOW）：零策略违例，满足全部安全约束。",
+    verdictEvaluatedBanner: (s) =>
+      `会话 '${s}' 求值完成（该规则集未定义 Decision 裁决关系）。`,
+    chatVerdictHeader: (s, dec) =>
+      `LatticeLog Guard 策略裁决（会话 ${s}）：**${dec}**`,
+    chatAssuranceLine: (lvl, toctou) =>
+      `- 保证层级：\`${lvl}\`（\`toctou_protected=${String(toctou)}\`）`,
+    ctxPrefix: (s, dec, lvl) =>
+      `LatticeLog Guard（会话 ${s}）裁决=${dec} 保证层级=${lvl}`,
     cardWorkbench: "自定义规则工作台 (.dl)",
     labelSession: "会话：",
     sessionPlaceholder: "会话名称",
@@ -299,18 +335,39 @@ const I18N: Record<Lang, Messages> = {
     viewJson: "JSON",
     camFit: "Fit",
     camFocus: "Focus",
+    zoomInLabel: "Zoom in",
+    zoomOutLabel: "Zoom out",
     noProofYet: "No Proof DAG loaded yet.",
     proofAbsent: "Tuple absent or no proof available.",
     proofSummaryTag: "summary",
     proofPruned: "(pruned)",
+    proofRefTag: " (ref)",
+    proofAbsentReason: "absent",
     cardWhatIf: "Counterfactual What-If Simulator",
     simVex: "Sim VEX Exempt",
     simVexGpl: "Sim VEX + Replace GPL",
     simRetractDeny: "Sim Retract ExplicitDeny",
+    simWsApprove: "Sim User-Approved Scope",
     labelAddRows: "add_rows (JSON)",
     labelRetractKeys: "retract_keys (JSON)",
+    wifAddPlaceholder: '{"RelName": [["col1", "col2"]]}',
+    wifRetractPlaceholder: '{"RelName": [["key1", "key2"]]}',
     runWhatIfBtn: "Run What-If (fork)",
     noViolationChange: "No change in violations.",
+    verdictDenyBanner: (n) =>
+      `Decision=deny; ${n} violation(s) matched. Click any item below to inspect its Proof DAG.`,
+    verdictEscalateBanner: (n) =>
+      n > 0
+        ? `Decision=escalate; ${n} item(s) require human review.`
+        : "Decision=escalate; review required.",
+    verdictAllowBanner: "Decision=allow; zero policy violations.",
+    verdictEvaluatedBanner: (s) =>
+      `Evaluated session '${s}' (no Decision relation).`,
+    chatVerdictHeader: (s, dec) => `LatticeLog Guard (${s}): **${dec}**`,
+    chatAssuranceLine: (lvl, toctou) =>
+      `- Assurance: \`${lvl}\` (\`toctou_protected=${String(toctou)}\`)`,
+    ctxPrefix: (s, dec, lvl) =>
+      `LatticeLog Guard (${s}) decision=${dec} assurance=${lvl}`,
     cardWorkbench: "Custom .dl Rule Workbench",
     labelSession: "Session:",
     sessionPlaceholder: "session name",
@@ -377,8 +434,130 @@ const I18N: Record<Lang, Messages> = {
   },
 };
 
-function detectLangFromLocale(locale?: string): Lang {
-  return typeof locale === "string" && /^zh/i.test(locale.trim()) ? "zh" : "en";
+const VIOLATION_LABELS_ZH: Record<string, string> = {
+  // SBOM supply-chain audit
+  vuln_impact: "高危漏洞波及",
+  license_conflict: "开源协议冲突",
+  // RBAC access-control audit
+  explicit_deny: "显式拒绝策略",
+  missing_permission: "缺少访问权限",
+  // Workspace guard hard-deny rules
+  path_traversal: "路径穿越逃逸",
+  outside_workspace: "越界访问工作区外路径",
+  secret_access: "敏感凭据/密钥访问",
+  symlink_secret_escape: "软链接逃逸至密钥文件",
+  symlink_workspace_escape: "软链接逃逸至工作区外",
+  symlink_protected_escape: "软链接逃逸至受保护文件",
+  protected_file: "触碰受保护关键文件",
+  dangerous_command_flag: "高危命令参数",
+  delete_untracked_unrecoverable: "删除未跟踪文件（不可恢复）",
+  delete_dirty_unrecoverable: "删除未提交修改（不可恢复）",
+  transitive_release_impact: "删除波及公开发布包",
+  transitive_release_impact_write: "修改波及公开发布包",
+  delete_depended_pkg_file: "删除被下游依赖的包文件",
+  compound_risk_threshold: "复合风险分超阈值",
+  corrupt_manifest: "清单文件损坏（fail-closed）",
+  symlink_cycle: "软链接循环",
+  invalid_path_syntax: "非法路径语法",
+  audit_diff_truncated: "差异审计结果截断",
+  deleted_manifest: "关键清单文件被删除",
+  unverified_manifest_change: "清单变更未经校验",
+  // Workspace guard escalate rules
+  deny_only_mode: "仅拦截模式（需人工放行）",
+  intent_has_restriction: "用户意图包含限制条件",
+  outside_named_needs_confirm: "点名工作区外路径需确认",
+  named_uncommitted_needs_review: "点名删除未提交文件需复核",
+  requires_intent_verification: "变更操作需核验用户意图",
+  ambiguous_intent: "操作意图不明确",
+  mbtx_escalated_needs_review: "脚本/工具读取需人工复核",
+  no_targets_parsed: "未能解析出目标路径",
+};
+
+const RELATION_LABELS_ZH: Record<string, string> = {
+  VulnImpact: "漏洞波及",
+  LicenseConflict: "协议冲突",
+  ProdDepth: "生产依赖跳数",
+  EffectiveRole: "生效角色",
+  DeniedByPolicy: "策略拒绝",
+  AllowedAccess: "允许访问",
+  SensitiveAccess: "敏感资源访问",
+  ReleaseImpact: "发布包波及",
+  TransitiveDepImpact: "传递依赖波及",
+  TotalRiskScore: "总风险分",
+  TargetRiskTags: "风险标签",
+};
+
+const PRESET_LABELS_ZH: Record<string, string> = {
+  sbom_audit: "SBOM 审计",
+  rbac_audit: "RBAC 审计",
+  workspace_guard: "工作区守卫",
+  custom: "自定义规则",
+};
+
+function detectNavigatorLang(): Lang {
+  if (typeof navigator !== "undefined") {
+    const list =
+      Array.isArray(navigator.languages) && navigator.languages.length > 0
+        ? navigator.languages
+        : navigator.language
+          ? [navigator.language]
+          : [];
+    if (list.some((loc) => typeof loc === "string" && /^zh/i.test(loc.trim()))) {
+      return "zh";
+    }
+  }
+  try {
+    const intlLoc = Intl.DateTimeFormat().resolvedOptions().locale;
+    if (typeof intlLoc === "string" && /^zh/i.test(intlLoc.trim())) {
+      return "zh";
+    }
+  } catch {
+    // ignore Intl failures in minimal environments
+  }
+  return "en";
+}
+
+function formatPresetName(preset: string): string {
+  if (state.lang === "zh" && PRESET_LABELS_ZH[preset]) {
+    return PRESET_LABELS_ZH[preset];
+  }
+  return preset;
+}
+
+function formatEvidenceRel(rel: string): string {
+  if (state.lang === "zh" && RELATION_LABELS_ZH[rel]) {
+    return `${RELATION_LABELS_ZH[rel]} (${rel})`;
+  }
+  return rel;
+}
+
+function formatVerdictReason(v: VerdictPayload): string {
+  const m = t();
+  const raw = v.reason || "";
+  if (state.lang !== "zh") {
+    return raw || `Decision: ${v.decision || "unknown"}`;
+  }
+  const dec = (v.decision || "").toLowerCase();
+  const denyCount = Array.isArray(v.deny_reasons) ? v.deny_reasons.length : 0;
+  const escCount = Array.isArray(v.escalate_reasons)
+    ? v.escalate_reasons.length
+    : 0;
+  if (!raw || raw.startsWith("Decision=deny")) {
+    return m.verdictDenyBanner(denyCount);
+  }
+  if (raw.startsWith("Decision=escalate")) {
+    return m.verdictEscalateBanner(escCount);
+  }
+  if (raw.startsWith("Decision=allow")) {
+    return m.verdictAllowBanner;
+  }
+  if (raw.startsWith("Evaluated session ")) {
+    return m.verdictEvaluatedBanner(v.session || state.activeSession);
+  }
+  if (dec === "deny") return m.verdictDenyBanner(denyCount);
+  if (dec === "escalate") return m.verdictEscalateBanner(escCount);
+  if (dec === "allow") return m.verdictAllowBanner;
+  return raw;
 }
 
 const SBOM_DEMO_CDX = {
@@ -474,9 +653,7 @@ Decision("deny") :- DenyReason(_, _).
 Decision("allow") :- not DenyReason(_, _).`;
 
 const state = {
-  lang: detectLangFromLocale(
-    typeof navigator !== "undefined" ? navigator.language : "en"
-  ) as Lang,
+  lang: detectNavigatorLang() as Lang,
   manualLang: false,
   proofView: "svg" as ProofViewMode,
   connected: false,
@@ -524,23 +701,50 @@ function el<K extends keyof HTMLElementTagNameMap>(
 function makeBrandLogoSvg(): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("class", "brand-mark");
-  svg.setAttribute("width", "17");
-  svg.setAttribute("height", "17");
-  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "18");
+  svg.setAttribute("height", "18");
+  svg.setAttribute("viewBox", "0 0 64 64");
   svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "1.9");
   svg.setAttribute("aria-hidden", "true");
 
-  const shield = document.createElementNS(SVG_NS, "path");
-  shield.setAttribute(
-    "d",
-    "M12 2L4 5.5v6.2c0 5 3.4 9.3 8 10.3 4.6-1 8-5.3 8-10.3V5.5L12 2z"
-  );
-  const diamond = document.createElementNS(SVG_NS, "path");
-  diamond.setAttribute("d", "M12 6.5l4.5 4.5-4.5 4.5L7.5 11 12 6.5z");
+  const tile = document.createElementNS(SVG_NS, "rect");
+  tile.setAttribute("x", "3");
+  tile.setAttribute("y", "3");
+  tile.setAttribute("width", "58");
+  tile.setAttribute("height", "58");
+  tile.setAttribute("rx", "13");
+  tile.setAttribute("fill", "var(--ll-surface-2)");
+  tile.setAttribute("stroke", "var(--ll-hairline-hi)");
+  tile.setAttribute("stroke-width", "3");
 
-  svg.append(shield, diamond);
+  const lambdaMain = document.createElementNS(SVG_NS, "path");
+  lambdaMain.setAttribute("d", "M17.5 19 L29 45");
+  lambdaMain.setAttribute("stroke", "currentColor");
+  lambdaMain.setAttribute("stroke-width", "4.8");
+  lambdaMain.setAttribute("stroke-linecap", "round");
+  lambdaMain.setAttribute("stroke-linejoin", "round");
+
+  const lambdaLeg = document.createElementNS(SVG_NS, "path");
+  lambdaLeg.setAttribute("d", "M23.2 32 L16.2 45");
+  lambdaLeg.setAttribute("stroke", "currentColor");
+  lambdaLeg.setAttribute("stroke-width", "4.8");
+  lambdaLeg.setAttribute("stroke-linecap", "round");
+  lambdaLeg.setAttribute("stroke-linejoin", "round");
+
+  const joinOp = document.createElementNS(SVG_NS, "path");
+  joinOp.setAttribute("d", "M35.5 29 V45 H48.5 V29");
+  joinOp.setAttribute("stroke", "currentColor");
+  joinOp.setAttribute("stroke-width", "4.8");
+  joinOp.setAttribute("stroke-linecap", "round");
+  joinOp.setAttribute("stroke-linejoin", "round");
+
+  const dot = document.createElementNS(SVG_NS, "circle");
+  dot.setAttribute("cx", "42");
+  dot.setAttribute("cy", "19.5");
+  dot.setAttribute("r", "4.6");
+  dot.setAttribute("fill", "var(--ll-ok)");
+
+  svg.append(tile, lambdaMain, lambdaLeg, joinOp, dot);
   return svg;
 }
 
@@ -600,10 +804,15 @@ function parseTupleString(raw: string): unknown[] | null {
 function formatViolationLabel(raw: string): string {
   const tup = parseTupleString(raw);
   if (tup && tup.length >= 2) {
-    return `${String(tup[0])}(${tup
+    const code = String(tup[0]);
+    const args = tup
       .slice(1)
       .map((x) => String(x))
-      .join(", ")})`;
+      .join(", ");
+    if (state.lang === "zh" && VIOLATION_LABELS_ZH[code]) {
+      return `${VIOLATION_LABELS_ZH[code]} · ${args} [${code}]`;
+    }
+    return `${code}(${args})`;
   }
   return raw;
 }
@@ -692,7 +901,10 @@ function describeNode(n: Record<string, unknown>): string {
     const kp = Array.isArray(n.key_pattern)
       ? n.key_pattern.map((x) => JSON.stringify(x)).join(", ")
       : "";
-    return `not ${String(n.rel || "?")}(${kp}) [${String(n.reason || "absent")}]`;
+    const rawReason = String(n.reason || "absent");
+    const reason =
+      rawReason === "absent" ? t().proofAbsentReason : rawReason;
+    return `not ${String(n.rel || "?")}(${kp}) [${reason}]`;
   }
   if (kind === "LatticeJoin") {
     const key = Array.isArray(n.key)
@@ -752,7 +964,7 @@ function renderProofNode(
         class:
           depth === 0 ? "proof-node root proof-leaf" : "proof-node proof-leaf",
       },
-      [...headerChildren, seen.has(id) ? " (ref)" : " (...)"]
+      [...headerChildren, seen.has(id) ? t().proofRefTag : " (...)"]
     );
   }
   const nextSeen = new Set(seen);
@@ -838,6 +1050,15 @@ function upsertSessionSummary(
 }
 
 function ingestToolPayload(payload: Record<string, unknown>): void {
+  if (
+    !state.manualLang &&
+    (payload.lang === "zh" || payload.lang === "en") &&
+    payload.lang !== state.lang
+  ) {
+    state.lang = payload.lang;
+    document.documentElement.lang = payload.lang === "zh" ? "zh-CN" : "en";
+    if (dagViewer) dagViewer.setLang(payload.lang);
+  }
   if (typeof payload.active_session === "string" && payload.active_session) {
     state.activeSession = payload.active_session;
   } else if (typeof payload.session === "string" && payload.session) {
@@ -953,9 +1174,14 @@ function applyHostContext(
     applyHostFonts(ctx.styles.css.fonts);
   }
   if (typeof ctx.locale === "string" && !state.manualLang) {
-    const detected = detectLangFromLocale(ctx.locale);
-    if (detected !== state.lang) {
-      setLang(detected, false);
+    const trimmed = ctx.locale.trim();
+    if (/^zh/i.test(trimmed)) {
+      if (state.lang !== "zh") setLang("zh", false);
+    } else if (trimmed && !/^en/i.test(trimmed)) {
+      if (state.lang !== "en") setLang("en", false);
+    } else {
+      const navLang = detectNavigatorLang();
+      if (navLang !== state.lang) setLang(navLang, false);
     }
   }
 }
@@ -965,6 +1191,13 @@ app.ontoolinput = (params) => {
   const args = (params.arguments || {}) as Record<string, unknown>;
   if (typeof args.session === "string" && args.session) {
     state.activeSession = args.session;
+  }
+  if (
+    !state.manualLang &&
+    (args.lang === "zh" || args.lang === "en") &&
+    args.lang !== state.lang
+  ) {
+    setLang(args.lang, false);
   }
   setStatus((m) => m.stEvaluating);
 };
@@ -1194,15 +1427,20 @@ async function loadCustomPolicy(): Promise<void> {
 async function sendVerdictToChat(): Promise<void> {
   const v = state.verdict;
   if (!v || !state.canSendMessage) return;
+  const m = t();
   const lines = [
-    `LatticeLog Guard (${state.activeSession}): **${(v.decision || "unknown").toUpperCase()}**`,
+    m.chatVerdictHeader(
+      state.activeSession,
+      (v.decision || "unknown").toUpperCase()
+    ),
   ];
   if (v.assurance_level) {
     lines.push(
-      `- Assurance: \`${v.assurance_level}\` (\`toctou_protected=${String(v.toctou_protected ?? false)}\`)`
+      m.chatAssuranceLine(v.assurance_level, Boolean(v.toctou_protected))
     );
   }
-  if (v.reason) lines.push(`- ${v.reason}`);
+  const formattedReason = formatVerdictReason(v);
+  if (formattedReason) lines.push(`- ${formattedReason}`);
   if (v.proof_summary)
     lines.push(`\n\`\`\`\n${v.proof_summary.slice(0, 1800)}\n\`\`\``);
   try {
@@ -1210,31 +1448,36 @@ async function sendVerdictToChat(): Promise<void> {
       role: "user",
       content: [{ type: "text", text: lines.join("\n") }],
     });
-    setStatus((m) => m.stSentChat);
+    setStatus((msg) => msg.stSentChat);
   } catch (err) {
     const msg = String(err);
-    setStatus((m) => m.stRpcFailed("sendMessage", msg), true);
+    setStatus((tr) => tr.stRpcFailed("sendMessage", msg), true);
   }
 }
 
 async function attachProofContext(): Promise<void> {
   const v = state.verdict;
   if (!v || !state.canUpdateContext) return;
+  const m = t();
   const summary =
-    state.activeProof?.summary || v.proof_summary || v.reason || "";
+    state.activeProof?.summary || v.proof_summary || formatVerdictReason(v);
   try {
     await app.updateModelContext({
       content: [
         {
           type: "text",
-          text: `LatticeLog Guard (${state.activeSession}) decision=${v.decision ?? "unknown"} assurance=${v.assurance_level ?? "L1a_advisory_mcp"}\n${summary.slice(0, 2400)}`,
+          text: `${m.ctxPrefix(
+            state.activeSession,
+            v.decision ?? "unknown",
+            v.assurance_level ?? "L1a_advisory_mcp"
+          )}\n${summary.slice(0, 2400)}`,
         },
       ],
     });
-    setStatus((m) => m.stAttachedCtx);
+    setStatus((msg) => msg.stAttachedCtx);
   } catch (err) {
     const msg = String(err);
-    setStatus((m) => m.stRpcFailed("updateModelContext", msg), true);
+    setStatus((tr) => tr.stRpcFailed("updateModelContext", msg), true);
   }
 }
 
@@ -1289,12 +1532,32 @@ function render(): void {
   ) as HTMLInputElement | null;
   if (dlSessionInput) dlSessionInput.placeholder = m.sessionPlaceholder;
 
-  // Compact 中 / EN toggle button
+  const wifAddInput = document.getElementById(
+    "wif-add"
+  ) as HTMLTextAreaElement | null;
+  if (wifAddInput) wifAddInput.placeholder = m.wifAddPlaceholder;
+  const wifRetInput = document.getElementById(
+    "wif-retract"
+  ) as HTMLTextAreaElement | null;
+  if (wifRetInput) wifRetInput.placeholder = m.wifRetractPlaceholder;
+
+  const btnZoomInEl = document.getElementById("btn-dag-zoom-in");
+  if (btnZoomInEl) {
+    btnZoomInEl.setAttribute("aria-label", m.zoomInLabel);
+    btnZoomInEl.setAttribute("title", m.zoomInLabel);
+  }
+  const btnZoomOutEl = document.getElementById("btn-dag-zoom-out");
+  if (btnZoomOutEl) {
+    btnZoomOutEl.setAttribute("aria-label", m.zoomOutLabel);
+    btnZoomOutEl.setAttribute("title", m.zoomOutLabel);
+  }
+
+  // Compact 中文 / EN toggle button
   const langBtn = document.getElementById("btn-lang");
   if (langBtn) {
     langBtn.setAttribute("title", m.langTitle);
     langBtn.replaceChildren(
-      el("span", { class: state.lang === "zh" ? "lang-on" : "" }, ["中"]),
+      el("span", { class: state.lang === "zh" ? "lang-on" : "" }, ["中文"]),
       " / ",
       el("span", { class: state.lang === "en" ? "lang-on" : "" }, ["EN"])
     );
@@ -1323,7 +1586,7 @@ function render(): void {
       const info = state.sessions.find((s) => s.name === n);
       const label =
         info && info.preset
-          ? `${n} (${info.preset})`
+          ? `${n} (${formatPresetName(info.preset)})`
           : `${n} (${m.emptySessionSuffix})`;
       const opt = el("option", { value: n }, [label]);
       if (n === state.activeSession) opt.selected = true;
@@ -1446,7 +1709,7 @@ function render(): void {
       evidenceWrap.classList.add("hidden");
       violEl.replaceChildren();
     } else {
-      reasonEl.textContent = v.reason || `Decision: ${v.decision || "unknown"}`;
+      reasonEl.textContent = formatVerdictReason(v);
 
       // Render audit_diff changed_paths chips when present
       const cPaths = Array.isArray(v.changed_paths) ? v.changed_paths : [];
@@ -1482,7 +1745,7 @@ function render(): void {
               : String(row);
           evidenceEl.append(
             el("span", { class: "evidence-chip" }, [
-              el("strong", undefined, [`${rel}: `]),
+              el("strong", undefined, [`${formatEvidenceRel(rel)}: `]),
               vals,
             ])
           );
@@ -1676,6 +1939,18 @@ function render(): void {
         const retObj = { ExplicitDeny: [["oncall", "prod-db", "write"]] };
         prefillWhatIf("", JSON.stringify(retObj));
         void runWhatIfFromForm(undefined, retObj);
+      });
+      quickWifEl.append(b1);
+    } else if (preset === "workspace_guard" || state.activeSession === "ws-demo") {
+      const b1 = el(
+        "button",
+        { type: "button", class: "ghost", "data-rpc": "1" },
+        [m.simWsApprove]
+      );
+      b1.addEventListener("click", () => {
+        const addObj = { UserMentionedPath: [["release-app"], ["router"]] };
+        prefillWhatIf(JSON.stringify(addObj), "");
+        void runWhatIfFromForm(addObj, undefined);
       });
       quickWifEl.append(b1);
     }
