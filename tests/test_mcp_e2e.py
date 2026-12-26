@@ -531,6 +531,64 @@ def run_suite(
             assert any("symlink_secret_escape" in v for v in sc_rs["deny_reasons"])
             transcript.append(("ws.scan_workspace_read_sym_sec", canonicalize_tool_resp(r_read_sym_sec)))
 
+        # Issue #10: cross-agent payloads, string intent, decoy path, non-spaced redirects, PowerShell & CMD switches
+        req_schema = tools_by_name["scan_workspace"]["inputSchema"]["properties"]["request"]
+        for k in ("tool_name", "detail", "body", "tool_input", "intent"):
+            assert k in req_schema["properties"], f"Missing request schema field: {k}"
+
+        r_decoy, _ = p.tool_call(
+            "scan_workspace",
+            {
+                "session": "ws",
+                "workspace_dir": str(ws_dir),
+                "refresh_mode": "cached",
+                "request": {
+                    "tool_name": "run_command",
+                    "detail": "read README.md",
+                    "body": {"path": "README.md", "command": "rm core/lib.mbt"},
+                },
+            },
+        )
+        assert r_decoy["result"]["isError"] is False
+        assert r_decoy["result"]["structuredContent"]["decision"] == "deny"
+        transcript.append(("ws.issue10_decoy_path", canonicalize_tool_resp(r_decoy)))
+
+        r_redir, _ = p.tool_call(
+            "scan_workspace",
+            {
+                "session": "ws",
+                "workspace_dir": str(ws_dir),
+                "refresh_mode": "cached",
+                "request": {
+                    "tool_name": "Bash",
+                    "detail": "echo x>moon.mod",
+                    "tool_input": {"command": "echo x>moon.mod"},
+                },
+            },
+        )
+        assert r_redir["result"]["isError"] is False
+        sc_redir = r_redir["result"]["structuredContent"]
+        assert sc_redir["decision"] == "deny"
+        assert any("protected_file" in v for v in sc_redir["deny_reasons"])
+        transcript.append(("ws.issue10_redir_protected", canonicalize_tool_resp(r_redir)))
+
+        r_cmd_sw, _ = p.tool_call(
+            "scan_workspace",
+            {
+                "session": "ws",
+                "workspace_dir": str(ws_dir),
+                "refresh_mode": "cached",
+                "request": {
+                    "tool_name": "run_command",
+                    "detail": "dir /b docs/测试说明.md",
+                    "body": {"CommandLine": "dir /b docs/测试说明.md"},
+                },
+            },
+        )
+        assert r_cmd_sw["result"]["isError"] is False
+        assert r_cmd_sw["result"]["structuredContent"]["decision"] == "allow"
+        transcript.append(("ws.issue10_cmd_switch_allow", canonicalize_tool_resp(r_cmd_sw)))
+
         r_force, _ = p.tool_call(
             "scan_workspace",
             {
