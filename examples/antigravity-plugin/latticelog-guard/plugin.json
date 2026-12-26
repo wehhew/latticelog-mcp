@@ -1,5 +1,6 @@
 {
   "name": "latticelog-guard",
+  "displayName": "LatticeLog Guard",
   "description": "基于 wehhew/latticelog 的零依赖 Wasm/Native 神经符号策略、SBOM、RBAC 与工作区安全护栏（含交互式 Proof DAG 与 What-If 模拟面板） | Zero-dependency neuro-symbolic policy, SBOM, RBAC, and workspace guardrail with interactive Proof DAG & What-If UI.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
