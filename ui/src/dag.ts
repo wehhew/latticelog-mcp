@@ -221,9 +221,11 @@ function getNodeDeps(node: Record<string, unknown>): DagDep[] {
 
 function getNodeSummary(
   id: number,
-  node: Record<string, unknown>
+  node: Record<string, unknown>,
+  lang: DagLang
 ): { rel: string; title: string; sub: string; full: string } {
   const kind = String(node.type || "");
+  const isZh = lang === "zh";
   if (kind === "EdbFact") {
     const keys = Array.isArray(node.key) ? node.key.map(formatProofValue) : [];
     const rel = String(node.rel || "?");
@@ -233,7 +235,9 @@ function getNodeSummary(
         ? `= ${formatProofValue(node.value)}`
         : keys.length >= 2
           ? `→ ${keys.slice(1).join(" · ")}`
-          : `epoch ${String(node.epoch ?? 0)}`;
+          : isZh
+            ? `轮次 ${String(node.epoch ?? 0)}`
+            : `epoch ${String(node.epoch ?? 0)}`;
     const full = `${rel}(${keys.join(", ")})${node.value !== undefined ? `; ${formatProofValue(node.value)}` : ""}`;
     return { rel, title, sub, full };
   }
@@ -247,7 +251,9 @@ function getNodeSummary(
         ? `= ${formatProofValue(h.value)}`
         : keys.length >= 2
           ? `← ${keys.slice(1).join(" · ")}`
-          : `rule #${String(node.rule_id ?? "?")}`;
+          : isZh
+            ? `规则 #${String(node.rule_id ?? "?")}`
+            : `rule #${String(node.rule_id ?? "?")}`;
     if (Array.isArray(node.aggregates) && node.aggregates.length > 0) {
       const a = node.aggregates[0] as Record<string, unknown>;
       sub = `${String(a.op)}(${String(a.rel)}) = ${formatProofValue(a.result)}`;
@@ -288,7 +294,9 @@ function getNodeSummary(
     return {
       rel,
       title: keys.join(" · ") || rel,
-      sub: `Δ ${val} (step ${String(node.step ?? "?")})`,
+      sub: isZh
+        ? `Δ ${val} (第 ${String(node.step ?? "?")} 步)`
+        : `Δ ${val} (step ${String(node.step ?? "?")})`,
       full: `${rel}(${keys.join(", ")}) Δ ${val}`,
     };
   }
@@ -297,7 +305,8 @@ function getNodeSummary(
     const pat = Array.isArray(node.key_pattern)
       ? node.key_pattern.map(formatProofValue)
       : [];
-    const reason = String(node.reason || "absent");
+    const rawReason = String(node.reason || "absent");
+    const reason = isZh && rawReason === "absent" ? "基表中不存在" : rawReason;
     return {
       rel,
       title: pat.join(" · ") || rel,
@@ -305,7 +314,12 @@ function getNodeSummary(
       full: `${rel}(${pat.join(", ")}) [${reason}]`,
     };
   }
-  return { rel: kind || "Node", title: `#${id}`, sub: "", full: `${kind} #${id}` };
+  return {
+    rel: kind || (isZh ? "节点" : "Node"),
+    title: `#${id}`,
+    sub: "",
+    full: `${kind || (isZh ? "节点" : "Node")} #${id}`,
+  };
 }
 
 export class SvgProofDagViewer {
@@ -673,7 +687,7 @@ export class SvgProofDagViewer {
       const typeStr = String(node.type || "EdbFact");
       const pal = paletteOf(typeStr);
       const isRoot = id === rootId;
-      const summary = getNodeSummary(id, node);
+      const summary = getNodeSummary(id, node, this.lang);
 
       const g = svgEl("g", {
         class: `dag-node${isRoot ? " is-root" : ""}`,
@@ -942,7 +956,7 @@ export class SvgProofDagViewer {
     if (!node) return;
     const typeStr = String(node.type || "EdbFact");
     const pal = paletteOf(typeStr);
-    const summary = getNodeSummary(id, node);
+    const summary = getNodeSummary(id, node, this.lang);
     const deps = this.depsMap.get(id) || [];
 
     const head = htmlEl("div", "dag-ins-head", [

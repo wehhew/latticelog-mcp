@@ -11,7 +11,7 @@ Use the `latticelog-guard` MCP server whenever auditing dependencies (SBOM / lic
 
 ## 调用场景 / When to Invoke
 
-- **交互式面板 / 侧栏与全页视图（Interactive console）**：调用 `open_guard_panel`（传入 `{}` 或 `{ "preset": "sbom_audit" | "rbac_audit" | "workspace_guard" }`）打开交互式 Verdict、因果证明树（Proof DAG）与 What-If 反事实模拟面板（自动跟随宿主语言切换简体中文 / English）。
+- **交互式面板 / 侧栏与全页视图（Interactive console）**：调用 `open_guard_panel`（传入 `{}` 或 `{ "preset": "sbom_audit" | "rbac_audit" | "workspace_guard", "lang": "zh" }`；在中文对话中默认传入 `"lang": "zh"`）打开交互式 Verdict、因果证明树（Proof DAG）与 What-If 反事实模拟面板（右上角支持一键 `中文 / EN` 切换）。
 - **SBOM 供应链与协议审计（Dependency & SBOM audits）**：`load_policy(preset="sbom_audit")` → `ingest_json(json_data=<CycloneDX>)` → `check_action` → `explain_verdict` → `simulate_what_if`（在隔离分支上测试 `VexExempt` 豁免或协议替换，零污染父会话）。
 - **RBAC 权限审计（Access-control audits）**：`load_policy(preset="rbac_audit")` → `ingest_json` → `check_action` → `simulate_what_if`。
 - **仓库文件删改波及评估（Workspace safety checks）**：调用 `scan_workspace(workspace_dir=..., request=...)`，只读采集 `git` 与 `moon.mod` / `moon.pkg` 模块依赖图并评估波及半径。
