@@ -1,0 +1,355 @@
+name: Release
+
+permissions:
+  contents: read
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version override (without leading v, e.g. 0.2.2; defaults to moon.mod version)"
+        required: false
+        type: string
+      publish_npm:
+        description: "Publish @latticelog/mcp packages to npm if NPM_TOKEN is set (manual dispatch dry-runs default false)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-version:
+    name: Validate release version & metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      is_prerelease: ${{ steps.ver.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Resolve and validate release version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          MOD_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' moon.mod)
+          if [ -z "$MOD_VER" ]; then
+            echo "Failed to parse version from moon.mod" >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG_VER="${REF_NAME#v}"
+            if [ "$TAG_VER" != "$MOD_VER" ]; then
+              echo "Tag version ($TAG_VER) does not match moon.mod version ($MOD_VER)" >&2
+              exit 1
+            fi
+            REL_VER="$TAG_VER"
+          elif [ -n "$INPUT_VERSION" ]; then
+            REL_VER="$INPUT_VERSION"
+          else
+            REL_VER="$MOD_VER"
+          fi
+          if [[ "$REL_VER" == *$'\n'* || "$REL_VER" == *$'\r'* ]] || [[ ! "$REL_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid SemVer release version: $REL_VER" >&2
+            exit 1
+          fi
+          case "$REL_VER" in
+            *-*) IS_PRERELEASE="true" ;;
+            *)   IS_PRERELEASE="false" ;;
+          esac
+          if [ "$EVENT_NAME" = "push" ]; then
+            MOD_VER="$MOD_VER" node -e '
+              const fs = require("fs");
+              const mod = process.env.MOD_VER;
+              const pkg = JSON.parse(fs.readFileSync("npm/mcp/package.json", "utf8"));
+              if (pkg.version !== mod) {
+                throw new Error(`npm/mcp/package.json version (${pkg.version}) !== moon.mod (${mod})`);
+              }
+              for (const [k, v] of Object.entries(pkg.optionalDependencies || {})) {
+                if (v !== mod) throw new Error(`optionalDependencies[${k}] (${v}) !== moon.mod (${mod})`);
+              }
+            '
+          fi
+          printf 'version=%s\n' "$REL_VER" >> "$GITHUB_OUTPUT"
+          printf 'is_prerelease=%s\n' "$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: $REL_VER (prerelease=$IS_PRERELEASE)"
+
+  build-native:
+    name: Build & smoke (${{ matrix.platform }})
+    needs: validate-version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+            bin_name: latticelog-mcp
+            archive_name: latticelog-mcp-linux-x64.tar.gz
+            archive_kind: tar
+            strip_mode: linux
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            bin_name: latticelog-mcp
+            archive_name: latticelog-mcp-linux-arm64.tar.gz
+            archive_kind: tar
+            strip_mode: linux
+          - platform: darwin-arm64
+            os: macos-15
+            bin_name: latticelog-mcp
+            archive_name: latticelog-mcp-darwin-arm64.tar.gz
+            archive_kind: tar
+            strip_mode: darwin
+          - platform: darwin-x64
+            os: macos-15-intel
+            bin_name: latticelog-mcp
+            archive_name: latticelog-mcp-darwin-x64.tar.gz
+            archive_kind: tar
+            strip_mode: darwin
+          - platform: win32-x64
+            os: windows-latest
+            bin_name: latticelog-mcp.exe
+            archive_name: latticelog-mcp-win32-x64.zip
+            archive_kind: zip
+            strip_mode: windows
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install MoonBit toolchain (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Install MoonBit toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
+          "$env:USERPROFILE\.moon\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Check, test, and build native release binary (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          moon version --all
+          moon update
+          moon check --target native --deny-warn
+          moon test --target native
+          moon build --target native --release
+
+      - name: Check, test, and build native release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          moon version --all
+          moon update
+          moon check --target native --deny-warn
+          moon test --target native
+          moon build --target native --release
+
+      - name: Stage & strip binary (Linux)
+        if: matrix.strip_mode == 'linux'
+        run: |
+          mkdir -p _build/release-stage/${{ matrix.platform }}
+          cp _build/native/release/build/latticelog_mcp.exe _build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}
+          strip _build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}
+          chmod 755 _build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}
+
+      - name: Stage, strip, and ad-hoc sign binary (macOS)
+        if: matrix.strip_mode == 'darwin'
+        run: |
+          mkdir -p _build/release-stage/${{ matrix.platform }}
+          cp _build/native/release/build/latticelog_mcp.exe _build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}
+          strip -x _build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}
+          codesign --force --sign - _build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}
+          chmod 755 _build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}
+
+      - name: Stage binary (Windows)
+        if: matrix.strip_mode == 'windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path "_build/release-stage/${{ matrix.platform }}" | Out-Null
+          Copy-Item "_build/native/release/build/latticelog_mcp.exe" "_build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}"
+
+      - name: Smoke-test staged native artifact (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          node scripts/package_npm_mcp.mjs \
+            --smoke-binary "_build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}"
+
+      - name: Smoke-test staged native artifact (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          node scripts/package_npm_mcp.mjs --smoke-binary "_build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}"
+
+      - name: Create release archive (tar.gz)
+        if: matrix.archive_kind == 'tar'
+        run: |
+          mkdir -p _build/release-archives
+          cp LICENSE README.md "_build/release-stage/${{ matrix.platform }}/"
+          if [ "${{ matrix.strip_mode }}" = "darwin" ]; then
+            COPYFILE_DISABLE=1 tar --no-xattrs -C "_build/release-stage/${{ matrix.platform }}" -czf "_build/release-archives/${{ matrix.archive_name }}" \
+              "${{ matrix.bin_name }}" LICENSE README.md
+          else
+            tar -C "_build/release-stage/${{ matrix.platform }}" -czf "_build/release-archives/${{ matrix.archive_name }}" \
+              "${{ matrix.bin_name }}" LICENSE README.md
+          fi
+
+      - name: Create release archive (zip)
+        if: matrix.archive_kind == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "_build/release-archives" | Out-Null
+          Copy-Item LICENSE, README.md "_build/release-stage/${{ matrix.platform }}/"
+          Compress-Archive -Force `
+            -Path "_build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}", "_build/release-stage/${{ matrix.platform }}/LICENSE", "_build/release-stage/${{ matrix.platform }}/README.md" `
+            -DestinationPath "_build/release-archives/${{ matrix.archive_name }}"
+
+      - name: Upload platform binary & archive artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: |
+            _build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}
+            _build/release-archives/${{ matrix.archive_name }}
+          if-no-files-found: error
+
+  package-and-release:
+    name: Assemble SHA256SUMS, pack @latticelog/mcp & publish release
+    needs: [validate-version, build-native]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Download all 5 platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: _build/downloaded-artifacts
+          pattern: release-*
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          mkdir -p _build/release-final
+          for plat in linux-x64 linux-arm64 darwin-arm64 darwin-x64 win32-x64; do
+            find "_build/downloaded-artifacts/release-$plat" -maxdepth 3 \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} _build/release-final/ \;
+          done
+          (
+            cd _build/release-final
+            ls -la
+            sha256sum latticelog-mcp-*.tar.gz latticelog-mcp-*.zip | LC_ALL=C sort -k2 > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+            test "$(wc -l < SHA256SUMS.txt)" -eq 5
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Stage, pack, and smoke-test all 6 @latticelog/mcp npm packages
+        env:
+          REL_VER: ${{ needs.validate-version.outputs.version }}
+        run: |
+          find_bin() {
+            find "_build/downloaded-artifacts/release-$1" -type f -name "$2" | head -n 1
+          }
+          BIN_LINUX_X64=$(find_bin linux-x64 latticelog-mcp)
+          BIN_LINUX_ARM64=$(find_bin linux-arm64 latticelog-mcp)
+          BIN_DARWIN_ARM64=$(find_bin darwin-arm64 latticelog-mcp)
+          BIN_DARWIN_X64=$(find_bin darwin-x64 latticelog-mcp)
+          BIN_WIN32_X64=$(find_bin win32-x64 latticelog-mcp.exe)
+          chmod 755 "$BIN_LINUX_X64" "$BIN_LINUX_ARM64" "$BIN_DARWIN_ARM64" "$BIN_DARWIN_X64"
+
+          node scripts/package_npm_mcp.mjs \
+            --version "$REL_VER" \
+            --require-all-platforms \
+            --binary "linux-x64=$BIN_LINUX_X64" \
+            --binary "linux-arm64=$BIN_LINUX_ARM64" \
+            --binary "darwin-arm64=$BIN_DARWIN_ARM64" \
+            --binary "darwin-x64=$BIN_DARWIN_X64" \
+            --binary "win32-x64=$BIN_WIN32_X64" \
+            --pack \
+            --smoke
+
+      - name: Upload assembled release assets and npm tarballs
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ needs.validate-version.outputs.version }}
+          path: |
+            _build/release-final/*
+            _build/npm-mcp/tarballs/*.tgz
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release on v* tag push
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_PRERELEASE: ${{ needs.validate-version.outputs.is_prerelease }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" _build/release-final/* --clobber
+          else
+            EXTRA_ARGS=()
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" _build/release-final/* \
+              --title "wehhew/latticelog_mcp $TAG" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
+
+      - name: Publish @latticelog/mcp packages to npm (when NPM_TOKEN is configured)
+        if: >-
+          (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish_npm == true)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          REL_VER: ${{ needs.validate-version.outputs.version }}
+          IS_PRERELEASE: ${{ needs.validate-version.outputs.is_prerelease }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN secret is not configured; skipping npm publish (tarballs uploaded as workflow artifacts)."
+            exit 0
+          fi
+          NPMRC_TMP=$(mktemp)
+          chmod 600 "$NPMRC_TMP"
+          trap 'rm -f "$NPMRC_TMP"' EXIT
+          printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPMRC_TMP"
+          export NPM_CONFIG_USERCONFIG="$NPMRC_TMP"
+
+          DIST_TAG="latest"
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            DIST_TAG="next"
+          fi
+
+          for pkg_base in mcp-linux-x64 mcp-linux-arm64 mcp-darwin-arm64 mcp-darwin-x64 mcp-win32-x64 mcp; do
+            PKG_NAME="@latticelog/${pkg_base}"
+            TGZ_PATH="_build/npm-mcp/tarballs/latticelog-${pkg_base}-${REL_VER}.tgz"
+            if [ ! -f "$TGZ_PATH" ]; then
+              echo "Missing expected packed tarball: $TGZ_PATH" >&2
+              exit 1
+            fi
+            PUBLISHED_VER=$(npm view "${PKG_NAME}@${REL_VER}" version 2>/dev/null || true)
+            if [ "$PUBLISHED_VER" = "$REL_VER" ]; then
+              echo "Skipping already-published ${PKG_NAME}@${REL_VER}"
+              continue
+            fi
+            npm publish "$TGZ_PATH" --access public --provenance --tag "$DIST_TAG"
+          done

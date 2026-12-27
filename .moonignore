@@ -1,0 +1,17 @@
+_build/
+.mooncakes/
+target/
+*.zip
+*.log
+*.tgz
+.DS_Store
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+node_modules/
+ui/node_modules/
+ui/dist/
+npm/
+scripts/
