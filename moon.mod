@@ -1,6 +1,6 @@
 name = "wehhew/latticelog_mcp"
 
-version = "0.2.1"
+version = "0.2.2"
 
 import {
   "wehhew/latticelog@0.2.2",

@@ -1,17 +1,17 @@
-# `wehhew/latticelog_mcp` (`v0.2.1`)
+# `wehhew/latticelog_mcp` (`v0.2.2`)
 
 [English](README.md) | **简体中文**
 
 基于 [`wehhew/latticelog@0.2.2`](https://mooncakes.io/docs/wehhew/latticelog) 构建的**纯 MoonBit、零第三方依赖、Wasm/Native 双端神经符号护栏 MCP Server 与交互式 MCP Apps（SEP-1865）UI 面板**。
 
 [![在线 Playground](https://img.shields.io/badge/Playground-Agent_Workspace_Guard-0D9488)](https://wehhew.github.io/latticelog/playground/?preset=guard&lang=zh)
-[![mooncakes.io](https://img.shields.io/badge/mooncakes.io-wehhew%2Flatticelog__mcp%400.2.1-7B61FF)](https://mooncakes.io/docs/wehhew/latticelog_mcp)
+[![mooncakes.io](https://img.shields.io/badge/mooncakes.io-wehhew%2Flatticelog__mcp%400.2.2-7B61FF)](https://mooncakes.io/docs/wehhew/latticelog_mcp)
 [![核心引擎](https://img.shields.io/badge/Core_Engine-wehhew%2Flatticelog-2563EB)](https://github.com/wehhew/latticelog)
 [![OpenSeek 基准](https://img.shields.io/badge/Benchmark-openseek--guard--bench-0EA5E9)](https://github.com/wehhew/openseek-guard-bench)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 - **5 秒免安装体验**：[在线浏览器 Playground（中文）](https://wehhew.github.io/latticelog/playground/?lang=zh) · [Agent Workspace Guard 预设](https://wehhew.github.io/latticelog/playground/?preset=guard&lang=zh)（浏览器 100% 离线运行 Datalog + 交互式 SVG Proof DAG）
-- **包仓库状态**：[`wehhew/latticelog_mcp@0.2.1`](https://mooncakes.io/docs/wehhew/latticelog_mcp) 已正式发布至 `mooncakes.io`（支持 `moonx wehhew/latticelog_mcp@0.2.1` 免安装运行，热启动 ~**103 ms**，0 杂项 `stdout` 输出），亦可通过下文 `moon build` 本地编译
+- **包仓库状态**：[`wehhew/latticelog_mcp@0.2.2`](https://mooncakes.io/docs/wehhew/latticelog_mcp)（支持 `moonx wehhew/latticelog_mcp@0.2.2` 免安装运行，热启动 ~**103 ms**，0 杂项 `stdout` 输出），亦可通过下文 `moon build` 本地编译
 - **配套生态**：核心引擎 [`wehhew/latticelog`](https://github.com/wehhew/latticelog) · JS/TS SDK [`@latticelog/core@0.2.3`](https://www.npmjs.com/package/@latticelog/core) · [生态全景导读](https://wehhew.github.io/latticelog/zh/guides/07-ecosystem-overview/) · 宿主 Pre-Hook 基准 [`wehhew/openseek-guard-bench`](https://github.com/wehhew/openseek-guard-bench)
 
 ![LatticeLog Guard v0.2.1 Carbon Graphite MCP App 交互演示：SBOM DENY -> 纯 SVG Why-Provenance Proof DAG -> fork() What-If DENY 到 ALLOW 且父会话零污染 -> L3 audit_diff 事后审计](docs/assets/guard-demo.gif)
@@ -30,13 +30,13 @@
 | --- | --- | --- |
 | **`npx -y @latticelog/mcp`** *（免安装 MoonBit）* | Node.js >= 18 | 通过平台 `optionalDependencies`（`linux-x64`、`linux-arm64`、`darwin-arm64`、`darwin-x64`、`win32-x64`）直接解析原生可执行文件，零 postinstall 联网下载。 |
 | **GitHub Release 原生二进制** | 无 | 前往 [GitHub Releases](https://github.com/wehhew/latticelog-mcp/releases) 下载对应平台压缩包与 `SHA256SUMS.txt`，将 `"command"` 指向解压后的二进制路径。 |
-| **`moonx wehhew/latticelog_mcp@0.2.1`** | [MoonBit CLI](https://www.moonbitlang.com/) | 直接运行 `mooncakes.io` 发布的 Wasm 包（Windows 若 GUI 客户端未继承用户 `PATH`，请写 `%USERPROFILE%\.moon\bin\moonx.exe`）。 |
+| **`moonx wehhew/latticelog_mcp@0.2.2`** | [MoonBit CLI](https://www.moonbitlang.com/) | 直接运行 `mooncakes.io` 发布的 Wasm 包（Windows 若 GUI 客户端未继承用户 `PATH`，请写 `%USERPROFILE%\.moon\bin\moonx.exe`）。 |
 
 > **传输协议与 UI 范围**：服务严格采用 **NDJSON stdio**（单行换行分隔 JSON-RPC 2.0，绝不使用 `Content-Length` 头）。**SEP-1865 交互式 UI 面板（`ui://latticelog/guard.html`）面向支持 SEP-1865 MCP Apps 的宿主与 Antigravity 插件（`examples/antigravity-plugin/`）；OpenSeek（`2026-07-28`）、Claude Desktop 与 Cursor 均通过标准 NDJSON stdio 消费 MCP 工具。**
 
 ### 1. Claude Desktop（标准 NDJSON stdio MCP 工具）
 
-写入 `claude_desktop_config.json`（推荐 `npx` 免安装 MoonBit；亦可换用 `"command": "moonx", "args": ["wehhew/latticelog_mcp@0.2.1"]` 或 GitHub Release 独立二进制路径）：
+写入 `claude_desktop_config.json`（推荐 `npx` 免安装 MoonBit；亦可换用 `"command": "moonx", "args": ["wehhew/latticelog_mcp@0.2.2"]` 或 GitHub Release 独立二进制路径）：
 
 ```json
 {
@@ -73,7 +73,7 @@ mkdir -p ~/.gemini/config/plugins
 cp -R examples/antigravity-plugin/latticelog-guard ~/.gemini/config/plugins/latticelog-guard
 ```
 
-*（Windows 复制到 `%USERPROFILE%\.gemini\config\plugins\latticelog-guard\`，本地 `v0.2.1` 二进制调试与热覆盖详见 [插件中文文档](examples/antigravity-plugin/latticelog-guard/README.zh-CN.md)。）*
+*（Windows 复制到 `%USERPROFILE%\.gemini\config\plugins\latticelog-guard\`，本地 `v0.2.2` 二进制调试与热覆盖详见 [插件中文文档](examples/antigravity-plugin/latticelog-guard/README.zh-CN.md)。）*
 
 ### 4. OpenSeek（现代无状态 MCP `2026-07-28` stdio 工具，零降级）
 
@@ -133,7 +133,7 @@ cp -R examples/openseek-skill/latticelog-guard ~/.openseek/skills/latticelog-gua
 npx -y @latticelog/mcp --version
 
 # 免安装直接运行已发布至 mooncakes.io 的版本（需本机安装 MoonBit CLI）
-moonx wehhew/latticelog_mcp@0.2.1
+moonx wehhew/latticelog_mcp@0.2.2
 
 # 重新打包前端单文件 UI 并校验零漂移
 (cd ui && npm ci && npm run build && npm run check)

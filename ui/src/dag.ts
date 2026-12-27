@@ -1,5 +1,5 @@
 // Zero-dependency, pure-DOM pure-SVG layered topological Proof DAG viewer
-// for wehhew/latticelog_mcp v0.2.1 (Carbon Graphite Dark & Swiss Editorial Light).
+// for wehhew/latticelog_mcp v0.2.2 (Carbon Graphite Dark & Swiss Editorial Light).
 
 export type DagLang = "zh" | "en";
 

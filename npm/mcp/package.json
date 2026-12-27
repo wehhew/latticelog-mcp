@@ -1,6 +1,6 @@
 {
   "name": "@latticelog/mcp",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Zero-MoonBit-install native launcher for wehhew/latticelog_mcp — deterministic Lattice Datalog guardrail MCP server & SEP-1865 UI",
   "license": "Apache-2.0",
   "type": "module",
@@ -35,10 +35,10 @@
     "sep-1865"
   ],
   "optionalDependencies": {
-    "@latticelog/mcp-linux-x64": "0.2.1",
-    "@latticelog/mcp-linux-arm64": "0.2.1",
-    "@latticelog/mcp-darwin-arm64": "0.2.1",
-    "@latticelog/mcp-darwin-x64": "0.2.1",
-    "@latticelog/mcp-win32-x64": "0.2.1"
+    "@latticelog/mcp-linux-x64": "0.2.2",
+    "@latticelog/mcp-linux-arm64": "0.2.2",
+    "@latticelog/mcp-darwin-arm64": "0.2.2",
+    "@latticelog/mcp-darwin-x64": "0.2.2",
+    "@latticelog/mcp-win32-x64": "0.2.2"
   }
 }

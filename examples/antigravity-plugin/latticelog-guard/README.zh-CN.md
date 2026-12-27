@@ -2,7 +2,7 @@
 
 > [English Guide](README.md)
 
-基于 `wehhew/latticelog_mcp@0.2.1` 的 Antigravity MCP App（SEP-1865）零依赖交互式安全护栏插件，提供纯 SVG 因果证明图（Proof DAG）、`fork()` 零污染 What-If 反事实模拟、不可变清单快照缓存、L3 `audit_diff` 差异审计以及完整中英双语界面（支持系统/对话语言自动识别与右上角 `中文 / EN` 一键切换）。
+基于 `wehhew/latticelog_mcp@0.2.2` 的 Antigravity MCP App（SEP-1865）零依赖交互式安全护栏插件，提供纯 SVG 因果证明图（Proof DAG）、`fork()` 零污染 What-If 反事实模拟、不可变清单快照缓存、L3 `audit_diff` 差异审计以及完整中英双语界面（支持系统/对话语言自动识别与右上角 `中文 / EN` 一键切换）。
 
 ## 快速安装
 
