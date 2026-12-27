@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   verify:
+    name: Linux (wasm + native + UI + E2E + npm pack)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -56,8 +57,117 @@ jobs:
       - name: Run Wasm vs Native stdio E2E & RSS stress test
         run: python3 tests/test_mcp_e2e.py
 
+      - name: Verify @latticelog/mcp version sync, strip, npm pack & zero-MoonBit stdio smoke
+        run: |
+          node -e '
+            const fs = require("fs");
+            const mod = fs.readFileSync("moon.mod", "utf8").match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+            const pkg = JSON.parse(fs.readFileSync("npm/mcp/package.json", "utf8"));
+            if (!mod || pkg.version !== mod) throw new Error(`version mismatch: moon.mod=${mod} npm=${pkg.version}`);
+            const opt = pkg.optionalDependencies || {};
+            const expected = [
+              "@latticelog/mcp-linux-x64",
+              "@latticelog/mcp-linux-arm64",
+              "@latticelog/mcp-darwin-arm64",
+              "@latticelog/mcp-darwin-x64",
+              "@latticelog/mcp-win32-x64",
+            ];
+            for (const name of expected) {
+              if (opt[name] !== mod) throw new Error(`optionalDependencies[${name}]=${opt[name]} !== ${mod}`);
+            }
+          '
+          cp _build/native/release/build/latticelog_mcp.exe _build/latticelog-mcp-stripped
+          strip _build/latticelog-mcp-stripped
+          node scripts/package_npm_mcp.mjs --smoke-binary _build/latticelog-mcp-stripped
+          node scripts/package_npm_mcp.mjs \
+            --current-binary _build/latticelog-mcp-stripped \
+            --pack \
+            --smoke
+
       - name: Verify package manifest cleanliness
         run: |
-          PKG_OUT=$(moon package --list)
+          PKG_OUT=$(moon package --list 2>&1)
           echo "$PKG_OUT"
-          echo "$PKG_OUT" | grep -E "node_modules|ui/dist" && exit 1 || true
+          echo "$PKG_OUT" | grep -qx "main.mbt"
+          echo "$PKG_OUT" | grep -qx "moon.mod"
+          echo "$PKG_OUT" | grep -E "node_modules|ui/dist|^npm/|^scripts/|\.tgz$" && exit 1 || true
+
+  verify-macos:
+    name: macOS ARM64 (native + npm pack)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install MoonBit toolchain
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain versions and refresh registry index
+        run: |
+          moon version --all
+          moon update
+
+      - name: Strict check (native)
+        run: moon check --target native --deny-warn
+
+      - name: Unit tests (native)
+        run: moon test --target native -v
+
+      - name: Build release binary (native)
+        run: moon build --target native --release
+
+      - name: Strip, ad-hoc sign, and smoke-test native binary & @latticelog/mcp
+        run: |
+          cp _build/native/release/build/latticelog_mcp.exe _build/latticelog-mcp-stripped
+          strip -x _build/latticelog-mcp-stripped
+          codesign --force --sign - _build/latticelog-mcp-stripped
+          node scripts/package_npm_mcp.mjs --smoke-binary _build/latticelog-mcp-stripped
+          node scripts/package_npm_mcp.mjs \
+            --current-binary _build/latticelog-mcp-stripped \
+            --pack \
+            --smoke
+
+  verify-windows:
+    name: Windows x64 (native + npm pack)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install MoonBit toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
+          "$env:USERPROFILE\.moon\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Show toolchain versions and refresh registry index
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          moon version --all
+          moon update
+
+      - name: Strict check (native)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          moon check --target native --deny-warn
+
+      - name: Unit tests (native)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          moon test --target native -v
+
+      - name: Build release binary (native)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          moon build --target native --release
+
+      - name: Smoke-test native binary & @latticelog/mcp (zero MoonBit on PATH)
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          node scripts/package_npm_mcp.mjs --smoke-binary _build/native/release/build/latticelog_mcp.exe
+          node scripts/package_npm_mcp.mjs --current-binary _build/native/release/build/latticelog_mcp.exe --pack --smoke

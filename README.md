@@ -24,18 +24,26 @@ Zero-dependency Wasm/Native MCP neuro-symbolic guardrail server & interactive **
 
 ## 1-Minute Client Setup (4 Clients)
 
-> **Prerequisite & Client Capability Scope**: Zero-install `moonx` configurations below target the live **`wehhew/latticelog_mcp@0.2.1`** release on `mooncakes.io` (or build locally with `moon build --target native --release` / `--target wasm --release` and point `"command"` to the built binary). `moonx` requires the [MoonBit CLI](https://www.moonbitlang.com/) on `PATH` (on Windows where GUI apps do not inherit user `PATH`, set `"command"` to `%USERPROFILE%\.moon\bin\moonx.exe` or a locally compiled `latticelog_mcp.exe`). Communicates strictly over NDJSON stdio (single-line JSON-RPC 2.0, **never** `Content-Length` headers). **The interactive SEP-1865 UI panel (`ui://latticelog/guard.html`) currently targets the Antigravity plugin (`examples/antigravity-plugin/`); OpenSeek (`2026-07-28`), Claude Desktop, and Cursor consume the MCP tools over standard NDJSON stdio.**
+Three installation options are supported — **no MoonBit toolchain required** when using `npx` or a prebuilt GitHub Release binary:
+
+| Method | Prerequisite | Notes |
+| --- | --- | --- |
+| **`npx -y @latticelog/mcp`** *(zero MoonBit install)* | Node.js >= 18 | Resolves the prebuilt native binary from platform `optionalDependencies` (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`) with zero postinstall network downloads. |
+| **Prebuilt GitHub Release binary** | None | Download `latticelog-mcp-<platform>.tar.gz` / `.zip` + `SHA256SUMS.txt` from [GitHub Releases](https://github.com/wehhew/latticelog-mcp/releases) and point `"command"` to the binary path. |
+| **`moonx wehhew/latticelog_mcp@0.2.1`** | [MoonBit CLI](https://www.moonbitlang.com/) | Runs the published `mooncakes.io` Wasm package via `moonx` (on Windows GUI apps that do not inherit user `PATH`, use `%USERPROFILE%\.moon\bin\moonx.exe`). |
+
+> **Transport & UI Scope**: Communicates strictly over NDJSON stdio (single-line JSON-RPC 2.0, **never** `Content-Length` headers). **The interactive SEP-1865 UI panel (`ui://latticelog/guard.html`) targets SEP-1865 MCP Apps hosts and the Antigravity plugin (`examples/antigravity-plugin/`); OpenSeek (`2026-07-28`), Claude Desktop, and Cursor consume the MCP tools over standard NDJSON stdio.**
 
 ### 1. Claude Desktop (Standard NDJSON Stdio MCP Tools)
 
-Add to `claude_desktop_config.json` (uses live `@0.2.1` via `moonx`; or swap `"command"` for a locally built `latticelog_mcp.exe`):
+Add to `claude_desktop_config.json` (zero MoonBit install via `npx`; or use `"command": "moonx", "args": ["wehhew/latticelog_mcp@0.2.1"]` or a standalone GitHub Release binary path):
 
 ```json
 {
   "mcpServers": {
     "latticelog-guard": {
-      "command": "moonx",
-      "args": ["wehhew/latticelog_mcp@0.2.1"]
+      "command": "npx",
+      "args": ["-y", "@latticelog/mcp"]
     }
   }
 }
@@ -43,14 +51,14 @@ Add to `claude_desktop_config.json` (uses live `@0.2.1` via `moonx`; or swap `"c
 
 ### 2. Cursor (Standard NDJSON Stdio MCP Tools)
 
-Add to project `.cursor/mcp.json` or global `~/.cursor/mcp.json`:
+Add to project `.cursor/mcp.json` or global `~/.cursor/mcp.json` (or swap for `moonx` / standalone Release binary):
 
 ```json
 {
   "mcpServers": {
     "latticelog-guard": {
-      "command": "moonx",
-      "args": ["wehhew/latticelog_mcp@0.2.1"]
+      "command": "npx",
+      "args": ["-y", "@latticelog/mcp"]
     }
   }
 }
@@ -108,14 +116,22 @@ cp -R examples/openseek-skill/latticelog-guard ~/.openseek/skills/latticelog-gua
 ## Quick Start (CLI & Local Build)
 
 ```bash
-# Zero-install execution of the live 0.2.1 release from mooncakes.io
+# Zero-MoonBit-install execution via npm (prebuilt native binary)
+npx -y @latticelog/mcp --version
+
+# Zero-install execution of the live release from mooncakes.io (requires MoonBit CLI)
 moonx wehhew/latticelog_mcp@0.2.1
 
-# Local v0.2.1 build from source (Wasm & Native)
+# Local build from source (Wasm & Native)
 moon build --target wasm --release
 moon build --target native --release
 
-# Print version (outputs 0.2.1)
+# Stage, npm pack, and smoke-test @latticelog/mcp locally (without moon/moonx on PATH)
+node scripts/package_npm_mcp.mjs \
+  --current-binary _build/native/release/build/latticelog_mcp.exe \
+  --pack --smoke
+
+# Print version
 moonrun _build/wasm/release/build/latticelog_mcp.wasm -- --version
 _build/native/release/build/latticelog_mcp.exe --version
 ```

@@ -24,18 +24,26 @@
 
 ## 1 分钟接入（4 大客户端一键复制配置）
 
-> **前置要求与能力范围**：下方零安装 `moonx` 配置指向已正式发布至 `mooncakes.io` 的 **`wehhew/latticelog_mcp@0.2.1`**（亦可本地 `moon build --target native --release` / `--target wasm --release` 并将 `"command"` 指向编译产物）。使用 `moonx` 需本机已安装 [MoonBit CLI](https://www.moonbitlang.com/) 且 `moonx` 位于 `PATH` 中（Windows 若 GUI 客户端未继承用户 `PATH`，可将 `"command"` 改为 `%USERPROFILE%\.moon\bin\moonx.exe` 或指向本地编译的 `latticelog_mcp.exe`）。服务严格采用 **NDJSON stdio**（单行换行分隔 JSON-RPC 2.0，绝不使用 `Content-Length` 头）。**SEP-1865 交互式 UI 面板（`ui://latticelog/guard.html`）当前面向 Antigravity 插件（`examples/antigravity-plugin/`）；OpenSeek（`2026-07-28`）、Claude Desktop 与 Cursor 均通过标准 NDJSON stdio 消费 MCP 工具。**
+提供三种开箱即用方式——使用 `npx` 或 GitHub Release 预编译二进制时**完全无需安装 MoonBit 工具链**：
+
+| 方式 | 前置依赖 | 说明 |
+| --- | --- | --- |
+| **`npx -y @latticelog/mcp`** *（免安装 MoonBit）* | Node.js >= 18 | 通过平台 `optionalDependencies`（`linux-x64`、`linux-arm64`、`darwin-arm64`、`darwin-x64`、`win32-x64`）直接解析原生可执行文件，零 postinstall 联网下载。 |
+| **GitHub Release 原生二进制** | 无 | 前往 [GitHub Releases](https://github.com/wehhew/latticelog-mcp/releases) 下载对应平台压缩包与 `SHA256SUMS.txt`，将 `"command"` 指向解压后的二进制路径。 |
+| **`moonx wehhew/latticelog_mcp@0.2.1`** | [MoonBit CLI](https://www.moonbitlang.com/) | 直接运行 `mooncakes.io` 发布的 Wasm 包（Windows 若 GUI 客户端未继承用户 `PATH`，请写 `%USERPROFILE%\.moon\bin\moonx.exe`）。 |
+
+> **传输协议与 UI 范围**：服务严格采用 **NDJSON stdio**（单行换行分隔 JSON-RPC 2.0，绝不使用 `Content-Length` 头）。**SEP-1865 交互式 UI 面板（`ui://latticelog/guard.html`）面向支持 SEP-1865 MCP Apps 的宿主与 Antigravity 插件（`examples/antigravity-plugin/`）；OpenSeek（`2026-07-28`）、Claude Desktop 与 Cursor 均通过标准 NDJSON stdio 消费 MCP 工具。**
 
 ### 1. Claude Desktop（标准 NDJSON stdio MCP 工具）
 
-写入 `claude_desktop_config.json`（通过 `moonx` 使用已发布 `@0.2.1`；或将 `"command"` 替换为本地编译的 `latticelog_mcp.exe`）：
+写入 `claude_desktop_config.json`（推荐 `npx` 免安装 MoonBit；亦可换用 `"command": "moonx", "args": ["wehhew/latticelog_mcp@0.2.1"]` 或 GitHub Release 独立二进制路径）：
 
 ```json
 {
   "mcpServers": {
     "latticelog-guard": {
-      "command": "moonx",
-      "args": ["wehhew/latticelog_mcp@0.2.1"]
+      "command": "npx",
+      "args": ["-y", "@latticelog/mcp"]
     }
   }
 }
@@ -43,14 +51,14 @@
 
 ### 2. Cursor（标准 NDJSON stdio MCP 工具）
 
-写入项目 `.cursor/mcp.json` 或全局 `~/.cursor/mcp.json`：
+写入项目 `.cursor/mcp.json` 或全局 `~/.cursor/mcp.json`（亦可换用 `moonx` 或 Release 独立二进制）：
 
 ```json
 {
   "mcpServers": {
     "latticelog-guard": {
-      "command": "moonx",
-      "args": ["wehhew/latticelog_mcp@0.2.1"]
+      "command": "npx",
+      "args": ["-y", "@latticelog/mcp"]
     }
   }
 }
@@ -121,13 +129,16 @@ cp -R examples/openseek-skill/latticelog-guard ~/.openseek/skills/latticelog-gua
 ## 构建与验证
 
 ```bash
-# 免安装直接运行已发布至 mooncakes.io 的 0.2.1
+# 免安装 MoonBit 直接通过 npm 原生二进制运行
+npx -y @latticelog/mcp --version
+
+# 免安装直接运行已发布至 mooncakes.io 的版本（需本机安装 MoonBit CLI）
 moonx wehhew/latticelog_mcp@0.2.1
 
-# 重新打包 v0.2.1 前端单文件 UI 并校验零漂移
+# 重新打包前端单文件 UI 并校验零漂移
 (cd ui && npm ci && npm run build && npm run check)
 
-# 本地编译 v0.2.1 双端产物、检查、单测、跨端 E2E 与打包核验
+# 本地编译双端产物、检查、单测、跨端 E2E、npm 隔离冒烟与打包核验
 moon check --target wasm --deny-warn
 moon check --target native --deny-warn
 moon test --target wasm
@@ -135,6 +146,7 @@ moon test --target native
 moon build --target wasm --release
 moon build --target native --release
 python3 tests/test_mcp_e2e.py
+node scripts/package_npm_mcp.mjs --current-binary _build/native/release/build/latticelog_mcp.exe --pack --smoke
 moon package --list
 ```
 
