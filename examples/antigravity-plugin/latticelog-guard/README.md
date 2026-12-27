@@ -2,7 +2,7 @@
 
 > [English Overview below](#english-overview) · [独立中文完整文档](README.zh-CN.md)
 
-基于 **MoonBit 1.0 零依赖 Lattice Datalog 引擎** (`wehhew/latticelog@0.2.2` / `wehhew/latticelog_mcp@0.2.1`) 构建的 Antigravity 交互式安全护栏插件（SEP-1865 MCP App）。所有裁决均在毫秒级完成确定性不动点推导，并附带可核验的 **Why-Provenance 因果证明图（Proof DAG）** 与 **`fork()` 零污染反事实模拟（What-If）**。
+基于 **MoonBit 1.0 零依赖 Lattice Datalog 引擎** (`wehhew/latticelog@0.2.2` / `wehhew/latticelog_mcp@0.2.2`) 构建的 Antigravity 交互式安全护栏插件（SEP-1865 MCP App）。所有裁决均在毫秒级完成确定性不动点推导，并附带可核验的 **Why-Provenance 因果证明图（Proof DAG）** 与 **`fork()` 零污染反事实模拟（What-If）**。
 
 ## 核心能力
 
@@ -24,7 +24,7 @@
 
 ## English Overview
 
-Interactive MCP App (SEP-1865) plugin for Antigravity backed by `wehhew/latticelog_mcp@0.2.1` (Carbon Graphite & Swiss Editorial panel with pure-SVG Proof DAG, full Chinese/English UI localization, immutable manifest snapshot cache, and L3 `audit_diff`).
+Interactive MCP App (SEP-1865) plugin for Antigravity backed by `wehhew/latticelog_mcp@0.2.2` (Carbon Graphite & Swiss Editorial panel with pure-SVG Proof DAG, full Chinese/English UI localization, immutable manifest snapshot cache, and L3 `audit_diff`).
 
 ### Quick Install
 
