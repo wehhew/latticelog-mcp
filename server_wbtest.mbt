@@ -2504,7 +2504,11 @@ async test "P0-3/P0-4/P0-5/P1 regressions: protected case/manifest deletion, aud
 ///|
 async test "P1-1 regression: cold-process L3 audit_diff catches deleted or emptied moon.pkg across 3-tier release chain (auto-git and gitless OverlayFS)" {
   let ws = @fs.tmpdir(prefix="latticelog_p1_1_cold_")
-  defer @fs.remove(ws, recursive=true, allow_missing=true)
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
   @fs.mkdir("\{ws}/packages/leaf", recursive=true)
   @fs.mkdir("\{ws}/packages/mid", recursive=true)
   @fs.mkdir("\{ws}/packages/pub_release", recursive=true)
@@ -2616,7 +2620,11 @@ async test "P1-1 regression: cold-process L3 audit_diff catches deleted or empti
 ///|
 async test "P2-2 regression: empty subdirectory flood in ignored dir trips audit_diff_truncated" {
   let ws = @fs.tmpdir(prefix="latticelog_p2_2_emptydirs_")
-  defer @fs.remove(ws, recursive=true, allow_missing=true)
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
   @fs.write_text("\{ws}/moon.mod", "name = \"example/emptyflood\"\n")
   @fs.write_text("\{ws}/.gitignore", "empty_flood/\n")
   init_test_git_repo(ws)
