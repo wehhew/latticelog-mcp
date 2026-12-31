@@ -5228,11 +5228,10 @@ async fn build_audit_diff_snapshot(
   prev_snap_opt : WorkspaceSnapshot?,
   valid_git_dir : String?,
   policy_file_changed : Bool,
-  include_ignored : Bool,
   can_use_head_git : Bool,
 ) -> WorkspaceSnapshot {
   let mut verify_head_policy = policy_file_changed
-  if !verify_head_policy && !include_ignored && can_use_head_git {
+  if !verify_head_policy && can_use_head_git {
     for fname in [".guard-policy.json", ".guard-release.json"] {
       let exists_on_disk : Bool = try {
         let _ = @fs.kind("\{ws_real_norm}/\{fname}", follow_symlink=false)
@@ -5643,9 +5642,9 @@ async fn prepare_audit_diff_engine(
       for entry in entries {
         let xy = entry.0
         let p = entry.1
-        if xy == "!!" && p.has_suffix("/") {
+        if (xy == "!!" || xy == "??") && p.has_suffix("/") {
           let root_dir = strip_trailing_slashes(p)
-          if skip_ignored_cache_dirs && !p.contains("\\") {
+          if xy == "!!" && skip_ignored_cache_dirs && !p.contains("\\") {
             match first_ignored_cache_dir_prefix(root_dir) {
               Some(cache_prefix) =>
                 if !is_secret_path(cache_prefix) &&
@@ -5689,7 +5688,7 @@ async fn prepare_audit_diff_engine(
             budget,
             total_ignored_budget,
             truncated_dirs,
-            skip_ignored_cache_dirs~,
+            skip_ignored_cache_dirs=xy == "!!" && skip_ignored_cache_dirs,
           )
           if changed_paths.length() > before_len ||
             truncated_dirs.length() > before_trunc {
@@ -5790,7 +5789,6 @@ async fn prepare_audit_diff_engine(
     prev_snap_opt,
     valid_git_dir,
     policy_file_changed,
-    include_ignored,
     can_use_head_git,
   )
   let cache_hit = false
@@ -5850,8 +5848,7 @@ async fn prepare_audit_diff_engine(
     changed_manifests.push(pair)
     changed_mf_set[ascii_lower(np)] = true
   }
-  let has_non_head_ignored_mf = if !include_ignored &&
-    can_use_head_git &&
+  let has_non_head_ignored_mf = if can_use_head_git &&
     !snap.manifest_paths.is_empty() {
     mark_non_head_ignored_manifests(
       ws_real_norm,

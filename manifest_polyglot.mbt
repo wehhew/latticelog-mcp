@@ -449,9 +449,13 @@ fn parse_yaml_scalar_strict(raw : String) -> Result[String, String] {
         if i + 1 >= n {
           return Err("unterminated escape in pnpm-workspace.yaml")
         }
-        buf.write_char(chars[i + 1])
-        i += 2
-        continue
+        let esc = chars[i + 1]
+        if esc == '\\' || esc == '"' || esc == '/' {
+          buf.write_char(esc)
+          i += 2
+          continue
+        }
+        return Err("unsupported escape sequence in pnpm-workspace.yaml")
       }
       if c == '"' {
         closed = true
@@ -502,9 +506,12 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
   let mut i = 0
   let mut in_sq = false
   let mut in_dq = false
+  let mut at_line_start = true
   let mut at_tok_start = true
-  // In YAML grammar, quoted scalars can only begin at start-of-line or immediately after
-  // structural delimiters (`:`, `-`, `[`, `{`, `,`) + optional whitespace — never mid-plain-scalar.
+  let mut just_closed_quote = false
+  let mut flow_depth = 0
+  // In YAML grammar, quoted scalars can only begin at start-of-line, after block `- ` at line start,
+  // after structural `:`, or after flow `[`/`{`/`,` inside flow context — NEVER mid-plain-scalar.
   let mut can_open_quote = true
   while i < n {
     let c = chars[i]
@@ -517,6 +524,7 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
         in_sq = false
         at_tok_start = false
         can_open_quote = false
+        just_closed_quote = true
       }
       i += 1
       continue
@@ -530,6 +538,7 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
         in_dq = false
         at_tok_start = false
         can_open_quote = false
+        just_closed_quote = true
       }
       i += 1
       continue
@@ -547,6 +556,8 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
         in_sq = true
         can_open_quote = false
         at_tok_start = false
+        at_line_start = false
+        just_closed_quote = false
         i += 1
         continue
       }
@@ -554,6 +565,17 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
         in_dq = true
         can_open_quote = false
         at_tok_start = false
+        at_line_start = false
+        just_closed_quote = false
+        i += 1
+        continue
+      }
+      if c == '[' || c == '{' {
+        flow_depth += 1
+        can_open_quote = true
+        at_tok_start = true
+        at_line_start = false
+        just_closed_quote = false
         i += 1
         continue
       }
@@ -579,37 +601,58 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
         }
         if k < n &&
           chars[k] == ':' &&
-          (k + 1 == n || chars[k + 1] == ' ' || chars[k + 1] == '\t') {
+          (k + 1 == n ||
+          chars[k + 1] == ' ' ||
+          chars[k + 1] == '\t' ||
+          flow_depth > 0) {
           return true
         }
       }
-      if c == '-' && (i + 1 == n || chars[i + 1] == ' ' || chars[i + 1] == '\t') {
+      if c == '-' &&
+        at_line_start &&
+        (i + 1 == n || chars[i + 1] == ' ' || chars[i + 1] == '\t') {
         can_open_quote = true
         at_tok_start = false
+        at_line_start = false
+        just_closed_quote = false
         i += 1
         continue
       }
     }
     if c == ':' &&
-      (i + 1 == n ||
+      (flow_depth > 0 ||
+      just_closed_quote ||
+      i + 1 == n ||
       chars[i + 1] == ' ' ||
-      chars[i + 1] == '\t' ||
-      chars[i + 1] == ',' ||
-      chars[i + 1] == ']' ||
-      chars[i + 1] == '}') {
+      chars[i + 1] == '\t') {
       can_open_quote = true
-      at_tok_start = false
+      at_tok_start = flow_depth > 0 || just_closed_quote
+      at_line_start = false
+      just_closed_quote = false
       i += 1
       continue
     }
-    if c == '[' || c == '{' || c == ',' {
-      can_open_quote = true
-      at_tok_start = true
-      i += 1
-      continue
+    if flow_depth > 0 {
+      if c == ',' {
+        can_open_quote = true
+        at_tok_start = true
+        just_closed_quote = false
+        i += 1
+        continue
+      }
+      if c == ']' || c == '}' {
+        flow_depth -= 1
+        can_open_quote = false
+        at_tok_start = false
+        just_closed_quote = false
+        i += 1
+        continue
+      }
     }
+    at_line_start = false
     at_tok_start = false
     can_open_quote = false
+    just_closed_quote = false
     i += 1
   }
   in_sq || in_dq

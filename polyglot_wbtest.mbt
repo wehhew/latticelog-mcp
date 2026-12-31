@@ -1980,4 +1980,126 @@ async test "Issue #15 Round-3 Red-Team (#1A/#1B/#3/#4/#6): Cache poisoning, tran
   assert_true(fresh is Fresh)
 }
 
+///|
+test "Issue #15 Round-4 Red-Team (#1/#2): YAML block-scalar quote desync, flow JSON-key anchors, plain apostrophes, and double-quoted escape differential" {
+  // #1a: Comma quote desync smuggling anchor + merge key MUST fail closed
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  k, \"a: &a {x: 1} # \"\n  k, \"b: {<<: *a} # \"\n",
+    ) is Err(_),
+  )
+  // #1b: Mid-scalar `- ` and `[` quote desync MUST fail closed
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  k - \"a: &a [1, 2] # \"\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  k[ \"b: {<<: *a} # \"\n",
+    ) is Err(_),
+  )
+  // #1c: Flow JSON-key anchor/alias without space after `:` MUST fail closed
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  {\"a\":&a {\"x\":1}, \"b\":*a}\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  {'a':&a [1, 2], 'b':*a}\n",
+    ) is Err(_),
+  )
+  // #1d: Valid plain scalars with comma/dash + apostrophe MUST NOT falsely fail
+  assert_eq(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  note: hello, '90s\n  note2: rock - '90s\n",
+    ),
+    Ok(["packages/*"]),
+  )
+  // #2: Unsupported YAML double-quoted escapes (`\xNN`, `\uNNNN`) MUST fail closed
+  assert_true(
+    parse_pnpm_workspace_yaml_strict("packages:\n  - \"\\x70ackages/*\"\n") is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict("packages: [\"\\u0070ackages/*\"]\n") is Err(_),
+  )
+}
+
+///|
+async test "Issue #15 Round-4 Red-Team (#3): Embedded-.git untracked decoy dir & explicit changed_paths+git_dir decoy in L3 audit_diff" {
+  let ws = @fs.tmpdir(prefix="latticelog_issue15_rt4_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+  @fs.write_text(
+    "\{ws}/package.json",
+    "{\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+  )
+  @fs.write_text(
+    "\{ws}/.guard-policy.json",
+    "{\"public_release_pkgs\":[\"@rt4/app\"]}\n",
+  )
+  @fs.mkdir("\{ws}/packages/app/src", recursive=true)
+  @fs.write_text(
+    "\{ws}/packages/app/package.json",
+    "{\"name\":\"@rt4/app\",\"dependencies\":{\"@rt4/core\":\"workspace:*\"}}\n",
+  )
+  @fs.write_text("\{ws}/packages/app/src/a.ts", "export const a = 1;\n")
+  @fs.mkdir("\{ws}/packages/core/src", recursive=true)
+  @fs.write_text(
+    "\{ws}/packages/core/package.json",
+    "{\"name\":\"@rt4/core\"}\n",
+  )
+  @fs.write_text("\{ws}/packages/core/src/c.ts", "export const c = 1;\n")
+  init_test_git_repo(ws)
+
+  // #3a: Untracked subdir containing an embedded `.git` repo + 0-byte decoy `moon.pkg` + `payload.ts`
+  @fs.mkdir("\{ws}/packages/core/injected/.git/objects", recursive=true)
+  @fs.mkdir("\{ws}/packages/core/injected/.git/refs", recursive=true)
+  @fs.write_text(
+    "\{ws}/packages/core/injected/.git/HEAD",
+    "ref: refs/heads/main\n",
+  )
+  @fs.write_text("\{ws}/packages/core/injected/moon.pkg", "")
+  @fs.write_text(
+    "\{ws}/packages/core/injected/payload.ts",
+    "export const p = 1;\n",
+  )
+  let cold_pool = SessionPool::new()
+  let sc_emb = extract_tool_sc(
+    handle_audit_diff_call(
+      cold_pool,
+      j_int(1600),
+      Map([("session", j_str("rt4_emb")), ("workspace_dir", j_str(ws))]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_emb, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_emb, "transitive_release_impact_write"))
+
+  // #3b: Explicit `changed_paths` omitting untracked decoy `packages/core/src/moon.pkg` + `git_dir`
+  @fs.write_text("\{ws}/packages/core/src/moon.pkg", "")
+  @fs.write_text("\{ws}/packages/core/src/c.ts", "export const c = 99;\n")
+  let cold_exp = SessionPool::new()
+  let sc_exp = extract_tool_sc(
+    handle_audit_diff_call(
+      cold_exp,
+      j_int(1601),
+      Map([
+        ("session", j_str("rt4_exp")),
+        ("workspace_dir", j_str(ws)),
+        ("changed_paths", j_arr([j_str("packages/core/src/c.ts")])),
+        ("git_dir", j_str("\{ws}/.git")),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_exp, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_exp, "transitive_release_impact_write"))
+}
+
+
 
