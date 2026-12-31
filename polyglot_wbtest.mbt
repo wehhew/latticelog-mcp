@@ -1734,3 +1734,250 @@ async test "Issue #15 Round-2 Red-Team (#1/#3): Decoy subdir moon.pkg shadowing 
   )
 }
 
+///|
+test "Issue #15 Round-3 Red-Team (#2/#5): YAML plain-scalar quote desync, spaced merge, flow-seq mid-token quotes, and fail-closed MaxGlobSteps" {
+  // #2a: Plain-scalar quote desync anchor/alias/merge bypasses MUST be rejected fail-closed
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  foo \"a: &a [1, 2] # \"\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  foo \"d: {<<: *m} # \"\n",
+    ) is Err(_),
+  )
+  // #2b: Spaced merge key `<< :` and YAML 1.2 `*`-prefixed alias `**a` MUST be rejected
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  << : { y: 2 }\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  x: **a\n",
+    ) is Err(_),
+  )
+  // #2c: Valid plain scalar with apostrophe (`rock '90s`) must NOT be falsely rejected
+  assert_eq(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  note: rock '90s\n",
+    ),
+    Ok(["packages/*"]),
+  )
+  // #2d: Unquoted flow-sequence items with mid-token quotes must NOT corrupt or fail
+  assert_eq(
+    parse_pnpm_workspace_yaml_strict("packages: [a'b/*, apps/*]\n"),
+    Ok(["a'b/*", "apps/*"]),
+  )
+  assert_eq(
+    parse_pnpm_workspace_yaml_strict("packages: [a'b/*, c'd/*]\n"),
+    Ok(["a'b/*", "c'd/*"]),
+  )
+
+  // #5: Backtracking/grid exhaustion inside glob_match_segment MUST fail closed (`true`)
+  // in `matches_workspace_patterns`, while NOT clearing `matched` on exhausted negation!
+  let seg_buf = StringBuilder()
+  for _i = 0; _i < 130; _i = _i + 1 {
+    seg_buf.write_char('a')
+  }
+  seg_buf.write_char('b')
+  let pat_buf = StringBuilder()
+  pat_buf.write_char('*')
+  for _i = 0; _i < 65; _i = _i + 1 {
+    pat_buf.write_char('a')
+  }
+  pat_buf.write_char('b')
+  let ops : Ref[Int32] = { val: 0 }
+  assert_true(
+    matches_workspace_patterns("", seg_buf.to_string(), [pat_buf.to_string()], ops),
+  )
+  let ops2 : Ref[Int32] = { val: 0 }
+  assert_true(
+    matches_workspace_patterns(
+      "",
+      seg_buf.to_string(),
+      ["*", "!\{pat_buf.to_string()}"],
+      ops2,
+    ),
+  )
+}
+
+///|
+async test "Issue #15 Round-3 Red-Team (#1A/#1B/#3/#4/#6): Cache poisoning, transient ghost decoy, dir moon.pkg, include_ignored=false .gitignore bypass, and case-insensitive freshness" {
+  let ws = @fs.tmpdir(prefix="latticelog_issue15_rt3_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+  @fs.write_text(
+    "\{ws}/package.json",
+    "{\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+  )
+  @fs.write_text(
+    "\{ws}/.guard-policy.json",
+    "{\"public_release_pkgs\":[\"@rt3/app\"]}\n",
+  )
+  @fs.mkdir("\{ws}/packages/app/src", recursive=true)
+  @fs.write_text(
+    "\{ws}/packages/app/package.json",
+    "{\"name\":\"@rt3/app\",\"dependencies\":{\"@rt3/core\":\"workspace:*\"}}\n",
+  )
+  @fs.write_text("\{ws}/packages/app/src/a.ts", "export const a = 1;\n")
+  @fs.mkdir("\{ws}/packages/core/src", recursive=true)
+  @fs.write_text(
+    "\{ws}/packages/core/package.json",
+    "{\"name\":\"@rt3/core\"}\n",
+  )
+  @fs.write_text("\{ws}/packages/core/src/c.ts", "export const c = 1;\n")
+  init_test_git_repo(ws)
+
+  // Repro 1A: Persistent 0-byte `packages/core/src/moon.pkg` + benign `read_file` poisoning cache
+  // + TWO consecutive `audit_diff` calls on the same SessionPool -> BOTH must DENY!
+  @fs.write_text("\{ws}/packages/core/src/moon.pkg", "")
+  @fs.write_text("\{ws}/packages/core/src/c.ts", "export const c = 2;\n")
+  let pool_1a = SessionPool::new()
+  let sc_read_1a = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool_1a,
+      j_int(1590),
+      Map([
+        ("session", j_str("rt3_1a")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read_file")),
+            ("body", j_obj([("path", j_str("packages/core/src/c.ts"))])),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_read_1a, "decision"), Some("allow"))
+  for call_id in [1591, 1592] {
+    let sc_ad = extract_tool_sc(
+      handle_audit_diff_call(
+        pool_1a,
+        j_int(call_id),
+        Map([("session", j_str("rt3_1a")), ("workspace_dir", j_str(ws))]),
+        false,
+      ),
+    )
+    assert_eq(j_get_str(sc_ad, "decision"), Some("deny"))
+    assert_true(has_deny_reason(sc_ad, "transitive_release_impact_write"))
+  }
+  @fs.remove("\{ws}/packages/core/src/moon.pkg", allow_missing=true) catch {
+    _ => ()
+  }
+
+  // Repro 1B: Transient decoy `packages/core/src/package.json` cached via `read_file`, then DELETED
+  // before `audit_diff` -> ghost cache entry MUST NOT suppress `transitive_release_impact_write`!
+  @fs.write_text(
+    "\{ws}/packages/core/src/package.json",
+    "{\"name\":\"decoy\"}\n",
+  )
+  let pool_1b = SessionPool::new()
+  let sc_read_1b = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool_1b,
+      j_int(1593),
+      Map([
+        ("session", j_str("rt3_1b")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read_file")),
+            ("body", j_obj([("path", j_str("packages/core/src/c.ts"))])),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_read_1b, "decision"), Some("allow"))
+  @fs.remove("\{ws}/packages/core/src/package.json", allow_missing=true) catch {
+    _ => ()
+  }
+  let sc_ad_1b = extract_tool_sc(
+    handle_audit_diff_call(
+      pool_1b,
+      j_int(1594),
+      Map([("session", j_str("rt3_1b")), ("workspace_dir", j_str(ws))]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_ad_1b, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_ad_1b, "transitive_release_impact_write"))
+
+  // #3: Decoy directory named `packages/core/src/moon.pkg` -> cold `audit_diff` must still emit
+  // BOTH `corrupt_manifest` AND `transitive_release_impact_write`!
+  @fs.mkdir("\{ws}/packages/core/src/moon.pkg", recursive=true)
+  let cold_dir = SessionPool::new()
+  let sc_dir = extract_tool_sc(
+    handle_audit_diff_call(
+      cold_dir,
+      j_int(1595),
+      Map([("session", j_str("rt3_dir")), ("workspace_dir", j_str(ws))]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_dir, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_dir, "corrupt_manifest"))
+  assert_true(has_deny_reason(sc_dir, "transitive_release_impact_write"))
+  @fs.remove(
+    "\{ws}/packages/core/src/moon.pkg",
+    recursive=true,
+    allow_missing=true,
+  ) catch {
+    _ => ()
+  }
+
+  // #4: `.gitignore`-hidden decoy `packages/core/src/moon.pkg` with `include_ignored=false` ->
+  // MUST STILL fire `transitive_release_impact_write` (`decision == "deny"`)!
+  @fs.write_text("\{ws}/.gitignore", "packages/core/src/moon.pkg\n")
+  @fs.write_text("\{ws}/packages/core/src/moon.pkg", "")
+  let cold_ign = SessionPool::new()
+  let sc_ign = extract_tool_sc(
+    handle_audit_diff_call(
+      cold_ign,
+      j_int(1596),
+      Map([
+        ("session", j_str("rt3_ign")),
+        ("workspace_dir", j_str(ws)),
+        ("include_ignored", j_bool(false)),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_ign, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_ign, "transitive_release_impact_write"))
+  @fs.remove("\{ws}/packages/core/src/moon.pkg", allow_missing=true) catch {
+    _ => ()
+  }
+  @fs.remove("\{ws}/.gitignore", allow_missing=true) catch {
+    _ => ()
+  }
+
+  // #6: `check_snapshot_freshness` with mixed-case manifest key (`cargo.toml` on disk) stays `Fresh`
+  let ws_ci = @fs.tmpdir(prefix="latticelog_issue15_ci_")
+  defer (
+    @fs.remove(ws_ci, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+  @fs.write_text(
+    "\{ws_ci}/cargo.toml",
+    "[package]\nname = \"ci-demo\"\nversion = \"0.1.0\"\n",
+  )
+  @fs.mkdir("\{ws_ci}/src", recursive=true)
+  @fs.write_text("\{ws_ci}/src/lib.rs", "pub fn x() {}\n")
+  let snap_ci = build_workspace_snapshot(ws_ci, None)
+  let fresh = check_snapshot_freshness(ws_ci, snap_ci, ["src/lib.rs"])
+  assert_true(fresh is Fresh)
+}
+
+

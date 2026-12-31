@@ -494,14 +494,18 @@ fn parse_yaml_scalar_strict(raw : String) -> Result[String, String] {
 }
 
 ///|
-/// Check an arbitrary YAML line (outside token-start quoted strings and `#` comments) for
-/// forbidden YAML anchors (`&name`), aliases (`*name`), merge keys (`<<:`), or unclosed quotes.
+/// Check an arbitrary YAML line (outside structurally-delimited quoted strings and `#` comments)
+/// for forbidden YAML anchors (`&name`), aliases (`*name`), merge keys (`<<:` / `<< :`), or unclosed quotes.
 fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
   let chars = line.to_array()
   let n = chars.length()
   let mut i = 0
   let mut in_sq = false
   let mut in_dq = false
+  let mut at_tok_start = true
+  // In YAML grammar, quoted scalars can only begin at start-of-line or immediately after
+  // structural delimiters (`:`, `-`, `[`, `{`, `,`) + optional whitespace — never mid-plain-scalar.
+  let mut can_open_quote = true
   while i < n {
     let c = chars[i]
     if in_sq {
@@ -511,6 +515,8 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
           continue
         }
         in_sq = false
+        at_tok_start = false
+        can_open_quote = false
       }
       i += 1
       continue
@@ -522,44 +528,88 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
       }
       if c == '"' {
         in_dq = false
+        at_tok_start = false
+        can_open_quote = false
       }
       i += 1
       continue
     }
-    if c == '#' && (i == 0 || chars[i - 1] == ' ' || chars[i - 1] == '\t') {
+    if c == ' ' || c == '\t' {
+      at_tok_start = true
+      i += 1
+      continue
+    }
+    if c == '#' && at_tok_start {
       break
     }
-    let at_tok_start = i == 0 ||
-      chars[i - 1] == ' ' ||
-      chars[i - 1] == '\t' ||
-      chars[i - 1] == '[' ||
-      chars[i - 1] == '{' ||
-      chars[i - 1] == ',' ||
-      chars[i - 1] == ':'
-    if at_tok_start {
+    if can_open_quote {
       if c == '\'' {
         in_sq = true
+        can_open_quote = false
+        at_tok_start = false
         i += 1
         continue
       }
       if c == '"' {
         in_dq = true
+        can_open_quote = false
+        at_tok_start = false
         i += 1
         continue
       }
-      if c == '&' {
+    }
+    if at_tok_start {
+      if c == '&' && i + 1 < n && chars[i + 1] != ' ' && chars[i + 1] != '\t' {
         return true
       }
-      if c == '*' && i + 1 < n && chars[i + 1] != ' ' && chars[i + 1] != '\t' &&
-        chars[i + 1] != '/' &&
-        chars[i + 1] != '*' && chars[i + 1] != ',' && chars[i + 1] != ']' {
-        // YAML alias `*anchor` (not bare glob `*` or `**`)
+      if c == '*' &&
+        i + 1 < n &&
+        chars[i + 1] != ' ' &&
+        chars[i + 1] != '\t' &&
+        chars[i + 1] != ',' &&
+        chars[i + 1] != ']' &&
+        chars[i + 1] != '}' {
+        // In YAML 1.1/1.2 an unquoted scalar may never start with `*` (always an alias indicator).
         return true
       }
-      if c == '<' && i + 2 < n && chars[i + 1] == '<' && chars[i + 2] == ':' {
-        return true
+      if c == '<' && i + 1 < n && chars[i + 1] == '<' {
+        let mut k = i + 2
+        while k < n && (chars[k] == ' ' || chars[k] == '\t') {
+          k += 1
+        }
+        if k < n &&
+          chars[k] == ':' &&
+          (k + 1 == n || chars[k + 1] == ' ' || chars[k + 1] == '\t') {
+          return true
+        }
+      }
+      if c == '-' && (i + 1 == n || chars[i + 1] == ' ' || chars[i + 1] == '\t') {
+        can_open_quote = true
+        at_tok_start = false
+        i += 1
+        continue
       }
     }
+    if c == ':' &&
+      (i + 1 == n ||
+      chars[i + 1] == ' ' ||
+      chars[i + 1] == '\t' ||
+      chars[i + 1] == ',' ||
+      chars[i + 1] == ']' ||
+      chars[i + 1] == '}') {
+      can_open_quote = true
+      at_tok_start = false
+      i += 1
+      continue
+    }
+    if c == '[' || c == '{' || c == ',' {
+      can_open_quote = true
+      at_tok_start = true
+      i += 1
+      continue
+    }
+    at_tok_start = false
+    can_open_quote = false
     i += 1
   }
   in_sq || in_dq
@@ -577,7 +627,7 @@ fn parse_yaml_flow_seq_strict(raw : String) -> Result[Array[String], String] {
   let mut i = 1
   let mut closed = false
   while i < n {
-    while i < n && chars[i] == ' ' {
+    while i < n && (chars[i] == ' ' || chars[i] == '\t') {
       i += 1
     }
     if i >= n {
@@ -589,49 +639,52 @@ fn parse_yaml_flow_seq_strict(raw : String) -> Result[Array[String], String] {
       break
     }
     let start = i
-    let mut in_sq = false
-    let mut in_dq = false
-    while i < n {
-      let c = chars[i]
-      if in_sq {
-        if c == '\'' {
+    let mut tok_end = i
+    if chars[i] == '\'' || chars[i] == '"' {
+      let q = chars[i]
+      i += 1
+      let mut quote_closed = false
+      while i < n {
+        if q == '\'' && chars[i] == '\'' {
           if i + 1 < n && chars[i + 1] == '\'' {
             i += 2
             continue
           }
-          in_sq = false
+          i += 1
+          quote_closed = true
+          break
+        } else if q == '"' {
+          if chars[i] == '\\' {
+            i += 2
+            continue
+          }
+          if chars[i] == '"' {
+            i += 1
+            quote_closed = true
+            break
+          }
         }
         i += 1
-        continue
       }
-      if in_dq {
-        if c == '\\' {
-          i += 2
-          continue
-        }
-        if c == '"' {
-          in_dq = false
-        }
+      if !quote_closed {
+        return Err("unclosed quote in pnpm-workspace.yaml flow sequence")
+      }
+      tok_end = i
+      while i < n && (chars[i] == ' ' || chars[i] == '\t') {
         i += 1
-        continue
       }
-      if c == '\'' {
-        in_sq = true
+      if i >= n || (chars[i] != ',' && chars[i] != ']') {
+        return Err("unexpected token after quoted entry in pnpm-workspace.yaml flow sequence")
+      }
+    } else {
+      // Unquoted flow scalar: mid-token quotes are ordinary characters, never quote openers
+      while i < n && chars[i] != ',' && chars[i] != ']' {
         i += 1
-        continue
       }
-      if c == '"' {
-        in_dq = true
-        i += 1
-        continue
-      }
-      if c == ',' || c == ']' {
-        break
-      }
-      i += 1
+      tok_end = i
     }
     let tok_buf = StringBuilder()
-    for k = start; k < i; k = k + 1 {
+    for k = start; k < tok_end; k = k + 1 {
       tok_buf.write_char(chars[k])
     }
     let tok = tok_buf.to_string().trim().to_owned()
@@ -830,10 +883,12 @@ fn parse_pnpm_workspace_yaml_strict(
 
 ///|
 /// Match a single path segment against a glob segment containing `*` and `?` with a shared step budget.
+/// Sets `exhausted.val = true` if `MaxGlobSteps` is exceeded so callers can fail closed.
 fn glob_match_segment(
   seg : String,
   pat : String,
   steps : Ref[Int32],
+  exhausted : Ref[Bool],
 ) -> Bool {
   let s = seg.to_array()
   let p = pat.to_array()
@@ -846,6 +901,7 @@ fn glob_match_segment(
   while si < sn {
     steps.val += 1
     if steps.val > MaxGlobSteps {
+      exhausted.val = true
       return false
     }
     if pi < pn && (p[pi] == '?' || p[pi] == s[si]) {
@@ -871,8 +927,13 @@ fn glob_match_segment(
 
 ///|
 /// Bounded, non-recursive segment glob matcher supporting `*`, `?`, and `**`.
-/// Uses `Int64` multiplication to prevent `Int32` overflow and enforces `MaxGlobSteps`.
-fn glob_match_rel_dir(rel_dir : String, raw_pat : String) -> Bool {
+/// Uses `Int64` multiplication to prevent `Int32` overflow, enforces `MaxGlobSteps`,
+/// and sets `exhausted.val = true` whenever a step/grid limit aborts evaluation.
+fn glob_match_rel_dir(
+  rel_dir : String,
+  raw_pat : String,
+  exhausted~ : Ref[Bool] = { val: false },
+) -> Bool {
   let clean_dir = strip_trailing_slashes(norm_slash(rel_dir))
   let mut clean_pat = strip_trailing_slashes(norm_slash(raw_pat))
   while clean_pat.has_prefix("./") {
@@ -906,6 +967,7 @@ fn glob_match_rel_dir(rel_dir : String, raw_pat : String) -> Bool {
   if pn > MaxGlobSteps ||
     dn > MaxGlobSteps ||
     (pn.to_int64() + 1L) * (dn.to_int64() + 1L) > MaxGlobSteps.to_int64() {
+    exhausted.val = true
     return false
   }
   let dp : Array[Bool] = Array::make((pn + 1) * (dn + 1), false)
@@ -920,6 +982,7 @@ fn glob_match_rel_dir(rel_dir : String, raw_pat : String) -> Bool {
     for di = 0; di < dn; di = di + 1 {
       steps.val += 1
       if steps.val > MaxGlobSteps {
+        exhausted.val = true
         return false
       }
       if pat_segs[pi] == "**" {
@@ -928,9 +991,14 @@ fn glob_match_rel_dir(rel_dir : String, raw_pat : String) -> Bool {
           dp[(pi + 1) * cols + di] {
           dp[(pi + 1) * cols + di + 1] = true
         }
-      } else if dp[pi * cols + di] &&
-        glob_match_segment(dir_segs[di], pat_segs[pi], steps) {
-        dp[(pi + 1) * cols + di + 1] = true
+      } else if dp[pi * cols + di] {
+        let seg_ok = glob_match_segment(dir_segs[di], pat_segs[pi], steps, exhausted)
+        if exhausted.val {
+          return false
+        }
+        if seg_ok {
+          dp[(pi + 1) * cols + di + 1] = true
+        }
       }
     }
   }
@@ -1867,11 +1935,23 @@ fn matches_workspace_patterns(
     glob_ops.val += 1
     if raw_pat.has_prefix("!") {
       let neg = raw_pat[1:].to_owned().trim().to_owned()
-      if !neg.is_empty() && glob_match_rel_dir(rel_under_ws, neg) {
-        matched = false
+      if !neg.is_empty() {
+        let exhausted : Ref[Bool] = { val: false }
+        let neg_hit = glob_match_rel_dir(rel_under_ws, neg, exhausted~)
+        if !exhausted.val && neg_hit {
+          matched = false
+        }
       }
-    } else if glob_match_rel_dir(rel_under_ws, raw_pat) {
-      matched = true
+    } else {
+      let exhausted : Ref[Bool] = { val: false }
+      let pos_hit = glob_match_rel_dir(rel_under_ws, raw_pat, exhausted~)
+      if exhausted.val {
+        // Fail closed: conservatively keep candidate blast-radius edge on glob step exhaustion
+        return true
+      }
+      if pos_hit {
+        matched = true
+      }
     }
   }
   matched

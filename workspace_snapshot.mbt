@@ -971,13 +971,17 @@ async fn check_snapshot_freshness(
   snap : WorkspaceSnapshot,
   target_hints : Array[String],
 ) -> FreshnessResult {
+  let known_mf_lower : Map[String, Bool] = Map([])
+  for k, _ in snap.manifest_records {
+    known_mf_lower[ascii_lower(k)] = true
+  }
   // 1. Check fixed root manifest files in case one was newly created since last build
   for root_mf in [
     ".guard-policy.json", ".guard-release.json", "moon.mod", "moon.mod.json",
     "moon.pkg", "moon.pkg.json", "package.json", "pnpm-workspace.yaml",
     "Cargo.toml", "pyproject.toml", "go.mod", "go.work",
   ] {
-    if !snap.manifest_records.contains(root_mf) {
+    if !known_mf_lower.contains(ascii_lower(root_mf)) {
       let k_opt : @fs.FileKind? = try {
         Some(@fs.kind("\{ws_real}/\{root_mf}", follow_symlink=false))
       } catch {
@@ -1006,7 +1010,7 @@ async fn check_snapshot_freshness(
             "pyproject.toml", "go.mod", "go.work",
           ] {
             let cand_rel = "\{cur}/\{mf}"
-            if !snap.manifest_records.contains(cand_rel) {
+            if !known_mf_lower.contains(ascii_lower(cand_rel)) {
               let k_opt : @fs.FileKind? = try {
                 Some(@fs.kind("\{ws_real}/\{cand_rel}", follow_symlink=false))
               } catch {
@@ -1281,14 +1285,28 @@ fn assemble_workspace_snapshot(
     } else if base == "moon.pkg" || base == "moon.pkg.json" {
       active_pkg_keys[mf_rel] = true
       let pkg_name = if rel_dir.is_empty() { "root" } else { rel_dir }
-      pkg_by_dir[rel_dir] = pkg_name
-      existing_pkgs[pkg_name] = true
       match rec.parsed {
-        PkgOk(_, raw_imports) =>
+        PkgOk(_, raw_imports) => {
+          pkg_by_dir[rel_dir] = pkg_name
+          existing_pkgs[pkg_name] = true
           valid_pkg_imports.push((rel_dir, mf_rel, pkg_name, raw_imports))
+        }
         _ => {
           corrupt_manifests.push((rel_dir, mf_rel))
           corrupt_pkg_manifests.push((rel_dir, mf_rel))
+          // Only preserve prior pkg_by_dir ownership; never let a brand-new decoy directory
+          // or corrupt moon.pkg shadow an enclosing parent package!
+          match prev_opt {
+            Some(prev) =>
+              match prev.pkg_by_dir.get(rel_dir) {
+                Some(old_pkg) => {
+                  pkg_by_dir[rel_dir] = old_pkg
+                  existing_pkgs[old_pkg] = true
+                }
+                None => ()
+              }
+            None => ()
+          }
         }
       }
     } else if is_discovered_manifest_name(base) {
