@@ -2107,6 +2107,39 @@ test "Issue #15 Round-4 Red-Team (#1/#2): YAML block-scalar quote desync, flow J
       "packages:\n  - packages/*\n  # comment\r  - secret/*\n",
     ) is Err(_),
   )
+  // Round-6: inline `--- ` / `---\t` payloads & `---#` / `...#` non-marker keys
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "--- {\"x\":\"\npackages:\n  - packages/*\nfoo\", \"packages\": [\"secret/*\"]}\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "---\t!!map {? \"a\":&a [secret/*], ? \"b\":*a}\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "---#a: {x: &a [secret/*], y: *a}\npackages:\n  - packages/*\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "...#a: {x: &a [secret/*], y: *a}\npackages:\n  - packages/*\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "---#a: {a: &a {k: 1}, b: {<<: *a}}\npackages:\n  - packages/*\n",
+    ) is Err(_),
+  )
+  // Valid pure document markers with optional whitespace + comment still parse cleanly
+  assert_eq(
+    parse_pnpm_workspace_yaml_strict(
+      "--- # doc start\npackages:\n  - packages/*\n... # doc end\n",
+    ),
+    Ok(["packages/*"]),
+  )
 }
 
 ///|

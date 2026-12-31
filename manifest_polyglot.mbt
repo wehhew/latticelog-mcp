@@ -796,9 +796,9 @@ fn is_yaml_doc_marker(rest : String) -> Bool {
     return true
   }
   if rest.has_prefix("--- ") ||
+    rest.has_prefix("---\t") ||
     rest.has_prefix("... ") ||
-    rest.has_prefix("---#") ||
-    rest.has_prefix("...#") {
+    rest.has_prefix("...\t") {
     let tail = rest[3:].to_owned().trim().to_owned()
     return tail.is_empty() || tail.has_prefix("#")
   }
@@ -843,11 +843,19 @@ fn parse_pnpm_workspace_yaml_strict(
       continue
     }
     let rest = raw_line[indent:].to_owned()
-    if indent == 0 && is_yaml_doc_marker(rest) {
-      in_packages = false
-      in_other_section = false
-      list_indent = -1
-      continue
+    if indent == 0 {
+      if is_yaml_doc_marker(rest) {
+        in_packages = false
+        in_other_section = false
+        list_indent = -1
+        continue
+      }
+      if rest.has_prefix("--- ") ||
+        rest.has_prefix("---\t") ||
+        rest.has_prefix("... ") ||
+        rest.has_prefix("...\t") {
+        return Err("inline document marker payload is forbidden in pnpm-workspace.yaml")
+      }
     }
     if rest.has_prefix("&") ||
       rest.has_prefix("*") ||
