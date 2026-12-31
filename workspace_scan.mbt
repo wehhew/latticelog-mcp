@@ -3174,6 +3174,19 @@ fn extract_json_body_targets(
       _ => ()
     }
   }
+  match m.get("commands") {
+    Some(Array(arr)) =>
+      for it in arr {
+        if it is String(cmd) && !cmd.trim().to_owned().is_empty() {
+          if !command_texts.contains(cmd) {
+            command_texts.push(cmd)
+          }
+          scan_command_flags_in_cmd(cmd, command_flags)
+          extract_command_targets(cmd, raw_targets)
+        }
+      }
+    _ => ()
+  }
 }
 
 ///|

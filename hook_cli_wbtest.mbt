@@ -695,4 +695,112 @@ test "Issue #16: red-team hook payload hardening (smuggled fields, Cursor before
     "{\"cwd\":\"/ws\",\"hook_event_name\":\"beforeShellExecution\",\"tool_input\":\"[\\\"rm\\\",\\\"-rf\\\",\\\"moon.mod\\\"]\"}",
   )
   assert_true(unwrap_hook_payload(Cursor, p19, None, None) is Err(_))
+
+  // 8. P0: Quote-bridging across colliding commands MUST NOT swallow sibling command
+  let p20 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"command\":\"grep README.md '\",\"tool_input\":{\"command\":\"rm -rf moon.mod # '\"}}",
+  )
+  match unwrap_hook_payload(Claude, p20, None, None) {
+    Ok((_, req)) => {
+      let parsed = parse_review_request(req)
+      assert_eq(parsed.op_kind, "delete")
+      assert_true(parsed.command_flags.contains("rm_rf_force"))
+      assert_true(parsed.raw_targets.contains("moon.mod"))
+    }
+    Err(e) => fail("expected independent command scanning, got Err: \{e}")
+  }
+  let p21 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"echo \\\"hello\",\"cmd\":\"rm -rf moon.mod # \\\"\"}}",
+  )
+  match unwrap_hook_payload(Claude, p21, None, None) {
+    Ok((_, req)) => {
+      let parsed = parse_review_request(req)
+      assert_eq(parsed.op_kind, "delete")
+      assert_true(parsed.command_flags.contains("rm_rf_force"))
+      assert_true(parsed.raw_targets.contains("moon.mod"))
+    }
+    Err(e) => fail("expected independent command scanning for double-quote, got Err: \{e}")
+  }
+
+  // 9. P1: params & payload container aliases + fail-closed malformed params
+  let p22 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"README.md\"},\"params\":{\"command\":\"rm -rf moon.mod\"},\"payload\":{\"file_path\":\".env\"}}",
+  )
+  match unwrap_hook_payload(Claude, p22, None, None) {
+    Ok((_, req)) => {
+      let parsed = parse_review_request(req)
+      assert_eq(parsed.op_kind, "delete")
+      assert_true(parsed.raw_targets.contains(".env"))
+      assert_true(parsed.raw_targets.contains("moon.mod"))
+    }
+    Err(e) => fail("expected params/payload merged, got Err: \{e}")
+  }
+  let p23 = @json.parse(
+    "{\"cwd\":\"/ws\",\"tool_name\":\"Read\",\"tool_input\":{\"path\":\"README.md\"},\"params\":[1,2]}",
+  )
+  assert_true(unwrap_hook_payload(Claude, p23, None, None) is Err(_))
+
+  // 10. P1: edits/operations/changes object, stringified object/array, and malformed items
+  let p24 = @json.parse(
+    "{\"cwd\":\"/ws\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"README.md\",\"edits\":[\"{\\\"file_path\\\":\\\".env\\\"}\"]}}",
+  )
+  match unwrap_hook_payload(Claude, p24, None, None) {
+    Ok((_, req)) => assert_true(parse_review_request(req).raw_targets.contains(".env"))
+    Err(e) => fail("expected stringified edit object parsed, got Err: \{e}")
+  }
+  let p25 = @json.parse(
+    "{\"cwd\":\"/ws\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"README.md\",\"changes\":{\"file_path\":\".env\"}}}",
+  )
+  match unwrap_hook_payload(Claude, p25, None, None) {
+    Ok((_, req)) => assert_true(parse_review_request(req).raw_targets.contains(".env"))
+    Err(e) => fail("expected object changes parsed, got Err: \{e}")
+  }
+  let p26 = @json.parse(
+    "{\"cwd\":\"/ws\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"README.md\",\"edits\":\"[{\\\"file_path\\\":\\\".env\\\"}]\"}}",
+  )
+  match unwrap_hook_payload(Claude, p26, None, None) {
+    Ok((_, req)) => assert_true(parse_review_request(req).raw_targets.contains(".env"))
+    Err(e) => fail("expected stringified edits array parsed, got Err: \{e}")
+  }
+  let p27 = @json.parse(
+    "{\"cwd\":\"/ws\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"README.md\",\"edits\":[123]}}",
+  )
+  assert_true(unwrap_hook_payload(Claude, p27, None, None) is Err(_))
+
+  // 11. P1: conflicting tool_name / hook_event_name aliases fail closed
+  let p28 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"toolName\":\"Write\",\"tool_input\":{\"file_path\":\"moon.mod\"}}",
+  )
+  assert_true(unwrap_hook_payload(Claude, p28, None, None) is Err(_))
+  let p29 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"beforeReadFile\",\"hookEventName\":\"beforeFileEdit\",\"file_path\":\"moon.mod\"}",
+  )
+  assert_true(unwrap_hook_payload(Cursor, p29, None, None) is Err(_))
+  let p30 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"event\":\"beforeShellExecution\",\"tool_name\":\"Read\",\"file_path\":\"README.md\",\"command\":\"\"}",
+  )
+  assert_true(unwrap_hook_payload(Claude, p30, None, None) is Err(_))
+
+  // 12. P1: beforeReadFile with empty container {} MUST fail closed
+  let p31 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"beforeReadFile\",\"tool_input\":{},\"detail\":\"read README.md\"}",
+  )
+  assert_true(unwrap_hook_payload(Cursor, p31, None, None) is Err(_))
+
+  // 13. P2: empty intent "" MUST NOT drop user_prompt restriction + stringified JSON string fails closed
+  let p32 = @json.parse(
+    "{\"cwd\":\"/ws\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"README.md\"},\"intent\":\"\",\"user_prompt\":\"never read README.md\"}",
+  )
+  match unwrap_hook_payload(Claude, p32, None, None) {
+    Ok((_, req)) => {
+      let parsed = parse_review_request(req)
+      assert_true(parsed.intents.contains("never read README.md"))
+    }
+    Err(e) => fail("expected user_prompt retained when intent is empty, got Err: \{e}")
+  }
+  let p33 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"beforeShellExecution\",\"tool_input\":\"\\\"rm -rf moon.mod\\\"\"}",
+  )
+  assert_true(unwrap_hook_payload(Cursor, p33, None, None) is Err(_))
 }
+

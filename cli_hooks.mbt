@@ -479,8 +479,90 @@ fn collect_path_array_json_value(
 }
 
 ///|
-///|
 const MaxHookContainerDepth : Int = 4
+
+///|
+fn resolve_strict_alias_str(
+  m : Map[String, Json],
+  keys : Array[String],
+  label : String,
+) -> Result[String, String] {
+  let mut chosen : String? = None
+  for k in keys {
+    match m.get(k) {
+      None | Some(Null) => ()
+      Some(String(s)) => {
+        let t = s.trim().to_owned()
+        if !t.is_empty() {
+          match chosen {
+            None => chosen = Some(t)
+            Some(prev) =>
+              if ascii_lower(prev) != ascii_lower(t) {
+                return Err(
+                  "Conflicting hook '\{label}' aliases ('\{prev}' vs '\{t}') (fail-closed)",
+                )
+              }
+          }
+        }
+      }
+      Some(_) =>
+        return Err(
+          "Malformed hook '\{k}': expected string for '\{label}' (fail-closed)",
+        )
+    }
+  }
+  Ok(chosen.unwrap_or(""))
+}
+
+///|
+fn collect_edit_item_json(
+  key : String,
+  item : Json,
+  depth : Int,
+  out_cmds : Array[String],
+  out_paths : Array[String],
+  out_raw_strs : Array[String],
+  saw_container : Ref[Bool],
+) -> Result[Unit, String] {
+  match item {
+    Null => Ok(())
+    Object(sub) =>
+      collect_fields_recursive(
+        sub,
+        depth + 1,
+        out_cmds,
+        out_paths,
+        out_raw_strs,
+        saw_container,
+      )
+    String(s) => {
+      let trimmed = s.trim().to_owned()
+      if trimmed.is_empty() {
+        return Ok(())
+      }
+      let parsed_opt : Json? = try Some(@json.parse(trimmed)) catch {
+        _ => None
+      }
+      match parsed_opt {
+        Some(Object(sub)) =>
+          collect_fields_recursive(
+            sub,
+            depth + 1,
+            out_cmds,
+            out_paths,
+            out_raw_strs,
+            saw_container,
+          )
+        _ =>
+          Err(
+            "Malformed hook '\{key}' element: expected JSON object (fail-closed)",
+          )
+      }
+    }
+    _ =>
+      Err("Malformed hook '\{key}' element: expected JSON object (fail-closed)")
+  }
+}
 
 ///|
 fn collect_fields_recursive(
@@ -505,6 +587,27 @@ fn collect_fields_recursive(
         }
       None => ()
     }
+  }
+  match m.get("commands") {
+    None | Some(Null) => ()
+    Some(Array(arr)) =>
+      for item in arr {
+        match item {
+          Null => ()
+          String(s) =>
+            if !s.trim().to_owned().is_empty() {
+              push_unique_str(out_cmds, s)
+            }
+          _ =>
+            return Err(
+              "Malformed hook 'commands' array: expected only strings (fail-closed)",
+            )
+        }
+      }
+    Some(_) =>
+      return Err(
+        "Malformed hook 'commands': expected array of strings (fail-closed)",
+      )
   }
   for pk in [
     "path", "file_path", "filePath", "filepath", "target_file", "TargetFile",
@@ -533,10 +636,38 @@ fn collect_fields_recursive(
   }
   for eak in ["edits", "operations", "changes"] {
     match m.get(eak) {
+      None | Some(Null) => ()
+      Some(Object(sub)) =>
+        match
+          collect_fields_recursive(
+            sub,
+            depth + 1,
+            out_cmds,
+            out_paths,
+            out_raw_strs,
+            saw_container,
+          ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
       Some(Array(arr)) =>
         for item in arr {
-          match item {
-            Object(sub) =>
+          match
+            collect_edit_item_json(
+              eak, item, depth, out_cmds, out_paths, out_raw_strs, saw_container,
+            ) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
+      Some(String(s)) => {
+        let trimmed = s.trim().to_owned()
+        if !trimmed.is_empty() {
+          let parsed_opt : Json? = try Some(@json.parse(trimmed)) catch {
+            _ => None
+          }
+          match parsed_opt {
+            Some(Object(sub)) =>
               match
                 collect_fields_recursive(
                   sub,
@@ -549,15 +680,32 @@ fn collect_fields_recursive(
                 Ok(_) => ()
                 Err(e) => return Err(e)
               }
-            _ => ()
+            Some(Array(arr)) =>
+              for item in arr {
+                match
+                  collect_edit_item_json(
+                    eak, item, depth, out_cmds, out_paths, out_raw_strs, saw_container,
+                  ) {
+                  Ok(_) => ()
+                  Err(e) => return Err(e)
+                }
+              }
+            _ =>
+              return Err(
+                "Malformed hook '\{eak}': expected array or object (fail-closed)",
+              )
           }
         }
-      _ => ()
+      }
+      Some(_) =>
+        return Err(
+          "Malformed hook '\{eak}': expected array or object (fail-closed)",
+        )
     }
   }
   for k in [
     "tool_input", "toolInput", "tool_arguments", "arguments", "args", "input",
-    "parameters", "body",
+    "parameters", "params", "payload", "body",
   ] {
     match m.get(k) {
       None | Some(Null) => ()
@@ -597,11 +745,11 @@ fn collect_fields_recursive(
                 Ok(_) => ()
                 Err(e) => return Err(e)
               }
-            Some(Array(_)) =>
+            Some(_) =>
               return Err(
-                "Malformed hook '\{k}': JSON-stringified array is not a valid container object (fail-closed)",
+                "Malformed hook '\{k}': JSON-stringified non-object container (fail-closed)",
               )
-            _ => push_unique_str(out_raw_strs, s)
+            None => push_unique_str(out_raw_strs, s)
           }
         }
       }
@@ -615,16 +763,48 @@ fn collect_fields_recursive(
 }
 
 ///|
+fn collect_intent_strings(
+  m : Map[String, Json],
+  out : Array[String],
+) -> Unit {
+  match m.get("intent") {
+    Some(String(s)) =>
+      if !s.trim().to_owned().is_empty() {
+        push_unique_str(out, s)
+      }
+    Some(Array(arr)) =>
+      for it in arr {
+        match it {
+          String(s) if !s.trim().to_owned().is_empty() =>
+            push_unique_str(out, s)
+          _ => ()
+        }
+      }
+    _ => ()
+  }
+  for k in ["user_prompt", "prompt"] {
+    match j_get_str(m, k) {
+      Some(s) if !s.trim().to_owned().is_empty() => push_unique_str(out, s)
+      _ => ()
+    }
+  }
+}
+
+///|
 /// Unwrap host-native PreToolUse hook JSON (`claude`, `cursor`, or `antigravity`)
 /// into `(workspace_dir, scan_workspace_request_json)`.
 ///
-/// Security invariants (fail-closed, zero field dropping):
-/// - Recursively unions ALL input container aliases (`tool_input`, `arguments`, `body`, etc.,
-///   up to depth 4), `edits`/`operations`/`changes` object arrays, AND top-level command/path
-///   fields matching 100% of `extract_json_body_targets` keys so no colliding or nested key
-///   can drop, shadow, or smuggle unchecked actions.
-/// - Rejects non-object/non-string container aliases, JSON-stringified array containers,
-///   excessive container nesting, and malformed `beforeShellExecution` payloads.
+/// Security invariants (fail-closed, zero field dropping, zero quote-bridging):
+/// - Strictly validates all `hook_event_name` / `tool_name` aliases (rejects non-strings
+///   or conflicting aliases instead of silently shadowing).
+/// - Recursively unions ALL input container aliases (`tool_input`, `arguments`, `params`,
+///   `payload`, `body`, etc., up to depth 4), `edits`/`operations`/`changes`, AND top-level
+///   command/path fields matching 100% of `extract_json_body_targets` keys.
+/// - Emits multiple commands as an independent `"commands"` array (NEVER `" ; "` joined)
+///   so an unclosed quote in one command cannot swallow a sibling command.
+/// - Rejects non-object/non-string container aliases, JSON-stringified non-object containers,
+///   malformed `edits`/`operations`/`changes`, empty `beforeReadFile` targets, excessive
+///   container nesting, and malformed `beforeShellExecution` payloads.
 /// - Never defaults non-read Cursor hooks (`beforeFileEdit`, omitted event) to `"Read"`.
 fn unwrap_hook_payload(
   _host : HookHost,
@@ -641,20 +821,24 @@ fn unwrap_hook_payload(
     Ok(w) => w
     Err(e) => return Err(e)
   }
-  let hook_event = ascii_lower(
-    first_non_empty_str([
-      j_get_str(m, "hook_event_name"),
-      j_get_str(m, "hookEventName"),
-      j_get_str(m, "event"),
-    ]).unwrap_or(""),
-  )
-
-  let mut tool_name = first_non_empty_str([
-    j_get_str(m, "tool_name"),
-    j_get_str(m, "toolName"),
-    j_get_str(m, "tool"),
-    j_get_str(m, "name"),
-  ]).unwrap_or("")
+  let hook_event = match
+    resolve_strict_alias_str(
+      m,
+      ["hook_event_name", "hookEventName", "event"],
+      "hook_event_name",
+    ) {
+    Ok(ev) => ascii_lower(ev)
+    Err(e) => return Err(e)
+  }
+  let mut tool_name = match
+    resolve_strict_alias_str(
+      m,
+      ["tool_name", "toolName", "tool", "name"],
+      "tool_name",
+    ) {
+    Ok(tn) => tn
+    Err(e) => return Err(e)
+  }
   let mut detail = first_non_empty_str([j_get_str(m, "detail")]).unwrap_or("")
 
   let all_cmds : Array[String] = []
@@ -690,7 +874,7 @@ fn unwrap_hook_payload(
     if tool_name.is_empty() {
       tool_name = "Read"
     }
-    if all_paths.is_empty() && !saw_container.val {
+    if all_paths.is_empty() {
       return Err(
         "Hook event '\{hook_event}' requires a target file_path (fail-closed)",
       )
@@ -728,14 +912,15 @@ fn unwrap_hook_payload(
     )
   }
 
-  // Emit unified `command` + `paths` directly (zero shadowed keys or ignored aliases)
+  // Emit independent `command` / `commands` + `paths` (NEVER concatenate commands with `" ; "`)
   let merged_input : Map[String, Json] = Map([])
-  if !all_cmds.is_empty() {
-    let combined_cmd = all_cmds.join(" ; ")
-    merged_input["command"] = j_str(combined_cmd)
+  if all_cmds.length() == 1 {
+    merged_input["command"] = j_str(all_cmds[0])
     if detail.is_empty() {
-      detail = combined_cmd
+      detail = all_cmds[0]
     }
+  } else if all_cmds.length() > 1 {
+    merged_input["commands"] = j_arr(all_cmds.map(j_str))
   }
   if !all_paths.is_empty() {
     merged_input["paths"] = j_arr(all_paths.map(j_str))
@@ -752,14 +937,12 @@ fn unwrap_hook_payload(
   if !merged_input.is_empty() {
     req_map["tool_input"] = Json::object(merged_input)
   }
-  match m.get("intent") {
-    Some(String(_) as v) | Some(Array(_) as v) => req_map["intent"] = v
-    _ =>
-      match
-        first_non_empty_str([j_get_str(m, "user_prompt"), j_get_str(m, "prompt")]) {
-        Some(p) => req_map["intent"] = j_str(p)
-        None => ()
-      }
+  let intents : Array[String] = []
+  collect_intent_strings(m, intents)
+  if intents.length() == 1 {
+    req_map["intent"] = j_str(intents[0])
+  } else if intents.length() > 1 {
+    req_map["intent"] = j_arr(intents.map(j_str))
   }
 
   Ok((ws, Json::object(req_map)))

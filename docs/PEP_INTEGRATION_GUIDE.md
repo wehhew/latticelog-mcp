@@ -181,7 +181,7 @@ If `changed_paths` is omitted, `audit_diff` runs hardened `git status --porcelai
 
 ---
 
-## 5. Real Measured Benchmarks (`moonbitlang/openseek`, `v0.2.1`)
+## 6. Real Measured Benchmarks (`moonbitlang/openseek`, `v0.2.1`)
 
 Measured directly on Ubuntu 24.04 Linux against a real shallow clone of [`moonbitlang/openseek`](https://github.com/moonbitlang/openseek) (commit `f57abfd`: **409 `moon.pkg`**, **20 `moon.mod`**, **4,955 tracked files**; **0 false-positive `corrupt_manifest`** across all 429 manifests) using the `openseek` benchmark baseline `v0.2.1` release binaries built with `moonc v1.0.0-rc2` (Ubuntu 24.04 native ELF `latticelog_mcp.exe`: `3,668.6 KiB` / `3,756,632 B` raw, `1,293.1 KiB` / `1,324,145 B` gz9; `latticelog_mcp.wasm` unstripped with embedded `325.2 KiB` / `332,975 B` UI HTML: `1,934.2 KiB` / `1,980,594 B` raw, `603.6 KiB` / `618,122 B` gz9). *(Post-PR `#7` `a067213` release sizes: embedded localized `guard.html` is **`341,949 B`** / **`333.9 KiB`** raw, **`93,021 B`** / **`90.8 KiB`** gz9; `moonc v1.0.0-rc3` unstripped `wasm --release` `latticelog_mcp.wasm` is **`1,845,573 B`** / **`1,802.3 KiB`** / **`1,845.6 KB`** raw, **`557,444 B`** / **`544.4 KiB`** gz9 [Windows `zlib-ng`]; compare bare `wehhew/latticelog` engine under `moonc v1.0.0-rc3 --release --strip` at **`473.5 KB` raw / `181.8 KB` gz9** `wasm-gc` & **`482.6 KB` raw / `199.4 KB` gz9** linear `wasm`.)*
 
