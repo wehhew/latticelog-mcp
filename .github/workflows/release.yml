@@ -74,8 +74,18 @@ jobs:
               if (pkg.version !== mod) {
                 throw new Error(`npm/mcp/package.json version (${pkg.version}) !== moon.mod (${mod})`);
               }
-              for (const [k, v] of Object.entries(pkg.optionalDependencies || {})) {
-                if (v !== mod) throw new Error(`optionalDependencies[${k}] (${v}) !== moon.mod (${mod})`);
+              const expected = [
+                "@latticelog/mcp-linux-x64",
+                "@latticelog/mcp-linux-arm64",
+                "@latticelog/mcp-darwin-arm64",
+                "@latticelog/mcp-win32-x64",
+              ];
+              const opt = pkg.optionalDependencies || {};
+              if (Object.keys(opt).length !== expected.length) {
+                throw new Error(`optionalDependencies count (${Object.keys(opt).length}) !== expected (${expected.length})`);
+              }
+              for (const k of expected) {
+                if (opt[k] !== mod) throw new Error(`optionalDependencies[${k}] (${opt[k]}) !== moon.mod (${mod})`);
               }
             '
           fi
@@ -88,7 +98,7 @@ jobs:
     needs: validate-version
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - platform: linux-x64
@@ -107,12 +117,6 @@ jobs:
             os: macos-15
             bin_name: latticelog-mcp
             archive_name: latticelog-mcp-darwin-arm64.tar.gz
-            archive_kind: tar
-            strip_mode: darwin
-          - platform: darwin-x64
-            os: macos-15-intel
-            bin_name: latticelog-mcp
-            archive_name: latticelog-mcp-darwin-x64.tar.gz
             archive_kind: tar
             strip_mode: darwin
           - platform: win32-x64
@@ -202,22 +206,37 @@ jobs:
         run: |
           mkdir -p _build/release-archives
           cp LICENSE README.md "_build/release-stage/${{ matrix.platform }}/"
+          ARCHIVE_FILES=("${{ matrix.bin_name }}" LICENSE README.md)
+          if [ -f THIRD_PARTY_NOTICES.md ]; then
+            cp THIRD_PARTY_NOTICES.md "_build/release-stage/${{ matrix.platform }}/"
+            ARCHIVE_FILES+=(THIRD_PARTY_NOTICES.md)
+          fi
           if [ "${{ matrix.strip_mode }}" = "darwin" ]; then
             COPYFILE_DISABLE=1 tar --no-xattrs -C "_build/release-stage/${{ matrix.platform }}" -czf "_build/release-archives/${{ matrix.archive_name }}" \
-              "${{ matrix.bin_name }}" LICENSE README.md
+              "${ARCHIVE_FILES[@]}"
           else
             tar -C "_build/release-stage/${{ matrix.platform }}" -czf "_build/release-archives/${{ matrix.archive_name }}" \
-              "${{ matrix.bin_name }}" LICENSE README.md
+              "${ARCHIVE_FILES[@]}"
           fi
 
       - name: Create release archive (zip)
         if: matrix.archive_kind == 'zip'
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path "_build/release-archives" | Out-Null
           Copy-Item LICENSE, README.md "_build/release-stage/${{ matrix.platform }}/"
+          $archivePaths = @(
+            "_build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}",
+            "_build/release-stage/${{ matrix.platform }}/LICENSE",
+            "_build/release-stage/${{ matrix.platform }}/README.md"
+          )
+          if (Test-Path "THIRD_PARTY_NOTICES.md") {
+            Copy-Item "THIRD_PARTY_NOTICES.md" "_build/release-stage/${{ matrix.platform }}/"
+            $archivePaths += "_build/release-stage/${{ matrix.platform }}/THIRD_PARTY_NOTICES.md"
+          }
           Compress-Archive -Force `
-            -Path "_build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}", "_build/release-stage/${{ matrix.platform }}/LICENSE", "_build/release-stage/${{ matrix.platform }}/README.md" `
+            -Path $archivePaths `
             -DestinationPath "_build/release-archives/${{ matrix.archive_name }}"
 
       - name: Upload platform binary & archive artifacts
@@ -240,7 +259,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Download all 5 platform artifacts
+      - name: Download all 4 platform artifacts
         uses: actions/download-artifact@v4
         with:
           path: _build/downloaded-artifacts
@@ -249,7 +268,7 @@ jobs:
       - name: Generate and verify SHA256SUMS.txt
         run: |
           mkdir -p _build/release-final
-          for plat in linux-x64 linux-arm64 darwin-arm64 darwin-x64 win32-x64; do
+          for plat in linux-x64 linux-arm64 darwin-arm64 win32-x64; do
             find "_build/downloaded-artifacts/release-$plat" -maxdepth 3 \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} _build/release-final/ \;
           done
           (
@@ -257,11 +276,11 @@ jobs:
             ls -la
             sha256sum latticelog-mcp-*.tar.gz latticelog-mcp-*.zip | LC_ALL=C sort -k2 > SHA256SUMS.txt
             cat SHA256SUMS.txt
-            test "$(wc -l < SHA256SUMS.txt)" -eq 5
+            test "$(wc -l < SHA256SUMS.txt)" -eq 4
             sha256sum -c SHA256SUMS.txt
           )
 
-      - name: Stage, pack, and smoke-test all 6 @latticelog/mcp npm packages
+      - name: Stage, pack, and smoke-test all 5 @latticelog/mcp npm packages
         env:
           REL_VER: ${{ needs.validate-version.outputs.version }}
         run: |
@@ -271,9 +290,8 @@ jobs:
           BIN_LINUX_X64=$(find_bin linux-x64 latticelog-mcp)
           BIN_LINUX_ARM64=$(find_bin linux-arm64 latticelog-mcp)
           BIN_DARWIN_ARM64=$(find_bin darwin-arm64 latticelog-mcp)
-          BIN_DARWIN_X64=$(find_bin darwin-x64 latticelog-mcp)
           BIN_WIN32_X64=$(find_bin win32-x64 latticelog-mcp.exe)
-          chmod 755 "$BIN_LINUX_X64" "$BIN_LINUX_ARM64" "$BIN_DARWIN_ARM64" "$BIN_DARWIN_X64"
+          chmod 755 "$BIN_LINUX_X64" "$BIN_LINUX_ARM64" "$BIN_DARWIN_ARM64"
 
           node scripts/package_npm_mcp.mjs \
             --version "$REL_VER" \
@@ -281,7 +299,6 @@ jobs:
             --binary "linux-x64=$BIN_LINUX_X64" \
             --binary "linux-arm64=$BIN_LINUX_ARM64" \
             --binary "darwin-arm64=$BIN_DARWIN_ARM64" \
-            --binary "darwin-x64=$BIN_DARWIN_X64" \
             --binary "win32-x64=$BIN_WIN32_X64" \
             --pack \
             --smoke
@@ -339,7 +356,7 @@ jobs:
             DIST_TAG="next"
           fi
 
-          for pkg_base in mcp-linux-x64 mcp-linux-arm64 mcp-darwin-arm64 mcp-darwin-x64 mcp-win32-x64 mcp; do
+          for pkg_base in mcp-linux-x64 mcp-linux-arm64 mcp-darwin-arm64 mcp-win32-x64 mcp; do
             PKG_NAME="@latticelog/${pkg_base}"
             TGZ_PATH="_build/npm-mcp/tarballs/latticelog-${pkg_base}-${REL_VER}.tgz"
             if [ ! -f "$TGZ_PATH" ]; then

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Builds, stages, packs, and smoke-tests the `@latticelog/mcp` npm meta-package
- * and its 5 platform binary packages (`optionalDependencies`), plus standalone
+ * and its 4 platform binary packages (`optionalDependencies`), plus standalone
  * stripped native binary smoke verification.
  *
  * Pure Node.js standard library (zero external dependencies).
@@ -13,10 +13,10 @@
  *   # Local/CI single-platform npm pack + isolated zero-MoonBit install & stdio smoke:
  *   node scripts/package_npm_mcp.mjs --current-binary _build/native/release/build/latticelog_mcp.exe --pack --smoke
  *
- *   # Release workflow staging & packing all 5 platforms strictly:
+ *   # Release workflow staging & packing all 4 platforms strictly:
  *   node scripts/package_npm_mcp.mjs --version 0.2.2 --require-all-platforms \
  *     --binary linux-x64=... --binary linux-arm64=... --binary darwin-arm64=... \
- *     --binary darwin-x64=... --binary win32-x64=... --pack --smoke
+ *     --binary win32-x64=... --pack --smoke
  */
 
 import { spawn, spawnSync } from "node:child_process";
@@ -60,15 +60,6 @@ const PLATFORMS = {
     binName: "latticelog-mcp",
     nodePlatform: "darwin",
     nodeArch: "arm64",
-  },
-  "darwin-x64": {
-    pkgName: "@latticelog/mcp-darwin-x64",
-    dirName: "mcp-darwin-x64",
-    os: ["darwin"],
-    cpu: ["x64"],
-    binName: "latticelog-mcp",
-    nodePlatform: "darwin",
-    nodeArch: "x64",
   },
   "win32-x64": {
     pkgName: "@latticelog/mcp-win32-x64",
@@ -141,7 +132,7 @@ function parseArgs(argv) {
     } else if (a === "--current-binary") {
       const plat = currentPlatformKey();
       if (!plat) {
-        throw new Error(`Current host ${process.platform}/${process.arch} is not in supported 5-platform matrix`);
+        throw new Error(`Current host ${process.platform}/${process.arch} is not in supported 4-platform matrix`);
       }
       opts.binaries[plat] = path.resolve(requireOptionValue(argv, ++i, "--current-binary"));
     } else if (a === "--require-all-platforms") {
@@ -595,6 +586,8 @@ function stagePackages(version, outDir, binaries, requireAllPlatforms) {
   fs.mkdirSync(pkgRoot, { recursive: true });
 
   const licensePath = path.join(REPO_ROOT, "LICENSE");
+  const noticesPath = path.join(REPO_ROOT, "THIRD_PARTY_NOTICES.md");
+  const hasNotices = fs.existsSync(noticesPath);
   const stagedDirs = [];
 
   // 1. Stage meta-package `@latticelog/mcp`
@@ -604,8 +597,12 @@ function stagePackages(version, outDir, binaries, requireAllPlatforms) {
 
   const metaPkg = JSON.parse(fs.readFileSync(path.join(metaSrcDir, "package.json"), "utf8"));
   metaPkg.version = version;
+  metaPkg.optionalDependencies = {};
   for (const cfg of Object.values(PLATFORMS)) {
     metaPkg.optionalDependencies[cfg.pkgName] = version;
+  }
+  if (hasNotices && Array.isArray(metaPkg.files) && !metaPkg.files.includes("THIRD_PARTY_NOTICES.md")) {
+    metaPkg.files = [...metaPkg.files, "THIRD_PARTY_NOTICES.md"];
   }
   fs.writeFileSync(
     path.join(metaOutDir, "package.json"),
@@ -619,6 +616,9 @@ function stagePackages(version, outDir, binaries, requireAllPlatforms) {
   }
   fs.copyFileSync(path.join(metaSrcDir, "README.md"), path.join(metaOutDir, "README.md"));
   fs.copyFileSync(licensePath, path.join(metaOutDir, "LICENSE"));
+  if (hasNotices) {
+    fs.copyFileSync(noticesPath, path.join(metaOutDir, "THIRD_PARTY_NOTICES.md"));
+  }
   stagedDirs.push({ key: "meta", pkgName: "@latticelog/mcp", dir: metaOutDir });
 
   // 2. Stage platform binary packages
@@ -658,7 +658,9 @@ function stagePackages(version, outDir, binaries, requireAllPlatforms) {
       cpu: cfg.cpu,
       ...(cfg.libc ? { libc: cfg.libc } : {}),
       preferUnplugged: true,
-      files: ["bin/", "README.md", "LICENSE"],
+      files: hasNotices
+        ? ["bin/", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]
+        : ["bin/", "README.md", "LICENSE"],
       repository: {
         type: "git",
         url: "https://github.com/wehhew/latticelog-mcp.git",
@@ -679,6 +681,9 @@ function stagePackages(version, outDir, binaries, requireAllPlatforms) {
       "utf8",
     );
     fs.copyFileSync(licensePath, path.join(platDir, "LICENSE"));
+    if (hasNotices) {
+      fs.copyFileSync(noticesPath, path.join(platDir, "THIRD_PARTY_NOTICES.md"));
+    }
     stagedDirs.push({ key: platKey, pkgName: cfg.pkgName, dir: platDir });
   }
 
@@ -756,13 +761,20 @@ async function runIsolatedNpmSmoke(tarballs, expectedVersion) {
       );
     }
 
-    // Verify installed @latticelog/mcp/package.json declares matching optionalDependencies for all 5 platforms
+    // Verify installed @latticelog/mcp/package.json declares matching optionalDependencies for all 4 platforms
     const installedMetaPkg = JSON.parse(
       fs.readFileSync(path.join(tmpInstallDir, "node_modules", "@latticelog", "mcp", "package.json"), "utf8"),
     );
     if (installedMetaPkg.version !== expectedVersion) {
       throw new Error(
         `Installed @latticelog/mcp version (${installedMetaPkg.version}) !== expected (${expectedVersion})`,
+      );
+    }
+    const installedOptKeys = Object.keys(installedMetaPkg.optionalDependencies || {});
+    const expectedPlatformCount = Object.keys(PLATFORMS).length;
+    if (installedOptKeys.length !== expectedPlatformCount) {
+      throw new Error(
+        `Installed @latticelog/mcp optionalDependencies count (${installedOptKeys.length}) !== expected (${expectedPlatformCount})`,
       );
     }
     for (const cfg of Object.values(PLATFORMS)) {
