@@ -508,7 +508,7 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
   let mut in_dq = false
   let mut at_line_start = true
   let mut at_tok_start = true
-  let mut just_closed_quote = false
+  let mut just_closed_json_key = false
   let mut flow_depth = 0
   // In YAML grammar, quoted scalars can only begin at start-of-line, after block `- ` at line start,
   // after structural `:`, or after flow `[`/`{`/`,` inside flow context — NEVER mid-plain-scalar.
@@ -524,7 +524,7 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
         in_sq = false
         at_tok_start = false
         can_open_quote = false
-        just_closed_quote = true
+        just_closed_json_key = true
       }
       i += 1
       continue
@@ -538,7 +538,7 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
         in_dq = false
         at_tok_start = false
         can_open_quote = false
-        just_closed_quote = true
+        just_closed_json_key = true
       }
       i += 1
       continue
@@ -557,7 +557,7 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
         can_open_quote = false
         at_tok_start = false
         at_line_start = false
-        just_closed_quote = false
+        just_closed_json_key = false
         i += 1
         continue
       }
@@ -566,7 +566,7 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
         can_open_quote = false
         at_tok_start = false
         at_line_start = false
-        just_closed_quote = false
+        just_closed_json_key = false
         i += 1
         continue
       }
@@ -575,7 +575,7 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
         can_open_quote = true
         at_tok_start = true
         at_line_start = false
-        just_closed_quote = false
+        just_closed_json_key = false
         i += 1
         continue
       }
@@ -614,29 +614,36 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
         can_open_quote = true
         at_tok_start = false
         at_line_start = false
-        just_closed_quote = false
+        just_closed_json_key = false
         i += 1
         continue
       }
     }
-    if c == ':' &&
-      (flow_depth > 0 ||
-      just_closed_quote ||
-      i + 1 == n ||
-      chars[i + 1] == ' ' ||
-      chars[i + 1] == '\t') {
-      can_open_quote = true
-      at_tok_start = flow_depth > 0 || just_closed_quote
-      at_line_start = false
-      just_closed_quote = false
-      i += 1
-      continue
+    if c == ':' {
+      let next_is_ws_or_eol = i + 1 == n ||
+        chars[i + 1] == ' ' ||
+        chars[i + 1] == '\t'
+      let next_is_flow_ind = flow_depth > 0 &&
+        i + 1 < n &&
+        (chars[i + 1] == ',' ||
+        chars[i + 1] == '[' ||
+        chars[i + 1] == ']' ||
+        chars[i + 1] == '{' ||
+        chars[i + 1] == '}')
+      if just_closed_json_key || next_is_ws_or_eol || next_is_flow_ind {
+        can_open_quote = true
+        at_tok_start = just_closed_json_key || next_is_flow_ind
+        at_line_start = false
+        just_closed_json_key = false
+        i += 1
+        continue
+      }
     }
     if flow_depth > 0 {
       if c == ',' {
         can_open_quote = true
         at_tok_start = true
-        just_closed_quote = false
+        just_closed_json_key = false
         i += 1
         continue
       }
@@ -644,7 +651,7 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
         flow_depth -= 1
         can_open_quote = false
         at_tok_start = false
-        just_closed_quote = false
+        just_closed_json_key = true
         i += 1
         continue
       }
@@ -652,7 +659,7 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
     at_line_start = false
     at_tok_start = false
     can_open_quote = false
-    just_closed_quote = false
+    just_closed_json_key = false
     i += 1
   }
   in_sq || in_dq

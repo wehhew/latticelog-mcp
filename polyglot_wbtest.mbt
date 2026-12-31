@@ -2024,6 +2024,34 @@ test "Issue #15 Round-4 Red-Team (#1/#2): YAML block-scalar quote desync, flow J
   assert_true(
     parse_pnpm_workspace_yaml_strict("packages: [\"\\u0070ackages/*\"]\n") is Err(_),
   )
+  // #2b: Flow plain-scalar `a:"x` / `a:'x` must NOT desync quotes and swallow anchors/merges,
+  // while valid flow plain scalar `[era:'90s]` and `{[1]:&a 1}` behave accurately!
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  x: [a:\"x, &a [secret/*], *a, y\"]\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  x: {k: a:\"x, b: &a {p: 1}, c: {<<: *a}, d: y\"}\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  x: [a:'x, &a [secret/*], *a, y']\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  x: {[1]:&a 1}\n",
+    ) is Err(_),
+  )
+  assert_eq(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  x: [era:'90s]\n",
+    ),
+    Ok(["packages/*"]),
+  )
 }
 
 ///|
