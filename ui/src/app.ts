@@ -5,9 +5,11 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
 import { SvgProofDagViewer, type ProofDagData } from "./dag";
+import { describeProofNode } from "./proof_fmt";
 
 type Lang = "zh" | "en";
 type ProofViewMode = "svg" | "tree" | "json";
+type WorkbenchTab = "scan" | "diff" | "custom";
 
 const APP_VERSION = "0.2.2";
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -128,9 +130,30 @@ interface Messages {
   chatAssuranceLine: (level: string, toctou: boolean) => string;
   ctxPrefix: (session: string, dec: string, level: string) => string;
   cardWorkbench: string;
+  tabScan: string;
+  tabDiff: string;
+  tabCustom: string;
+  labelWsDir: string;
+  wsDirPlaceholder: string;
+  labelScanTool: string;
+  labelScanTarget: string;
+  scanTargetPlaceholder: string;
+  labelScanIntent: string;
+  scanIntentPlaceholder: string;
+  labelDenyOnly: string;
+  runScanBtn: string;
+  labelDiffPaths: string;
+  diffPathsPlaceholder: string;
+  labelIncludeIgnored: string;
+  labelSkipCache: string;
+  runDiffBtn: string;
   labelSession: string;
   sessionPlaceholder: string;
   loadPolicyBtn: string;
+  labelCustomFacts: string;
+  customFactsPlaceholder: string;
+  runCustomAllBtn: string;
+  runCustomCheckBtn: string;
   badgeAllow: string;
   badgeDeny: string;
   badgeEscalate: string;
@@ -174,6 +197,14 @@ interface Messages {
   stLoadingWs: string;
   stWsReady: string;
   stInvalidJson: (err: string) => string;
+  stNeedWsDir: string;
+  stNeedScanTarget: string;
+  stRunningScan: (dir: string) => string;
+  stScanDone: (dec: string) => string;
+  stRunningDiff: (dir: string) => string;
+  stDiffDone: (dec: string, n: number) => string;
+  stRunningCustom: (sess: string) => string;
+  stCustomDone: (sess: string, dec: string) => string;
   stRunningWhatIf: (sess: string) => string;
   stWhatIfDone: (before: string, after: string, us: string) => string;
   stExplaining: (label: string) => string;
@@ -247,10 +278,31 @@ const I18N: Record<Lang, Messages> = {
       `- 保证层级：\`${lvl}\`（\`toctou_protected=${String(toctou)}\`）`,
     ctxPrefix: (s, dec, lvl) =>
       `LatticeLog Guard（会话 ${s}）裁决=${dec} 保证层级=${lvl}`,
-    cardWorkbench: "自定义规则工作台 (.dl)",
+    cardWorkbench: "交互式策略运行台",
+    tabScan: "工作区扫描",
+    tabDiff: "差异审计",
+    tabCustom: "自定义 .dl",
+    labelWsDir: "工作区目录 (workspace_dir)",
+    wsDirPlaceholder: "/path/to/repo",
+    labelScanTool: "操作类型",
+    labelScanTarget: "目标路径或 Shell 命令",
+    scanTargetPlaceholder: "例如 src/lib.mbt 或 rm -rf moon.mod",
+    labelScanIntent: "用户意图 / 提示词（可选）",
+    scanIntentPlaceholder: "例如 仅修改 src/lib.mbt",
+    labelDenyOnly: "仅拦截高危 (deny_only)",
+    runScanBtn: "运行 scan_workspace",
+    labelDiffPaths: "指定变更路径（可选，留空走 git diff）",
+    diffPathsPlaceholder: "每行一个相对路径，如\ncore/lib.mbt\n.env",
+    labelIncludeIgnored: "审计忽略文件 (.env 等)",
+    labelSkipCache: "跳过构建缓存目录",
+    runDiffBtn: "运行 audit_diff",
     labelSession: "会话：",
     sessionPlaceholder: "会话名称",
-    loadPolicyBtn: "加载规则",
+    loadPolicyBtn: "仅加载规则",
+    labelCustomFacts: "事实数据 rows (JSON)",
+    customFactsPlaceholder: '{"Dep": [["app", "mid"], ["mid", "evil"]], "BlockedPkg": [["evil"]]}',
+    runCustomAllBtn: "编译 + 摄入 + 求值",
+    runCustomCheckBtn: "摄入 + 求值",
     badgeAllow: "ALLOW · 放行",
     badgeDeny: "DENY · 拦截",
     badgeEscalate: "ESCALATE · 复核",
@@ -296,7 +348,15 @@ const I18N: Record<Lang, Messages> = {
     stRbacReady: "RBAC 演示就绪：继承权限已被 ExplicitDeny 拦截。",
     stLoadingWs: "正在加载仓库守卫演示...",
     stWsReady: "仓库守卫就绪：已检出传递发布包影响半径。",
-    stInvalidJson: (err) => `What-If 输入 JSON 格式无效：${err}`,
+    stInvalidJson: (err) => `输入 JSON 格式无效：${err}`,
+    stNeedWsDir: "请填写有效的工作区目录路径 (workspace_dir)。",
+    stNeedScanTarget: "请填写目标文件路径或 Shell 命令。",
+    stRunningScan: (dir) => `正在对工作区 '${dir}' 执行 scan_workspace...`,
+    stScanDone: (dec) => `scan_workspace 完成：裁决=${dec.toUpperCase()}。`,
+    stRunningDiff: (dir) => `正在对工作区 '${dir}' 执行 audit_diff...`,
+    stDiffDone: (dec, n) => `audit_diff 完成：裁决=${dec.toUpperCase()}（变更 ${n} 项）。`,
+    stRunningCustom: (s) => `正在对自定义会话 '${s}' 执行摄入与求值...`,
+    stCustomDone: (s, dec) => `自定义会话 '${s}' 求值完成：裁决=${dec.toUpperCase()}。`,
     stRunningWhatIf: (s) => `正在对会话 '${s}' 执行 fork 隔离反事实模拟...`,
     stWhatIfDone: (b, a, us) =>
       `What-If 推演完成：${b.toUpperCase()} -> ${a.toUpperCase()}（父会话零污染，耗时 ${us} us）`,
@@ -342,7 +402,7 @@ const I18N: Record<Lang, Messages> = {
     proofSummaryTag: "summary",
     proofPruned: "(pruned)",
     proofRefTag: " (ref)",
-    proofAbsentReason: "absent",
+    proofAbsentReason: "not present in stratum",
     cardWhatIf: "Counterfactual What-If Simulator",
     simVex: "Sim VEX Exempt",
     simVexGpl: "Sim VEX + Replace GPL",
@@ -368,10 +428,31 @@ const I18N: Record<Lang, Messages> = {
       `- Assurance: \`${lvl}\` (\`toctou_protected=${String(toctou)}\`)`,
     ctxPrefix: (s, dec, lvl) =>
       `LatticeLog Guard (${s}) decision=${dec} assurance=${lvl}`,
-    cardWorkbench: "Custom .dl Rule Workbench",
+    cardWorkbench: "Interactive Policy Runner",
+    tabScan: "Workspace Scan",
+    tabDiff: "Audit Diff",
+    tabCustom: "Custom .dl",
+    labelWsDir: "Workspace dir (workspace_dir)",
+    wsDirPlaceholder: "/path/to/repo",
+    labelScanTool: "Tool / Action",
+    labelScanTarget: "Target path or shell command",
+    scanTargetPlaceholder: "e.g. src/lib.mbt or rm -rf moon.mod",
+    labelScanIntent: "User intent / prompt (optional)",
+    scanIntentPlaceholder: "e.g. only edit src/lib.mbt",
+    labelDenyOnly: "deny_only",
+    runScanBtn: "Run scan_workspace",
+    labelDiffPaths: "Explicit changed_paths (optional; empty = auto git diff)",
+    diffPathsPlaceholder: "One relative path per line, e.g.\ncore/lib.mbt\n.env",
+    labelIncludeIgnored: "include_ignored (.env etc.)",
+    labelSkipCache: "skip_ignored_cache_dirs",
+    runDiffBtn: "Run audit_diff",
     labelSession: "Session:",
     sessionPlaceholder: "session name",
     loadPolicyBtn: "Load Policy",
+    labelCustomFacts: "Facts rows (JSON)",
+    customFactsPlaceholder: '{"Dep": [["app", "mid"], ["mid", "evil"]], "BlockedPkg": [["evil"]]}',
+    runCustomAllBtn: "Load + Ingest + Check",
+    runCustomCheckBtn: "Ingest & Check",
     badgeAllow: "ALLOW",
     badgeDeny: "DENY",
     badgeEscalate: "ESCALATE",
@@ -418,7 +499,15 @@ const I18N: Record<Lang, Messages> = {
       "RBAC Demo ready: inherited eng grant blocked by ExplicitDeny.",
     stLoadingWs: "Loading Workspace Guard demo...",
     stWsReady: "Workspace Guard ready: transitive release blast radius detected.",
-    stInvalidJson: (err) => `Invalid JSON in What-If input: ${err}`,
+    stInvalidJson: (err) => `Invalid JSON input: ${err}`,
+    stNeedWsDir: "Please enter a valid workspace_dir path.",
+    stNeedScanTarget: "Please enter a target file path or shell command.",
+    stRunningScan: (dir) => `Running scan_workspace on '${dir}'...`,
+    stScanDone: (dec) => `scan_workspace complete: decision=${dec.toUpperCase()}.`,
+    stRunningDiff: (dir) => `Running audit_diff on '${dir}'...`,
+    stDiffDone: (dec, n) => `audit_diff complete: decision=${dec.toUpperCase()} (${n} changed).`,
+    stRunningCustom: (s) => `Ingesting & checking custom session '${s}'...`,
+    stCustomDone: (s, dec) => `Custom session '${s}' evaluated: decision=${dec.toUpperCase()}.`,
     stRunningWhatIf: (s) => `Running fork-isolated simulate_what_if on '${s}'...`,
     stWhatIfDone: (b, a, us) =>
       `What-If: ${b} -> ${a} (parent isolated, ${us} us)`,
@@ -652,10 +741,23 @@ rel Decision(v: Str).
 Decision("deny") :- DenyReason(_, _).
 Decision("allow") :- not DenyReason(_, _).`;
 
+const DEFAULT_CUSTOM_FACTS = JSON.stringify(
+  {
+    Dep: [
+      ["app", "mid"],
+      ["mid", "evil"],
+    ],
+    BlockedPkg: [["evil"]],
+  },
+  null,
+  2
+);
+
 const state = {
   lang: detectNavigatorLang() as Lang,
   manualLang: false,
   proofView: "svg" as ProofViewMode,
+  workbenchTab: "scan" as WorkbenchTab,
   connected: false,
   busy: false,
   activeSession: "default",
@@ -878,41 +980,7 @@ function nodeKindBadge(kind: string): [string, string] {
 }
 
 function describeNode(n: Record<string, unknown>): string {
-  const kind = String(n.type || "");
-  if (kind === "EdbFact") {
-    const key = Array.isArray(n.key)
-      ? n.key.map((x) => JSON.stringify(x)).join(", ")
-      : "";
-    return `${String(n.rel || "?")}(${key})`;
-  }
-  if (kind === "RuleDerivation") {
-    const h = (n.head || {}) as Record<string, unknown>;
-    const key = Array.isArray(h.key)
-      ? h.key.map((x) => JSON.stringify(x)).join(", ")
-      : "";
-    const val = h.value !== undefined ? `; ${JSON.stringify(h.value)}` : "";
-    const rn =
-      typeof n.rule_name === "string"
-        ? ` <= ${n.rule_name.replace(/\s+/g, " ")}`
-        : "";
-    return `${String(h.rel || "?")}(${key}${val})${rn}`;
-  }
-  if (kind === "NegatedAbsence") {
-    const kp = Array.isArray(n.key_pattern)
-      ? n.key_pattern.map((x) => JSON.stringify(x)).join(", ")
-      : "";
-    const rawReason = String(n.reason || "absent");
-    const reason =
-      rawReason === "absent" ? t().proofAbsentReason : rawReason;
-    return `not ${String(n.rel || "?")}(${kp}) [${reason}]`;
-  }
-  if (kind === "LatticeJoin") {
-    const key = Array.isArray(n.key)
-      ? n.key.map((x) => JSON.stringify(x)).join(", ")
-      : "";
-    return `${String(n.rel || "?")}(${key}) = ${JSON.stringify(n.value)}`;
-  }
-  return `${String(n.rel || kind)}`;
+  return describeProofNode(n, state.lang);
 }
 
 function childIdsOf(n: Record<string, unknown>): number[] {
@@ -1424,6 +1492,150 @@ async function loadCustomPolicy(): Promise<void> {
   }
 }
 
+function setWorkbenchTab(tab: WorkbenchTab): void {
+  state.workbenchTab = tab;
+  render();
+}
+
+async function runWorkspaceScan(): Promise<void> {
+  const dirEl = document.getElementById("ws-scan-dir") as HTMLInputElement | null;
+  const toolEl = document.getElementById("ws-scan-tool") as HTMLSelectElement | null;
+  const targetEl = document.getElementById("ws-scan-target") as HTMLInputElement | null;
+  const intentEl = document.getElementById("ws-scan-intent") as HTMLInputElement | null;
+  const denyOnlyEl = document.getElementById("ws-scan-deny-only") as HTMLInputElement | null;
+
+  const workspaceDir = (dirEl?.value || "").trim();
+  if (!workspaceDir) {
+    setStatus((m) => m.stNeedWsDir, true);
+    return;
+  }
+  const target = (targetEl?.value || "").trim();
+  if (!target) {
+    setStatus((m) => m.stNeedScanTarget, true);
+    return;
+  }
+  const toolName = toolEl?.value || "Read";
+  const intent = (intentEl?.value || "").trim();
+  const denyOnly = denyOnlyEl ? denyOnlyEl.checked : true;
+  const reqObj: Record<string, unknown> = {
+    tool_name: toolName,
+    detail: target,
+    tool_input:
+      toolName === "Bash" ? { command: target } : { file_path: target },
+  };
+  if (intent) reqObj.intent = intent;
+
+  state.whatIf = null;
+  setStatus((m) => m.stRunningScan(workspaceDir));
+  const session = "ws-scan";
+  const sc = await callServer("scan_workspace", {
+    session,
+    workspace_dir: workspaceDir,
+    request: reqObj,
+    deny_only: denyOnly,
+    auto_load_preset: true,
+    auto_check: true,
+  });
+  if (sc) {
+    state.activeSession = session;
+    await refreshState(session);
+    const dec = String(sc.decision || state.verdict?.decision || "unknown");
+    setStatus((m) => m.stScanDone(dec));
+  }
+}
+
+async function runAuditDiff(): Promise<void> {
+  const dirEl = document.getElementById("diff-ws-dir") as HTMLInputElement | null;
+  const pathsEl = document.getElementById("diff-paths") as HTMLTextAreaElement | null;
+  const ignEl = document.getElementById("diff-include-ignored") as HTMLInputElement | null;
+  const cacheEl = document.getElementById("diff-skip-cache") as HTMLInputElement | null;
+  const denyOnlyEl = document.getElementById("diff-deny-only") as HTMLInputElement | null;
+
+  const workspaceDir = (dirEl?.value || "").trim();
+  if (!workspaceDir) {
+    setStatus((m) => m.stNeedWsDir, true);
+    return;
+  }
+  const rawPaths = (pathsEl?.value || "")
+    .split(/[\r\n,]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  const args: Record<string, unknown> = {
+    session: "ws-diff",
+    workspace_dir: workspaceDir,
+    include_ignored: ignEl ? ignEl.checked : true,
+    skip_ignored_cache_dirs: cacheEl ? cacheEl.checked : true,
+    deny_only: denyOnlyEl ? denyOnlyEl.checked : true,
+  };
+  if (rawPaths.length > 0) {
+    args.changed_paths = rawPaths;
+  }
+
+  state.whatIf = null;
+  setStatus((m) => m.stRunningDiff(workspaceDir));
+  const sc = await callServer("audit_diff", args);
+  if (sc) {
+    state.activeSession = "ws-diff";
+    await refreshState("ws-diff");
+    const dec = String(sc.decision || state.verdict?.decision || "unknown");
+    const cnt = Number(sc.changed_count ?? rawPaths.length);
+    setStatus((m) => m.stDiffDone(dec, cnt));
+  }
+}
+
+async function runCustomPolicyFlow(compileFirst: boolean): Promise<void> {
+  const progEl = document.getElementById("dl-editor") as HTMLTextAreaElement | null;
+  const factsEl = document.getElementById("dl-facts") as HTMLTextAreaElement | null;
+  const sessEl = document.getElementById("dl-session") as HTMLInputElement | null;
+  const session =
+    sessEl && sessEl.value.trim() ? sessEl.value.trim() : "custom";
+  const program = progEl ? progEl.value : "";
+  const rawFacts = (factsEl?.value || "").trim();
+
+  let parsedRows: Record<string, unknown> | null = null;
+  if (rawFacts) {
+    try {
+      const val = JSON.parse(rawFacts);
+      if (!val || typeof val !== "object" || Array.isArray(val)) {
+        throw new Error("Expected JSON object mapping RelName -> rows");
+      }
+      parsedRows = val as Record<string, unknown>;
+    } catch (err) {
+      setStatus((m) => m.stInvalidJson(String(err)), true);
+      return;
+    }
+  }
+
+  state.whatIf = null;
+  if (compileFirst) {
+    setStatus((m) => m.stCompiling(session));
+    const loaded = await callServer("load_policy", { session, program });
+    if (!loaded) return;
+  }
+
+  setStatus((m) => m.stRunningCustom(session));
+  if (parsedRows) {
+    const ing = await callServer("ingest_json", {
+      session,
+      clear_first: true,
+      rows: parsedRows,
+    });
+    if (!ing) return;
+  }
+
+  const checked = await callServer("check_action", {
+    session,
+    commit: true,
+    include_proof_summary: true,
+  });
+  if (checked) {
+    state.activeSession = session;
+    await refreshState(session);
+    const dec = String(checked.decision || state.verdict?.decision || "evaluated");
+    setStatus((m) => m.stCustomDone(session, dec));
+  }
+}
+
 async function sendVerdictToChat(): Promise<void> {
   const v = state.verdict;
   if (!v || !state.canSendMessage) return;
@@ -1524,13 +1736,77 @@ function render(): void {
   setTextById("label-wif-retract", m.labelRetractKeys);
   setTextById("btn-run-wif", m.runWhatIfBtn);
   setTextById("title-workbench", m.cardWorkbench);
+  setTextById("btn-wb-scan", m.tabScan);
+  setTextById("btn-wb-diff", m.tabDiff);
+  setTextById("btn-wb-custom", m.tabCustom);
+  setTextById("label-ws-scan-dir", m.labelWsDir);
+  setTextById("label-ws-scan-tool", m.labelScanTool);
+  setTextById("label-ws-scan-target", m.labelScanTarget);
+  setTextById("label-ws-scan-intent", m.labelScanIntent);
+  setTextById("label-ws-scan-deny-only", m.labelDenyOnly);
+  setTextById("btn-run-scan", m.runScanBtn);
+  setTextById("label-diff-ws-dir", m.labelWsDir);
+  setTextById("label-diff-paths", m.labelDiffPaths);
+  setTextById("label-diff-include-ignored", m.labelIncludeIgnored);
+  setTextById("label-diff-skip-cache", m.labelSkipCache);
+  setTextById("label-diff-deny-only", m.labelDenyOnly);
+  setTextById("btn-run-diff", m.runDiffBtn);
   setTextById("label-dl-session", m.labelSession);
   setTextById("btn-load-policy", m.loadPolicyBtn);
+  setTextById("label-dl-facts", m.labelCustomFacts);
+  setTextById("btn-run-custom-all", m.runCustomAllBtn);
+  setTextById("btn-run-custom-check", m.runCustomCheckBtn);
+
+  document
+    .getElementById("btn-wb-scan")
+    ?.classList.toggle("active", state.workbenchTab === "scan");
+  document
+    .getElementById("btn-wb-diff")
+    ?.classList.toggle("active", state.workbenchTab === "diff");
+  document
+    .getElementById("btn-wb-custom")
+    ?.classList.toggle("active", state.workbenchTab === "custom");
+  document
+    .getElementById("wb-panel-scan")
+    ?.classList.toggle("hidden", state.workbenchTab !== "scan");
+  document
+    .getElementById("wb-panel-diff")
+    ?.classList.toggle("hidden", state.workbenchTab !== "diff");
+  document
+    .getElementById("wb-panel-custom")
+    ?.classList.toggle("hidden", state.workbenchTab !== "custom");
+
+  const wsScanDirEl = document.getElementById("ws-scan-dir") as HTMLInputElement | null;
+  if (wsScanDirEl) {
+    wsScanDirEl.placeholder = m.wsDirPlaceholder;
+    if (!wsScanDirEl.value && state.verdict?.workspace_dir) {
+      wsScanDirEl.value = state.verdict.workspace_dir;
+    }
+  }
+  const wsScanTargetEl = document.getElementById("ws-scan-target") as HTMLInputElement | null;
+  if (wsScanTargetEl) wsScanTargetEl.placeholder = m.scanTargetPlaceholder;
+  const wsScanIntentEl = document.getElementById("ws-scan-intent") as HTMLInputElement | null;
+  if (wsScanIntentEl) wsScanIntentEl.placeholder = m.scanIntentPlaceholder;
+
+  const diffWsDirEl = document.getElementById("diff-ws-dir") as HTMLInputElement | null;
+  if (diffWsDirEl) {
+    diffWsDirEl.placeholder = m.wsDirPlaceholder;
+    if (!diffWsDirEl.value && state.verdict?.workspace_dir) {
+      diffWsDirEl.value = state.verdict.workspace_dir;
+    }
+  }
+  const diffPathsEl = document.getElementById("diff-paths") as HTMLTextAreaElement | null;
+  if (diffPathsEl) diffPathsEl.placeholder = m.diffPathsPlaceholder;
 
   const dlSessionInput = document.getElementById(
     "dl-session"
   ) as HTMLInputElement | null;
   if (dlSessionInput) dlSessionInput.placeholder = m.sessionPlaceholder;
+
+  const dlFactsInput = document.getElementById(
+    "dl-facts"
+  ) as HTMLTextAreaElement | null;
+  if (dlFactsInput) dlFactsInput.placeholder = m.customFactsPlaceholder;
 
   const wifAddInput = document.getElementById(
     "wif-add"
@@ -2317,12 +2593,154 @@ function mountShell(): void {
     el("div", { id: "wif-output", class: "diff-box hidden" }),
   ]);
 
+  // 3-tab Interactive Runner Workbench (Workspace Scan | Audit Diff | Custom .dl)
+  const btnWbScan = el("button", {
+    id: "btn-wb-scan",
+    type: "button",
+    class: "seg-btn active",
+    "data-testid": "tab-wb-scan",
+  });
+  btnWbScan.addEventListener("click", () => setWorkbenchTab("scan"));
+
+  const btnWbDiff = el("button", {
+    id: "btn-wb-diff",
+    type: "button",
+    class: "seg-btn",
+    "data-testid": "tab-wb-diff",
+  });
+  btnWbDiff.addEventListener("click", () => setWorkbenchTab("diff"));
+
+  const btnWbCustom = el("button", {
+    id: "btn-wb-custom",
+    type: "button",
+    class: "seg-btn",
+    "data-testid": "tab-wb-custom",
+  });
+  btnWbCustom.addEventListener("click", () => setWorkbenchTab("custom"));
+
+  // Tab 1: Workspace Scan (`scan_workspace`)
+  const wsScanToolSel = el("select", { id: "ws-scan-tool", class: "runner-input" }, [
+    el("option", { value: "Read" }, ["Read"]),
+    el("option", { value: "Edit" }, ["Edit"]),
+    el("option", { value: "Write" }, ["Write"]),
+    el("option", { value: "Bash" }, ["Bash"]),
+    el("option", { value: "Delete" }, ["Delete"]),
+  ]);
+  const wsScanDenyOnly = el("input", {
+    id: "ws-scan-deny-only",
+    type: "checkbox",
+  }) as HTMLInputElement;
+  wsScanDenyOnly.checked = true;
+  const runScanBtn = el("button", {
+    id: "btn-run-scan",
+    type: "button",
+    class: "primary",
+    "data-rpc": "1",
+  });
+  runScanBtn.addEventListener("click", () => void runWorkspaceScan());
+
+  const wbPanelScan = el("div", { id: "wb-panel-scan", class: "runner-panel" }, [
+    el("div", { class: "runner-field" }, [
+      el("label", { id: "label-ws-scan-dir", class: "form-label", for: "ws-scan-dir" }),
+      el("input", { id: "ws-scan-dir", type: "text", class: "runner-input" }),
+    ]),
+    el("div", { class: "runner-field" }, [
+      el("label", { id: "label-ws-scan-tool", class: "form-label", for: "ws-scan-tool" }),
+      wsScanToolSel,
+    ]),
+    el("div", { class: "runner-field" }, [
+      el("label", { id: "label-ws-scan-target", class: "form-label", for: "ws-scan-target" }),
+      el("input", { id: "ws-scan-target", type: "text", class: "runner-input" }),
+    ]),
+    el("div", { class: "runner-field" }, [
+      el("label", { id: "label-ws-scan-intent", class: "form-label", for: "ws-scan-intent" }),
+      el("input", { id: "ws-scan-intent", type: "text", class: "runner-input" }),
+    ]),
+    el("div", { class: "controls" }, [
+      el("label", { class: "check-label" }, [
+        wsScanDenyOnly,
+        el("span", { id: "label-ws-scan-deny-only" }),
+      ]),
+      runScanBtn,
+    ]),
+  ]);
+
+  // Tab 2: Audit Diff (`audit_diff`)
+  const diffIncIgn = el("input", {
+    id: "diff-include-ignored",
+    type: "checkbox",
+  }) as HTMLInputElement;
+  diffIncIgn.checked = true;
+  const diffSkipCache = el("input", {
+    id: "diff-skip-cache",
+    type: "checkbox",
+  }) as HTMLInputElement;
+  diffSkipCache.checked = true;
+  const diffDenyOnly = el("input", {
+    id: "diff-deny-only",
+    type: "checkbox",
+  }) as HTMLInputElement;
+  diffDenyOnly.checked = true;
+  const runDiffBtn = el("button", {
+    id: "btn-run-diff",
+    type: "button",
+    class: "primary",
+    "data-rpc": "1",
+  });
+  runDiffBtn.addEventListener("click", () => void runAuditDiff());
+
+  const wbPanelDiff = el(
+    "div",
+    { id: "wb-panel-diff", class: "runner-panel hidden" },
+    [
+      el("div", { class: "runner-field" }, [
+        el("label", { id: "label-diff-ws-dir", class: "form-label", for: "diff-ws-dir" }),
+        el("input", { id: "diff-ws-dir", type: "text", class: "runner-input" }),
+      ]),
+      el("div", { class: "runner-field" }, [
+        el("label", { id: "label-diff-paths", class: "form-label", for: "diff-paths" }),
+        el("textarea", { id: "diff-paths", class: "code", style: "min-height:66px" }),
+      ]),
+      el("div", { class: "controls" }, [
+        el("label", { class: "check-label" }, [
+          diffIncIgn,
+          el("span", { id: "label-diff-include-ignored" }),
+        ]),
+        el("label", { class: "check-label" }, [
+          diffSkipCache,
+          el("span", { id: "label-diff-skip-cache" }),
+        ]),
+        el("label", { class: "check-label" }, [
+          diffDenyOnly,
+          el("span", { id: "label-diff-deny-only" }),
+        ]),
+      ]),
+      el("div", { class: "controls" }, [runDiffBtn]),
+    ]
+  );
+
+  // Tab 3: Custom .dl Runner (`load_policy` + `ingest_json` + `check_action`)
   const loadCustomBtn = el("button", {
     id: "btn-load-policy",
     type: "button",
     "data-rpc": "1",
   });
   loadCustomBtn.addEventListener("click", () => void loadCustomPolicy());
+
+  const runCustomAllBtn = el("button", {
+    id: "btn-run-custom-all",
+    type: "button",
+    class: "primary",
+    "data-rpc": "1",
+  });
+  runCustomAllBtn.addEventListener("click", () => void runCustomPolicyFlow(true));
+
+  const runCustomCheckBtn = el("button", {
+    id: "btn-run-custom-check",
+    type: "button",
+    "data-rpc": "1",
+  });
+  runCustomCheckBtn.addEventListener("click", () => void runCustomPolicyFlow(false));
 
   const dlSessionInput = el("input", {
     id: "dl-session",
@@ -2333,9 +2751,34 @@ function mountShell(): void {
   const dlEditor = el("textarea", {
     id: "dl-editor",
     class: "code",
-    style: "min-height:175px",
+    style: "min-height:145px",
   });
   dlEditor.value = DEFAULT_CUSTOM_DL;
+
+  const dlFacts = el("textarea", {
+    id: "dl-facts",
+    class: "code",
+    style: "min-height:76px",
+  });
+  dlFacts.value = DEFAULT_CUSTOM_FACTS;
+
+  const wbPanelCustom = el(
+    "div",
+    { id: "wb-panel-custom", class: "runner-panel hidden" },
+    [
+      el("div", { class: "controls" }, [
+        el("span", { id: "label-dl-session", class: "muted" }),
+        dlSessionInput,
+        loadCustomBtn,
+      ]),
+      dlEditor,
+      el("div", { class: "runner-field" }, [
+        el("label", { id: "label-dl-facts", class: "form-label", for: "dl-facts" }),
+        dlFacts,
+      ]),
+      el("div", { class: "controls" }, [runCustomAllBtn, runCustomCheckBtn]),
+    ]
+  );
 
   const workbenchDetails = el(
     "details",
@@ -2346,12 +2789,14 @@ function mountShell(): void {
         "div",
         { style: "display:flex;flex-direction:column;gap:8px;margin-top:8px" },
         [
-          el("div", { class: "controls" }, [
-            el("span", { id: "label-dl-session", class: "muted" }),
-            dlSessionInput,
-            loadCustomBtn,
+          el("div", { class: "seg-group", "data-testid": "workbench-tabs" }, [
+            btnWbScan,
+            btnWbDiff,
+            btnWbCustom,
           ]),
-          dlEditor,
+          wbPanelScan,
+          wbPanelDiff,
+          wbPanelCustom,
         ]
       ),
     ]
