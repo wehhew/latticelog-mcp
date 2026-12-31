@@ -68,13 +68,16 @@ jobs:
               "@latticelog/mcp-linux-x64",
               "@latticelog/mcp-linux-arm64",
               "@latticelog/mcp-darwin-arm64",
-              "@latticelog/mcp-darwin-x64",
               "@latticelog/mcp-win32-x64",
             ];
+            if (Object.keys(opt).length !== expected.length) {
+              throw new Error(`optionalDependencies count (${Object.keys(opt).length}) !== expected (${expected.length})`);
+            }
             for (const name of expected) {
               if (opt[name] !== mod) throw new Error(`optionalDependencies[${name}]=${opt[name]} !== ${mod}`);
             }
           '
+          python3 -m unittest tests/test_release_matrix.py -v
           cp _build/native/release/build/latticelog_mcp.exe _build/latticelog-mcp-stripped
           strip _build/latticelog-mcp-stripped
           node scripts/package_npm_mcp.mjs --smoke-binary _build/latticelog-mcp-stripped

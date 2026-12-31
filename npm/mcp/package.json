@@ -38,7 +38,6 @@
     "@latticelog/mcp-linux-x64": "0.2.2",
     "@latticelog/mcp-linux-arm64": "0.2.2",
     "@latticelog/mcp-darwin-arm64": "0.2.2",
-    "@latticelog/mcp-darwin-x64": "0.2.2",
     "@latticelog/mcp-win32-x64": "0.2.2"
   }
 }

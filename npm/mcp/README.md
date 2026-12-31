@@ -17,7 +17,7 @@ Zero-MoonBit-install native launcher for [`wehhew/latticelog-mcp`](https://githu
 
 ## How It Works
 
-- Installs the matching prebuilt native executable via npm `optionalDependencies` (`@latticelog/mcp-linux-x64`, `@latticelog/mcp-linux-arm64`, `@latticelog/mcp-darwin-arm64`, `@latticelog/mcp-darwin-x64`, `@latticelog/mcp-win32-x64`).
+- Installs the matching prebuilt native executable via npm `optionalDependencies` (`@latticelog/mcp-linux-x64`, `@latticelog/mcp-linux-arm64`, `@latticelog/mcp-darwin-arm64`, `@latticelog/mcp-win32-x64`).
 - **Zero postinstall network downloads** and **zero runtime npm dependencies** (offline and corporate-proxy friendly).
 - Passes `stdin`, `stdout`, `stderr`, CLI flags, signals, and exit codes directly through to the native binary so MCP NDJSON `stdout` stays 100% pure.
 

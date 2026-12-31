@@ -28,7 +28,7 @@ Three installation options are supported — **no MoonBit toolchain required** w
 
 | Method | Prerequisite | Notes |
 | --- | --- | --- |
-| **`npx -y @latticelog/mcp`** *(zero MoonBit install)* | Node.js >= 18 | Resolves the prebuilt native binary from platform `optionalDependencies` (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`) with zero postinstall network downloads. |
+| **`npx -y @latticelog/mcp`** *(zero MoonBit install)* | Node.js >= 18 | Resolves the prebuilt native binary from platform `optionalDependencies` (`linux-x64`, `linux-arm64`, `darwin-arm64`, `win32-x64`) with zero postinstall network downloads. |
 | **Prebuilt GitHub Release binary** | None | Download `latticelog-mcp-<platform>.tar.gz` / `.zip` + `SHA256SUMS.txt` from [GitHub Releases](https://github.com/wehhew/latticelog-mcp/releases) and point `"command"` to the binary path. |
 | **`moonx wehhew/latticelog_mcp@0.2.2`** | [MoonBit CLI](https://www.moonbitlang.com/) | Runs the published `mooncakes.io` Wasm package via `moonx` (on Windows GUI apps that do not inherit user `PATH`, use `%USERPROFILE%\.moon\bin\moonx.exe`). |
 

@@ -27,10 +27,6 @@ const PLATFORM_PACKAGES = {
     pkg: "@latticelog/mcp-darwin-arm64",
     bin: "bin/latticelog-mcp",
   },
-  "darwin:x64": {
-    pkg: "@latticelog/mcp-darwin-x64",
-    bin: "bin/latticelog-mcp",
-  },
   "win32:x64": {
     pkg: "@latticelog/mcp-win32-x64",
     bin: "bin/latticelog-mcp.exe",

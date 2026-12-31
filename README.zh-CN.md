@@ -28,7 +28,7 @@
 
 | 方式 | 前置依赖 | 说明 |
 | --- | --- | --- |
-| **`npx -y @latticelog/mcp`** *（免安装 MoonBit）* | Node.js >= 18 | 通过平台 `optionalDependencies`（`linux-x64`、`linux-arm64`、`darwin-arm64`、`darwin-x64`、`win32-x64`）直接解析原生可执行文件，零 postinstall 联网下载。 |
+| **`npx -y @latticelog/mcp`** *（免安装 MoonBit）* | Node.js >= 18 | 通过平台 `optionalDependencies`（`linux-x64`、`linux-arm64`、`darwin-arm64`、`win32-x64`）直接解析原生可执行文件，零 postinstall 联网下载。 |
 | **GitHub Release 原生二进制** | 无 | 前往 [GitHub Releases](https://github.com/wehhew/latticelog-mcp/releases) 下载对应平台压缩包与 `SHA256SUMS.txt`，将 `"command"` 指向解压后的二进制路径。 |
 | **`moonx wehhew/latticelog_mcp@0.2.2`** | [MoonBit CLI](https://www.moonbitlang.com/) | 直接运行 `mooncakes.io` 发布的 Wasm 包（Windows 若 GUI 客户端未继承用户 `PATH`，请写 `%USERPROFILE%\.moon\bin\moonx.exe`）。 |
 
