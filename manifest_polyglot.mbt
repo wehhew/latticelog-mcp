@@ -584,16 +584,15 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
         return true
       }
       if c == '?' &&
-        (i + 1 == n ||
+        (flow_depth > 0 ||
+        i + 1 == n ||
         chars[i + 1] == ' ' ||
-        chars[i + 1] == '\t' ||
-        (flow_depth > 0 &&
-        (chars[i + 1] == ',' ||
-        chars[i + 1] == '[' ||
-        chars[i + 1] == ']' ||
-        chars[i + 1] == '{' ||
-        chars[i + 1] == '}'))) {
-        // YAML explicit complex mapping keys (`?`) are forbidden
+        chars[i + 1] == '\t') {
+        // YAML explicit complex mapping keys (`?`) are forbidden (YAML 1.1 & 1.2)
+        return true
+      }
+      if at_line_start && c == '%' {
+        // YAML directives (`%TAG`, `%YAML`) are forbidden
         return true
       }
     }
@@ -628,9 +627,9 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
       if c == '-' &&
         at_line_start &&
         (i + 1 == n || chars[i + 1] == ' ' || chars[i + 1] == '\t') {
+        // Keep `at_line_start = true` so compact nested sequences (`- - ...`) stay in indicator mode
         can_open_quote = true
         at_tok_start = false
-        at_line_start = false
         just_closed_json_key = false
         i += 1
         continue
@@ -640,6 +639,10 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
       let next_is_ws_or_eol = i + 1 == n ||
         chars[i + 1] == ' ' ||
         chars[i + 1] == '\t'
+      if at_line_start && flow_depth == 0 && next_is_ws_or_eol {
+        // Explicit block mapping value indicator (`: - ...`) without key is forbidden
+        return true
+      }
       let next_is_flow_ind = flow_depth > 0 &&
         i + 1 < n &&
         (chars[i + 1] == ',' ||
@@ -679,7 +682,7 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
     just_closed_json_key = false
     i += 1
   }
-  in_sq || in_dq
+  in_sq || in_dq || flow_depth > 0
 }
 
 ///|
@@ -824,6 +827,9 @@ fn parse_pnpm_workspace_yaml_strict(
       return Err("pnpm-workspace.yaml exceeds line limit")
     }
     let raw_line = lv.to_owned().trim_end(chars="\r").to_owned()
+    if raw_line.contains("\r") {
+      return Err("bare CR line break is forbidden in pnpm-workspace.yaml")
+    }
     let chars = raw_line.to_array()
     let n = chars.length()
     let mut indent = 0

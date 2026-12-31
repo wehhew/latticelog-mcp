@@ -2080,6 +2080,33 @@ test "Issue #15 Round-4 Red-Team (#1/#2): YAML block-scalar quote desync, flow J
     ),
     Ok(["packages/*"]),
   )
+  // #2d: Compact nested block indicators (`- - `, `: - `), multi-line flows, YAML 1.1 `{?"a":&a}`,
+  // and bare `\r` (CR) line-break smuggling MUST all fail closed!
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  - - {\"a\":&a [secret/*], \"b\":*a}\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  : - {!!str \"a\":&a [secret/*], !!str \"b\":*a}\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  x: [\n    1, {? \"a\":&a [secret/*], ? \"b\":*a}\n   ]\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  x: {?\"a\":&a [secret/*], ?\"b\":*a}\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\n  # comment\r  - secret/*\n",
+    ) is Err(_),
+  )
 }
 
 ///|
