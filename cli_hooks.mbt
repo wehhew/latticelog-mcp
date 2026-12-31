@@ -479,12 +479,24 @@ fn collect_path_array_json_value(
 }
 
 ///|
-fn collect_fields_from_map(
+///|
+const MaxHookContainerDepth : Int = 4
+
+///|
+fn collect_fields_recursive(
   m : Map[String, Json],
+  depth : Int,
   out_cmds : Array[String],
   out_paths : Array[String],
+  out_raw_strs : Array[String],
+  saw_container : Ref[Bool],
 ) -> Result[Unit, String] {
-  for ck in ["command", "CommandLine", "cmd"] {
+  if depth > MaxHookContainerDepth {
+    return Err(
+      "Hook payload container nesting exceeds max depth \{MaxHookContainerDepth} (fail-closed)",
+    )
+  }
+  for ck in ["command", "CommandLine", "command_line", "cmd"] {
     match m.get(ck) {
       Some(v) =>
         match collect_cmd_json_value(ck, v, out_cmds) {
@@ -495,9 +507,10 @@ fn collect_fields_from_map(
     }
   }
   for pk in [
-    "file_path", "filePath", "path", "target_file", "TargetFile", "AbsolutePath",
-    "old_path", "new_path", "source", "destination", "src", "dst", "from", "to",
-    "directory", "dir",
+    "path", "file_path", "filePath", "filepath", "target_file", "TargetFile",
+    "AbsolutePath", "absolute_path", "notebook_path", "DirectoryPath",
+    "SearchPath", "SearchDirectory", "src", "source", "from", "old_path", "dst",
+    "dest", "destination", "to", "new_path", "target", "directory", "dir",
   ] {
     match m.get(pk) {
       Some(v) =>
@@ -518,6 +531,86 @@ fn collect_fields_from_map(
       None => ()
     }
   }
+  for eak in ["edits", "operations", "changes"] {
+    match m.get(eak) {
+      Some(Array(arr)) =>
+        for item in arr {
+          match item {
+            Object(sub) =>
+              match
+                collect_fields_recursive(
+                  sub,
+                  depth + 1,
+                  out_cmds,
+                  out_paths,
+                  out_raw_strs,
+                  saw_container,
+                ) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  for k in [
+    "tool_input", "toolInput", "tool_arguments", "arguments", "args", "input",
+    "parameters", "body",
+  ] {
+    match m.get(k) {
+      None | Some(Null) => ()
+      Some(Object(sub)) => {
+        saw_container.val = true
+        match
+          collect_fields_recursive(
+            sub,
+            depth + 1,
+            out_cmds,
+            out_paths,
+            out_raw_strs,
+            saw_container,
+          ) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      Some(String(s)) => {
+        saw_container.val = true
+        let trimmed = s.trim().to_owned()
+        if !trimmed.is_empty() {
+          let parsed_opt : Json? = try Some(@json.parse(trimmed)) catch {
+            _ => None
+          }
+          match parsed_opt {
+            Some(Object(sub)) =>
+              match
+                collect_fields_recursive(
+                  sub,
+                  depth + 1,
+                  out_cmds,
+                  out_paths,
+                  out_raw_strs,
+                  saw_container,
+                ) {
+                Ok(_) => ()
+                Err(e) => return Err(e)
+              }
+            Some(Array(_)) =>
+              return Err(
+                "Malformed hook '\{k}': JSON-stringified array is not a valid container object (fail-closed)",
+              )
+            _ => push_unique_str(out_raw_strs, s)
+          }
+        }
+      }
+      Some(_) =>
+        return Err(
+          "Malformed hook '\{k}': expected JSON object or string (fail-closed)",
+        )
+    }
+  }
   Ok(())
 }
 
@@ -526,9 +619,12 @@ fn collect_fields_from_map(
 /// into `(workspace_dir, scan_workspace_request_json)`.
 ///
 /// Security invariants (fail-closed, zero field dropping):
-/// - Unions ALL input container aliases (`tool_input`, `arguments`, `body`, etc.) AND top-level
-///   `command`/`file_path`/`paths` fields so no colliding or secondary key can smuggle unchecked actions.
-/// - Rejects non-object/non-string container aliases and malformed `beforeShellExecution` payloads.
+/// - Recursively unions ALL input container aliases (`tool_input`, `arguments`, `body`, etc.,
+///   up to depth 4), `edits`/`operations`/`changes` object arrays, AND top-level command/path
+///   fields matching 100% of `extract_json_body_targets` keys so no colliding or nested key
+///   can drop, shadow, or smuggle unchecked actions.
+/// - Rejects non-object/non-string container aliases, JSON-stringified array containers,
+///   excessive container nesting, and malformed `beforeShellExecution` payloads.
 /// - Never defaults non-read Cursor hooks (`beforeFileEdit`, omitted event) to `"Read"`.
 fn unwrap_hook_payload(
   _host : HookHost,
@@ -561,43 +657,16 @@ fn unwrap_hook_payload(
   ]).unwrap_or("")
   let mut detail = first_non_empty_str([j_get_str(m, "detail")]).unwrap_or("")
 
-  let container_objs : Array[Map[String, Json]] = []
-  let raw_str_inputs : Array[String] = []
-  for k in [
-    "tool_input", "toolInput", "tool_arguments", "arguments", "args", "input",
-    "parameters", "body",
-  ] {
-    match m.get(k) {
-      None | Some(Null) => ()
-      Some(Object(obj)) => container_objs.push(obj)
-      Some(String(s)) => {
-        let trimmed = s.trim().to_owned()
-        if !trimmed.is_empty() {
-          let parsed = @json.parse(trimmed) catch { _ => Json::null() }
-          match parsed {
-            Object(obj) => container_objs.push(obj)
-            _ => raw_str_inputs.push(s)
-          }
-        }
-      }
-      Some(_) =>
-        return Err(
-          "Malformed hook '\{k}': expected JSON object or string (fail-closed)",
-        )
-    }
-  }
-
   let all_cmds : Array[String] = []
   let all_paths : Array[String] = []
-  match collect_fields_from_map(m, all_cmds, all_paths) {
+  let raw_str_inputs : Array[String] = []
+  let saw_container : Ref[Bool] = { val: false }
+  match
+    collect_fields_recursive(
+      m, 0, all_cmds, all_paths, raw_str_inputs, saw_container,
+    ) {
     Ok(_) => ()
     Err(e) => return Err(e)
-  }
-  for obj in container_objs {
-    match collect_fields_from_map(obj, all_cmds, all_paths) {
-      Ok(_) => ()
-      Err(e) => return Err(e)
-    }
   }
 
   // Enforce strict hook_event semantics before defaulting tool_name
@@ -621,7 +690,7 @@ fn unwrap_hook_payload(
     if tool_name.is_empty() {
       tool_name = "Read"
     }
-    if all_paths.is_empty() && container_objs.is_empty() {
+    if all_paths.is_empty() && !saw_container.val {
       return Err(
         "Hook event '\{hook_event}' requires a target file_path (fail-closed)",
       )
@@ -649,7 +718,7 @@ fn unwrap_hook_payload(
   }
 
   if tool_name.is_empty() &&
-    container_objs.is_empty() &&
+    !saw_container.val &&
     raw_str_inputs.is_empty() &&
     all_cmds.is_empty() &&
     all_paths.is_empty() &&
@@ -659,33 +728,8 @@ fn unwrap_hook_payload(
     )
   }
 
-  // Merge ALL container fields into `merged_input`, preserving every non-colliding key
-  // and unifying all commands & paths so no colliding alias can drop or shadow anything.
+  // Emit unified `command` + `paths` directly (zero shadowed keys or ignored aliases)
   let merged_input : Map[String, Json] = Map([])
-  for idx = 0; idx < container_objs.length(); idx = idx + 1 {
-    for k, v in container_objs[idx] {
-      if k == "command" ||
-        k == "CommandLine" ||
-        k == "cmd" ||
-        k == "file_path" ||
-        k == "filePath" ||
-        k == "path" ||
-        k == "target_file" ||
-        k == "TargetFile" ||
-        k == "AbsolutePath" ||
-        k == "paths" ||
-        k == "files" ||
-        k == "file_paths" ||
-        k == "targets" {
-        continue
-      }
-      if !merged_input.contains(k) {
-        merged_input[k] = v
-      } else {
-        merged_input["__alias_\{idx}_\{k}"] = v
-      }
-    }
-  }
   if !all_cmds.is_empty() {
     let combined_cmd = all_cmds.join(" ; ")
     merged_input["command"] = j_str(combined_cmd)

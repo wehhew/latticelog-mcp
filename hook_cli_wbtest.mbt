@@ -622,4 +622,77 @@ test "Issue #16: red-team hook payload hardening (smuggled fields, Cursor before
     "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":\"rm moon.mod\"}",
   )
   assert_true(unwrap_hook_payload(Claude, p11, None, None) is Err(_))
+
+  // 6. P1-A: All 9 workspace_scan parity keys (command_line, notebook_path, filepath,
+  // absolute_path, DirectoryPath, SearchPath, SearchDirectory, dest, target) at top-level & colliding aliases
+  let p12 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"README.md\",\"command_line\":\"cat README.md\"},\"arguments\":{\"command_line\":\"rm -rf moon.mod\"}}",
+  )
+  match unwrap_hook_payload(Claude, p12, None, None) {
+    Ok((_, req)) => {
+      let parsed = parse_review_request(req)
+      assert_eq(parsed.op_kind, "delete")
+      assert_true(parsed.command_flags.contains("rm_rf_force"))
+      assert_true(parsed.raw_targets.contains("moon.mod"))
+    }
+    Err(e) => fail("expected command_line collision merged, got Err: \{e}")
+  }
+
+  let p13 = @json.parse(
+    "{\"cwd\":\"/ws\",\"tool_name\":\"grep_search\",\"tool_input\":{\"SearchPath\":\"docs\"},\"arguments\":{\"SearchPath\":\".env\",\"notebook_path\":\"a.ipynb\",\"DirectoryPath\":\"sub\",\"SearchDirectory\":\"src\",\"filepath\":\"x.mbt\",\"absolute_path\":\"/etc/passwd\",\"dest\":\"d.txt\",\"target\":\"t.txt\"}}",
+  )
+  match unwrap_hook_payload(Antigravity, p13, None, None) {
+    Ok((_, req)) => {
+      let parsed = parse_review_request(req)
+      for expected in [
+        "docs", ".env", "a.ipynb", "sub", "src", "x.mbt", "/etc/passwd", "d.txt",
+        "t.txt",
+      ] {
+        assert_true(parsed.raw_targets.contains(expected))
+      }
+    }
+    Err(e) => fail("expected all parity path keys collected, got Err: \{e}")
+  }
+
+  // Malformed parity keys MUST fail closed
+  let p14 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"README.md\",\"command_line\":123}}",
+  )
+  assert_true(unwrap_hook_payload(Claude, p14, None, None) is Err(_))
+  let p15 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"README.md\",\"notebook_path\":[\".env\"]}}",
+  )
+  assert_true(unwrap_hook_payload(Claude, p15, None, None) is Err(_))
+
+  // 7. P1-B: Recursive nested container collision, malformed nested container, edits array, & stringified array
+  let p16 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":{\"tool_input\":{\"file_path\":\"README.md\"}},\"arguments\":{\"tool_input\":{\"command\":\"rm -rf moon.mod\"}}}",
+  )
+  match unwrap_hook_payload(Claude, p16, None, None) {
+    Ok((_, req)) => {
+      let parsed = parse_review_request(req)
+      assert_eq(parsed.op_kind, "delete")
+      assert_true(parsed.command_flags.contains("rm_rf_force"))
+      assert_true(parsed.raw_targets.contains("moon.mod"))
+    }
+    Err(e) => fail("expected recursive nested tool_input merged, got Err: \{e}")
+  }
+
+  let p17 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"README.md\",\"tool_input\":[\"rm\",\"-rf\",\"moon.mod\"]}}",
+  )
+  assert_true(unwrap_hook_payload(Claude, p17, None, None) is Err(_))
+
+  let p18 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"README.md\",\"edits\":[{\"file_path\":\".env\"}]}}",
+  )
+  match unwrap_hook_payload(Claude, p18, None, None) {
+    Ok((_, req)) => assert_true(parse_review_request(req).raw_targets.contains(".env"))
+    Err(e) => fail("expected edits array object path extracted, got Err: \{e}")
+  }
+
+  let p19 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"beforeShellExecution\",\"tool_input\":\"[\\\"rm\\\",\\\"-rf\\\",\\\"moon.mod\\\"]\"}",
+  )
+  assert_true(unwrap_hook_payload(Cursor, p19, None, None) is Err(_))
 }
