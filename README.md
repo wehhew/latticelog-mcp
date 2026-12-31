@@ -131,9 +131,15 @@ node scripts/package_npm_mcp.mjs \
   --current-binary _build/native/release/build/latticelog_mcp.exe \
   --pack --smoke
 
-# Print version
+# Built-in L1b PreToolUse hook & L3 post-diff CLI gates (see examples/claude-settings.json & examples/cursor-hooks.json)
+latticelog-mcp --hook claude < pre_tool_event.json
+latticelog-mcp --hook cursor < before_shell_event.json
+latticelog-mcp --hook antigravity < agy_event.json
+latticelog-mcp --audit-diff --workspace . --json  # exit: 0=allow, 2=deny, 3=escalate, 1=error
+
+# Print version / CLI help
 moonrun _build/wasm/release/build/latticelog_mcp.wasm -- --version
-_build/native/release/build/latticelog_mcp.exe --version
+_build/native/release/build/latticelog_mcp.exe --help
 ```
 
 ## MCP Tools & Resources (9 Tools + 1 UI Resource)

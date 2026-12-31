@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeShellExecution": [
+      {
+        "command": "latticelog-mcp --hook cursor",
+        "timeout": 10,
+        "failClosed": true
+      }
+    ],
+    "preToolUse": [
+      {
+        "command": "latticelog-mcp --hook cursor",
+        "timeout": 10,
+        "failClosed": true
+      }
+    ],
+    "beforeReadFile": [
+      {
+        "command": "latticelog-mcp --hook cursor",
+        "timeout": 10,
+        "failClosed": true
+      }
+    ]
+  }
+}

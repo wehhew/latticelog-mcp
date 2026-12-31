@@ -138,6 +138,12 @@ moonx wehhew/latticelog_mcp@0.2.2
 # 重新打包前端单文件 UI 并校验零漂移
 (cd ui && npm ci && npm run build && npm run check)
 
+# 内置 L1b PreToolUse 钩子与 L3 事后差异审计 CLI（附 examples/claude-settings.json 与 examples/cursor-hooks.json）
+latticelog-mcp --hook claude < pre_tool_event.json
+latticelog-mcp --hook cursor < before_shell_event.json
+latticelog-mcp --hook antigravity < agy_event.json
+latticelog-mcp --audit-diff --workspace . --json  # 退出码：0=allow, 2=deny, 3=escalate, 1=error
+
 # 本地编译双端产物、检查、单测、跨端 E2E、npm 隔离冒烟与打包核验
 moon check --target wasm --deny-warn
 moon check --target native --deny-warn
