@@ -2052,6 +2052,34 @@ test "Issue #15 Round-4 Red-Team (#1/#2): YAML block-scalar quote desync, flow J
     ),
     Ok(["packages/*"]),
   )
+  // #2c: YAML explicit complex keys (`?`) & tags (`!`, `!!str`, `!!map`, `!<uri>`) rejected fail-closed,
+  // while mid-plain-scalar `?` / `!` remain accepted!
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  x: {? \"a\":&a [secret/*], ? \"b\":*a}\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  x: {!!str \"a\":&a [secret/*], !!str \"b\":*a}\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  x: {a: !!map {\"k\":&a [secret/*], \"k2\":*a}}\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  x: {!<tag:yaml.org,2002:str> \"a\":&a 1}\n",
+    ) is Err(_),
+  )
+  assert_eq(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  note: what ? '90s\n  note2: hi !x '90s\n",
+    ),
+    Ok(["packages/*"]),
+  )
 }
 
 ///|

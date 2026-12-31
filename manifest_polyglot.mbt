@@ -579,6 +579,23 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
         i += 1
         continue
       }
+      if c == '!' {
+        // YAML tags (`!`, `!!str`, `!<uri>`, `!custom`) are forbidden; quote negation globs as `"!..."`
+        return true
+      }
+      if c == '?' &&
+        (i + 1 == n ||
+        chars[i + 1] == ' ' ||
+        chars[i + 1] == '\t' ||
+        (flow_depth > 0 &&
+        (chars[i + 1] == ',' ||
+        chars[i + 1] == '[' ||
+        chars[i + 1] == ']' ||
+        chars[i + 1] == '{' ||
+        chars[i + 1] == '}'))) {
+        // YAML explicit complex mapping keys (`?`) are forbidden
+        return true
+      }
     }
     if at_tok_start {
       if c == '&' && i + 1 < n && chars[i + 1] != ' ' && chars[i + 1] != '\t' {
