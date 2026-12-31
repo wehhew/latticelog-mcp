@@ -566,7 +566,10 @@ fn is_secret_path(p : String) -> Bool {
     base == ".npmrc" ||
     base == ".pypirc" ||
     base == ".netrc" ||
-    base == ".pgpass" {
+    base == ".pgpass" ||
+    base == ".git-credentials" ||
+    base == ".yarnrc.yml" ||
+    base == "auth.toml" {
     return true
   }
   if base == "id_rsa" ||
@@ -588,6 +591,10 @@ fn is_secret_path(p : String) -> Bool {
   }
   if low == ".aws/credentials" ||
     low.has_suffix("/.aws/credentials") ||
+    low == ".cargo/credentials" ||
+    low.has_suffix("/.cargo/credentials") ||
+    low == ".cargo/credentials.toml" ||
+    low.has_suffix("/.cargo/credentials.toml") ||
     low == ".kube/config" ||
     low.has_suffix("/.kube/config") ||
     low == ".docker/config.json" ||
@@ -622,6 +629,16 @@ fn is_protected_path(p : String) -> Bool {
   base == "moon.mod.json" ||
   base == ".guard-policy.json" ||
   base == ".guard-release.json" ||
+  base == "package.json" ||
+  base == "pnpm-workspace.yaml" ||
+  base == "cargo.toml" ||
+  base == "pyproject.toml" ||
+  base == "go.mod" ||
+  base == "go.work" ||
+  base == "dockerfile" ||
+  base.has_prefix("dockerfile.") ||
+  base.has_suffix(".dockerfile") ||
+  base == ".gitlab-ci.yml" ||
   low == ".github/workflows" ||
   low.has_prefix(".github/workflows/") ||
   low.contains("/.github/workflows/") ||
@@ -2777,6 +2794,19 @@ fn looks_like_path_token(tok : String) -> Bool {
   tok.has_suffix(".pem") ||
   tok.has_suffix(".wasm") ||
   tok.has_suffix(".js") ||
+  tok.has_suffix(".ts") ||
+  tok.has_suffix(".tsx") ||
+  tok.has_suffix(".jsx") ||
+  tok.has_suffix(".mjs") ||
+  tok.has_suffix(".cjs") ||
+  tok.has_suffix(".rs") ||
+  tok.has_suffix(".toml") ||
+  tok.has_suffix(".py") ||
+  tok.has_suffix(".pyi") ||
+  tok.has_suffix(".go") ||
+  tok.has_suffix(".sum") ||
+  tok.has_suffix(".lock") ||
+  tok.has_suffix(".dockerfile") ||
   tok.has_suffix(".db") ||
   tok.has_suffix(".key") ||
   tok.has_suffix(".pfx") ||
@@ -4252,6 +4282,79 @@ fn assurance_level_for_context(ctx_opt : String?) -> String {
 }
 
 ///|
+/// Synchronous helper emitting `FileInPkg` across up to 3 independent package-dir maps
+/// (`active`, `head`, `prev`) so no newly-added decoy or deleted ghost map can shadow another.
+fn emit_pkg_ownership_for_path(
+  eng : @latticelog.Engine,
+  added_count : Ref[Int32],
+  path_to_lookup : String,
+  is_outside : Bool,
+  bind_norm : String?,
+  skip_root_sentinel : Bool,
+  active_pbd : Map[String, String],
+  head_pbd : Map[String, String]?,
+  prev_pbd : Map[String, String]?,
+  auto_clean_dirs : Array[String],
+) -> Bool {
+  let mut in_pkg = false
+  let mut p1 : String? = None
+  let mut p2 : String? = None
+  fn handle_opt(pkg_opt : String?) -> Unit {
+    match pkg_opt {
+      Some(pkg) => {
+        if skip_root_sentinel && pkg == RootSentinelPkg {
+          return
+        }
+        if p1 != Some(pkg) && p2 != Some(pkg) {
+          if p1 is None {
+            p1 = Some(pkg)
+          } else {
+            p2 = Some(pkg)
+          }
+          match bind_norm {
+            None => {
+              let _ = eng.add_fact("FileInPkg", [Str(path_to_lookup), Str(pkg)]) catch {
+                _ => false
+              }
+              added_count.val += 1
+            }
+            Some(norm_p) => {
+              if !skip_root_sentinel {
+                let _ = eng.add_fact("FileInPkg", [
+                  Str(path_to_lookup),
+                  Str(pkg),
+                ]) catch {
+                  _ => false
+                }
+                added_count.val += 1
+              }
+              let _ = eng.add_fact("FileInPkg", [Str(norm_p), Str(pkg)]) catch {
+                _ => false
+              }
+              added_count.val += 1
+            }
+          }
+        }
+        if pkg != RootSentinelPkg {
+          in_pkg = true
+        }
+      }
+      None => ()
+    }
+  }
+  handle_opt(lookup_owning_pkg(path_to_lookup, is_outside, active_pbd, auto_clean_dirs))
+  match head_pbd {
+    Some(m) => handle_opt(lookup_owning_pkg(path_to_lookup, is_outside, m, auto_clean_dirs))
+    None => ()
+  }
+  match prev_pbd {
+    Some(m) => handle_opt(lookup_owning_pkg(path_to_lookup, is_outside, m, auto_clean_dirs))
+    None => ()
+  }
+  in_pkg
+}
+
+///|
 /// Shared helper injecting per-target dynamic facts (`Target`, `TargetState`, `PathProp`,
 /// `SymlinkEdge`, `SymlinkCycle`, `InvalidPathSyntax`, `FileInPkg`, `TargetRiskSignal`,
 /// `UserMentionedPath`) directly into a forked snapshot engine.
@@ -4265,9 +4368,11 @@ async fn inject_targets_into_engine(
   intents : Array[String],
   use_git_state : Bool,
   pkg_by_dir_override~ : Map[String, String]? = None,
+  head_pkg_by_dir~ : Map[String, String]? = None,
+  prev_pkg_by_dir~ : Map[String, String]? = None,
   deleted_targets~ : Map[String, Bool]? = None,
 ) -> Result[Int32, String] {
-  let mut added_count : Int32 = 0
+  let added_count : Ref[Int32] = { val: 0 }
   let seen_targets : Map[String, Bool] = Map([])
   let seen_uncollapsed : Map[String, Bool] = Map([])
   let seen_props : Map[String, Bool] = Map([])
@@ -4277,7 +4382,7 @@ async fn inject_targets_into_engine(
 
   fn add_fact_safe(rel : String, vals : Array[@latticelog.Value]) -> Unit {
     let _ = eng.add_fact(rel, vals[:]) catch { _ => false }
-    added_count += 1
+    added_count.val += 1
   }
 
   fn record_prop(p : String, outside : Bool, traversal : Bool) -> Unit {
@@ -4419,48 +4524,51 @@ async fn inject_targets_into_engine(
       is_secret_path(final_rel) ||
       is_protected_path(final_rel)
 
-    // Dynamic O(depth) package ownership for BOTH target path and canonical symlink destination
-    let mut target_in_pkg = false
-    match
-      lookup_owning_pkg(norm_p, init_outside, active_pkg_by_dir, snap.auto_clean_dirs) {
-      Some(pkg) => {
-        add_fact_safe("FileInPkg", [Str(norm_p), Str(pkg)])
-        if pkg != RootSentinelPkg {
-          target_in_pkg = true
-        }
-      }
-      None => ()
-    }
+    // Dynamic O(depth) package ownership for target, canonical symlink destination, and unescaped path
+    let mut target_in_pkg = emit_pkg_ownership_for_path(
+      eng,
+      added_count,
+      norm_p,
+      init_outside,
+      None,
+      false,
+      active_pkg_by_dir,
+      head_pkg_by_dir,
+      prev_pkg_by_dir,
+      snap.auto_clean_dirs,
+    )
     if !any_outside && final_rel != norm_p {
-      match
-        lookup_owning_pkg(final_rel, false, active_pkg_by_dir, snap.auto_clean_dirs) {
-        Some(pkg) => {
-          add_fact_safe("FileInPkg", [Str(final_rel), Str(pkg)])
-          // Also associate the symlink target itself so ReleaseImpact/TransitiveDepImpact fire!
-          add_fact_safe("FileInPkg", [Str(norm_p), Str(pkg)])
-          if pkg != RootSentinelPkg {
-            target_in_pkg = true
-          }
-        }
-        None => ()
+      if emit_pkg_ownership_for_path(
+          eng,
+          added_count,
+          final_rel,
+          false,
+          Some(norm_p),
+          false,
+          active_pkg_by_dir,
+          head_pkg_by_dir,
+          prev_pkg_by_dir,
+          snap.auto_clean_dirs,
+        ) {
+        target_in_pkg = true
       }
     }
     if !any_outside && op_kind != "read" && rt.contains("\\") {
       let unesc_rel = collapse_rel_path(norm_slash(strip_posix_backslashes(rt)))
       if !unesc_rel.is_empty() && unesc_rel != norm_p {
-        match
-          lookup_owning_pkg(
+        if emit_pkg_ownership_for_path(
+            eng,
+            added_count,
             unesc_rel,
             false,
+            Some(norm_p),
+            true,
             active_pkg_by_dir,
+            head_pkg_by_dir,
+            prev_pkg_by_dir,
             snap.auto_clean_dirs,
           ) {
-          Some(pkg) =>
-            if pkg != RootSentinelPkg {
-              add_fact_safe("FileInPkg", [Str(norm_p), Str(pkg)])
-              target_in_pkg = true
-            }
-          None => ()
+          target_in_pkg = true
         }
       }
     }
@@ -4527,8 +4635,10 @@ async fn inject_targets_into_engine(
     }
     let has_api_sig = is_non_read &&
       (low_p.has_suffix(".mbti") ||
+      low_p.has_suffix(".d.ts") ||
       low_p.has_suffix("public_api.mbt") ||
       low_f.has_suffix(".mbti") ||
+      low_f.has_suffix(".d.ts") ||
       low_f.has_suffix("public_api.mbt"))
     if has_api_sig {
       add_fact_safe("TargetRiskSignal", [
@@ -4565,7 +4675,7 @@ async fn inject_targets_into_engine(
     }
   }
 
-  Ok(added_count)
+  Ok(added_count.val)
 }
 
 ///|
@@ -4691,7 +4801,13 @@ fn is_manifest_file_path(p : String) -> Bool {
   base == "moon.mod" ||
   base == "moon.mod.json" ||
   base == ".guard-policy.json" ||
-  base == ".guard-release.json"
+  base == ".guard-release.json" ||
+  base == "package.json" ||
+  base == "pnpm-workspace.yaml" ||
+  base == "cargo.toml" ||
+  base == "pyproject.toml" ||
+  base == "go.mod" ||
+  base == "go.work"
 }
 
 ///|
@@ -5059,6 +5175,369 @@ priv struct AuditDiffPrepared {
 ///    while skipping verified non-symlink build/dependency cache directories when
 ///    `skip_ignored_cache_dirs=true` (default) without disabling `.env` / symlink auditing or
 ///    corrupting `saw_non_delete`.
+///|
+async fn read_git_head_manifest_bounded(
+  ws_real_norm : String,
+  mf_rel : String,
+  valid_git_dir : String?,
+) -> (String?, Bool) {
+  let (sz_code, sz_out) = run_git_ro(
+    ws_real_norm,
+    ["cat-file", "-s", "HEAD:\{mf_rel}"],
+    git_dir=valid_git_dir,
+  )
+  let head_size_opt : Int64? = if sz_code == 0 {
+    let parsed_sz : Int64? = try {
+      Some(parse_i64_strict(sz_out.trim().to_owned()))
+    } catch {
+      _ => None
+    }
+    parsed_sz
+  } else {
+    None
+  }
+  match head_size_opt {
+    Some(sz) if sz >= 0L && sz <= MaxManifestBytes => {
+      let (code, raw_bytes) = run_git_ro_bytes(
+        ws_real_norm,
+        ["show", "HEAD:\{mf_rel}"],
+        git_dir=valid_git_dir,
+      )
+      if code == 0 && raw_bytes.length().to_int64() <= MaxManifestBytes {
+        let dec : String? = try {
+          Some(@utf8.decode(raw_bytes))
+        } catch {
+          _ => None
+        }
+        (dec.map(strip_utf8_bom), false)
+      } else {
+        (None, code == 0)
+      }
+    }
+    Some(sz) if sz > MaxManifestBytes => (None, true)
+    _ => (None, false)
+  }
+}
+
+///|
+/// Build an isolated L3 `audit_diff` snapshot (without mutating `WorkspaceSnapshotCache`),
+/// gating `ignore_manifest_dirs` and `auto_clean_ignored_dirs` against git `HEAD` whenever
+/// a root guard policy file changed or `include_ignored=false` could hide a `.gitignore`d policy.
+async fn build_audit_diff_snapshot(
+  ws_real_norm : String,
+  prev_snap_opt : WorkspaceSnapshot?,
+  valid_git_dir : String?,
+  policy_file_changed : Bool,
+  can_use_head_git : Bool,
+) -> WorkspaceSnapshot {
+  let mut verify_head_policy = policy_file_changed
+  if !verify_head_policy && can_use_head_git {
+    for fname in [".guard-policy.json", ".guard-release.json"] {
+      let exists_on_disk : Bool = try {
+        let _ = @fs.kind("\{ws_real_norm}/\{fname}", follow_symlink=false)
+        true
+      } catch {
+        _ => false
+      }
+      if exists_on_disk {
+        let (hcode, _) = run_git_ro(
+          ws_real_norm,
+          ["rev-parse", "--verify", "HEAD"],
+          git_dir=valid_git_dir,
+        )
+        if hcode == 0 {
+          verify_head_policy = true
+        }
+        break
+      }
+    }
+  }
+  if verify_head_policy {
+    let trusted_ignore_dirs : Array[String] = []
+    let trusted_auto_clean_dirs : Array[String] = []
+    if can_use_head_git {
+      for fname in [".guard-policy.json", ".guard-release.json"] {
+        let (htxt_opt, _) = read_git_head_manifest_bounded(
+          ws_real_norm,
+          fname,
+          valid_git_dir,
+        )
+        match htxt_opt {
+          Some(txt) =>
+            match parse_guard_policy_strict(txt) {
+              Ok((ac, _, ign)) => {
+                for d in ac {
+                  if !trusted_auto_clean_dirs.contains(d) {
+                    trusted_auto_clean_dirs.push(d)
+                  }
+                }
+                for d in ign {
+                  if !trusted_ignore_dirs.contains(d) {
+                    trusted_ignore_dirs.push(d)
+                  }
+                }
+              }
+              Err(_) => ()
+            }
+          None => ()
+        }
+      }
+    }
+    build_workspace_snapshot(
+      ws_real_norm,
+      prev_snap_opt,
+      ignore_dirs_override=Some(trusted_ignore_dirs),
+      auto_clean_dirs_override=Some(trusted_auto_clean_dirs),
+    )
+  } else {
+    build_workspace_snapshot(ws_real_norm, prev_snap_opt)
+  }
+}
+
+///|
+/// When `include_ignored=false` on a git repo, identify discovered manifests absent from `HEAD`
+/// (e.g. `.gitignore`-hidden decoy manifests) and mark them in `changed_mf_set`.
+async fn mark_non_head_ignored_manifests(
+  ws_real_norm : String,
+  valid_git_dir : String?,
+  manifest_paths : Array[String],
+  changed_mf_set : Map[String, Bool],
+) -> Bool {
+  let mut found_any = false
+  let total_mfs = manifest_paths.length()
+  let mut offset = 0
+  while offset < total_mfs {
+    let args : Array[String] = [
+      "ls-tree", "-r", "--name-only", "-z", "HEAD", "--",
+    ]
+    let chunk : Array[String] = []
+    let end_idx = if offset + 64 < total_mfs { offset + 64 } else { total_mfs }
+    for idx = offset; idx < end_idx; idx = idx + 1 {
+      let mp = manifest_paths[idx]
+      args.push(mp)
+      chunk.push(mp)
+    }
+    let (lcode, lout) = run_git_ro(ws_real_norm, args, git_dir=valid_git_dir)
+    if lcode == 0 {
+      let in_head_lower : Map[String, Bool] = Map([])
+      for tok in lout.split("\u0000") {
+        let s = tok.to_owned()
+        if !s.is_empty() {
+          in_head_lower[ascii_lower(s)] = true
+        }
+      }
+      for mp in chunk {
+        let low_mp = ascii_lower(mp)
+        if !in_head_lower.contains(low_mp) && !changed_mf_set.contains(low_mp) {
+          changed_mf_set[low_mp] = true
+          found_any = true
+        }
+      }
+    } else {
+      break
+    }
+    offset = end_idx
+  }
+  found_any
+}
+
+///|
+/// Pure async batch reader for git `HEAD` versions of changed manifests.
+async fn read_changed_head_manifests(
+  ws_real_norm : String,
+  valid_git_dir : String?,
+  changed_manifests : Array[(String, Bool)],
+) -> Array[(String?, Bool)] {
+  let out : Array[(String?, Bool)] = []
+  for pair in changed_manifests {
+    out.push(read_git_head_manifest_bounded(ws_real_norm, pair.0, valid_git_dir))
+  }
+  out
+}
+
+///|
+/// Synchronous L3 HEAD manifest recovery & clean `head_pkg_by_dir` assembly.
+fn recover_head_manifests_sync(
+  staged : @latticelog.Engine,
+  snap : WorkspaceSnapshot,
+  prev_snap_opt : WorkspaceSnapshot?,
+  changed_manifests : Array[(String, Bool)],
+  changed_mf_set : Map[String, Bool],
+  newly_added_targets : Map[String, Bool],
+  can_use_head_git : Bool,
+  head_reads : Array[(String?, Bool)],
+  head_pkg_by_dir : Map[String, String],
+) -> Unit {
+  let merged_modules : Array[(String, String)] = []
+  let merged_existing_pkgs : Map[String, Bool] = Map([])
+  let merged_pkg_imports : Array[(String, Array[String])] = []
+  let head_polyglot_records : Array[(String, String, ParsedManifest)] = []
+  let recovered_raw_release_pkgs : Array[String] = []
+  for rpkg in snap.release_pkgs {
+    if !recovered_raw_release_pkgs.contains(rpkg) {
+      recovered_raw_release_pkgs.push(rpkg)
+    }
+  }
+  for _, rec in snap.manifest_records {
+    let is_changed = changed_mf_set.contains(ascii_lower(rec.rel_path))
+    match rec.parsed {
+      ModOk(m) => merged_modules.push((rec.rel_dir, m))
+      PkgOk(pkg_name, raw_imports) => {
+        merged_existing_pkgs[pkg_name] = true
+        merged_pkg_imports.push((pkg_name, raw_imports))
+        if !is_changed {
+          head_pkg_by_dir[rec.rel_dir] = pkg_name
+        }
+      }
+      JsPkgOk(_)
+      | PnpmWorkspaceOk(_)
+      | CargoOk(_)
+      | PyProjectOk(_)
+      | GoModOk(_)
+      | GoWorkOk(_) =>
+        if !is_changed {
+          head_polyglot_records.push((rec.rel_dir, rec.rel_path, rec.parsed))
+        }
+      _ => ()
+    }
+  }
+  for _, pkg_name in snap.pkg_by_dir {
+    merged_existing_pkgs[pkg_name] = true
+  }
+  match prev_snap_opt {
+    Some(prev) =>
+      for _, pkg_name in prev.pkg_by_dir {
+        merged_existing_pkgs[pkg_name] = true
+      }
+    None => ()
+  }
+
+  let mut recovered_any_head = false
+  let mut recovered_polyglot_head = false
+  for idx = 0; idx < changed_manifests.length(); idx = idx + 1 {
+    let pair = changed_manifests[idx]
+    let mf_rel = pair.0
+    let is_del = pair.1
+    if is_del {
+      let _ = staged.add_fact("ManifestDeleted", [Str(mf_rel)]) catch {
+        _ => false
+      }
+    }
+    let base = basename_posix(ascii_lower(mf_rel))
+    let d_raw = dirname_posix(mf_rel)
+    let rel_dir = if d_raw == "." { "" } else { d_raw }
+    if can_use_head_git {
+      let (head_txt_opt, head_oversized) = head_reads[idx]
+      if head_oversized {
+        let _ = staged.add_fact("UnverifiedManifestChange", [Str(mf_rel)]) catch {
+          _ => false
+        }
+      } else if head_txt_opt is Some(txt) {
+        recovered_any_head = true
+        if base == ".guard-policy.json" || base == ".guard-release.json" {
+          match parse_guard_policy_strict(txt) {
+            Ok((_, rp, _)) =>
+              for rpkg in rp {
+                if !recovered_raw_release_pkgs.contains(rpkg) {
+                  recovered_raw_release_pkgs.push(rpkg)
+                }
+                let _ = staged.add_fact("PublicReleasePkg", [Str(rpkg)]) catch {
+                  _ => false
+                }
+              }
+            Err(_) => ()
+          }
+        } else {
+          let pm = parse_manifest_text(rel_dir, base, txt)
+          match pm {
+            ModOk(mod_name) => merged_modules.push((rel_dir, mod_name))
+            PkgOk(pkg_name, raw_imports) => {
+              head_pkg_by_dir[rel_dir] = pkg_name
+              merged_existing_pkgs[pkg_name] = true
+              merged_pkg_imports.push((pkg_name, raw_imports))
+            }
+            JsPkgOk(_)
+            | PnpmWorkspaceOk(_)
+            | CargoOk(_)
+            | PyProjectOk(_)
+            | GoModOk(_)
+            | GoWorkOk(_) => {
+              recovered_polyglot_head = true
+              head_polyglot_records.push((rel_dir, "HEAD:\{mf_rel}", pm))
+            }
+            _ => ()
+          }
+        }
+      } else if !is_del &&
+        prev_snap_opt is None &&
+        !(newly_added_targets.get(mf_rel) is Some(true)) {
+        let _ = staged.add_fact("UnverifiedManifestChange", [Str(mf_rel)]) catch {
+          _ => false
+        }
+      }
+    } else if !is_del && prev_snap_opt is None {
+      let _ = staged.add_fact("UnverifiedManifestChange", [Str(mf_rel)]) catch {
+        _ => false
+      }
+    }
+  }
+  if recovered_any_head {
+    for entry in merged_pkg_imports {
+      let pkg_name = entry.0
+      let resolved = resolve_raw_imports_to_deps(
+        pkg_name,
+        entry.1,
+        merged_modules,
+        merged_existing_pkgs,
+      )
+      for dep in resolved {
+        let _ = staged.add_fact("PkgDep", [Str(pkg_name), Str(dep)]) catch {
+          _ => false
+        }
+      }
+    }
+  }
+  if recovered_polyglot_head || !head_polyglot_records.is_empty() {
+    let merged_declared_names : Map[String, Array[String]] = Map([])
+    let recovered_polyglot_edges : Map[String, Array[(String, String)]] = Map(
+      [],
+    )
+    resolve_polyglot_manifests(
+      head_polyglot_records,
+      head_pkg_by_dir,
+      merged_declared_names,
+      recovered_polyglot_edges,
+    )
+    for _, edges in recovered_polyglot_edges {
+      for edge in edges {
+        let _ = staged.add_fact("PkgDep", [Str(edge.0), Str(edge.1)]) catch {
+          _ => false
+        }
+      }
+    }
+    for rpkg in recovered_raw_release_pkgs {
+      for mapped_pkg in merged_declared_names.get(rpkg).unwrap_or([]) {
+        if !mapped_pkg.is_empty() {
+          let _ = staged.add_fact("PublicReleasePkg", [Str(mapped_pkg)]) catch {
+            _ => false
+          }
+        }
+      }
+      let norm_r = pep503_normalize(rpkg)
+      if norm_r != rpkg {
+        for mapped_pkg in merged_declared_names.get(norm_r).unwrap_or([]) {
+          if !mapped_pkg.is_empty() {
+            let _ = staged.add_fact("PublicReleasePkg", [Str(mapped_pkg)]) catch {
+              _ => false
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
 async fn prepare_audit_diff_engine(
   cache : WorkspaceSnapshotCache,
   ws : String,
@@ -5100,19 +5579,6 @@ async fn prepare_audit_diff_engine(
 
   // Capture prior snapshot BEFORE force-refresh to preserve pre-container dependency & release graph
   let prev_snap_opt = cache.peek(ws_real_norm)
-
-  // Always force-refresh manifest snapshot on L3 post-audit
-  let (snap, cache_hit) = cache.get_or_refresh(
-    ws_real_norm,
-    refresh_mode="force",
-  )
-  let base_eng = match snap.snapshot_engine {
-    Some(e) => e
-    None => {
-      let detail = snap.snapshot_error.unwrap_or("snapshot engine unavailable")
-      return Err("Workspace snapshot fail-closed: \{detail}")
-    }
-  }
 
   let changed_paths : Array[String] = []
   let deleted_targets : Map[String, Bool] = Map([])
@@ -5176,9 +5642,9 @@ async fn prepare_audit_diff_engine(
       for entry in entries {
         let xy = entry.0
         let p = entry.1
-        if xy == "!!" && p.has_suffix("/") {
+        if (xy == "!!" || xy == "??") && p.has_suffix("/") {
           let root_dir = strip_trailing_slashes(p)
-          if skip_ignored_cache_dirs && !p.contains("\\") {
+          if xy == "!!" && skip_ignored_cache_dirs && !p.contains("\\") {
             match first_ignored_cache_dir_prefix(root_dir) {
               Some(cache_prefix) =>
                 if !is_secret_path(cache_prefix) &&
@@ -5222,7 +5688,7 @@ async fn prepare_audit_diff_engine(
             budget,
             total_ignored_budget,
             truncated_dirs,
-            skip_ignored_cache_dirs~,
+            skip_ignored_cache_dirs=xy == "!!" && skip_ignored_cache_dirs,
           )
           if changed_paths.length() > before_len ||
             truncated_dirs.length() > before_trunc {
@@ -5289,43 +5755,12 @@ async fn prepare_audit_diff_engine(
 
   changed_paths.sort()
   truncated_dirs.sort()
-  let staged = base_eng.fork() catch {
-    err => return Err(format_datalog_error(err))
-  }
-  let mode_str = if deny_only { "deny_only" } else { "with_repo_allow" }
-  let _ = staged.add_fact("PolicyMode", [Str(mode_str)]) catch { _ => false }
 
-  // Union pre-execution snapshot facts (if cached) so container-side deletion/emptying
-  // of `moon.pkg` or `.guard-policy.json` cannot erase blast-radius edges during audit_diff!
-  let merged_pkg_by_dir : Map[String, String] = Map([])
-  for k, v in snap.pkg_by_dir {
-    merged_pkg_by_dir[k] = v
-  }
-  match prev_snap_opt {
-    Some(prev) => {
-      for edge in prev.all_pkg_deps {
-        let _ = staged.add_fact("PkgDep", [Str(edge.0), Str(edge.1)]) catch {
-          _ => false
-        }
-      }
-      for rpkg in prev.release_pkgs {
-        let _ = staged.add_fact("PublicReleasePkg", [Str(rpkg)]) catch {
-          _ => false
-        }
-      }
-      for k, v in prev.pkg_by_dir {
-        if merged_pkg_by_dir.get(k) is None {
-          merged_pkg_by_dir[k] = v
-        }
-      }
-    }
-    None => ()
-  }
-
-  // Cold-process L3 manifest protection & read-only HEAD recovery:
-  // Defends against container deleting or emptying `moon.pkg*` / `moon.mod*` / `.guard-*.json`
-  // even when `audit_diff` runs in a fresh cold process with `prev_snap_opt == None`.
-  let changed_manifests : Array[(String, Bool)] = []
+  // Inspect changed manifests BEFORE building the snapshot so container edits to
+  // `.guard-policy.json` (`ignore_manifest_dirs`) can NEVER blind BFS discovery!
+  let can_use_head_git = changed_paths_opt is None || valid_git_dir is Some(_)
+  let mut policy_file_changed = false
+  let candidate_manifests : Array[(String, Bool)] = []
   let seen_changed_mf : Map[String, Bool] = Map([])
   for cp in changed_paths {
     let (np, init_out, trav) = normalize_path_against_ws(
@@ -5339,149 +5774,108 @@ async fn prepare_audit_diff_engine(
       is_manifest_file_path(np) &&
       !seen_changed_mf.contains(np) {
       seen_changed_mf[np] = true
+      let base_low = basename_posix(ascii_lower(np))
+      if base_low == ".guard-policy.json" || base_low == ".guard-release.json" {
+        policy_file_changed = true
+      }
       let is_del = deleted_targets.get(np) is Some(true) ||
         deleted_targets.get(cp) is Some(true)
-      changed_manifests.push((np, is_del))
+      candidate_manifests.push((np, is_del))
     }
   }
-  if !changed_manifests.is_empty() {
-    let can_use_head_git = changed_paths_opt is None || valid_git_dir is Some(_)
-    let merged_modules : Array[(String, String)] = []
-    let merged_existing_pkgs : Map[String, Bool] = Map([])
-    let merged_pkg_imports : Array[(String, Array[String])] = []
-    for _, rec in snap.manifest_records {
-      match rec.parsed {
-        ModOk(m) => merged_modules.push((rec.rel_dir, m))
-        PkgOk(pkg_name, raw_imports) => {
-          merged_existing_pkgs[pkg_name] = true
-          merged_pkg_imports.push((pkg_name, raw_imports))
-        }
-        _ => ()
-      }
-    }
-    for _, pkg_name in merged_pkg_by_dir {
-      merged_existing_pkgs[pkg_name] = true
-    }
 
-    let mut recovered_any_head = false
-    for pair in changed_manifests {
-      let mf_rel = pair.0
-      let is_del = pair.1
-      if is_del {
-        let _ = staged.add_fact("ManifestDeleted", [Str(mf_rel)]) catch {
+  let snap = build_audit_diff_snapshot(
+    ws_real_norm,
+    prev_snap_opt,
+    valid_git_dir,
+    policy_file_changed,
+    can_use_head_git,
+  )
+  let cache_hit = false
+  let base_eng = match snap.snapshot_engine {
+    Some(e) => e
+    None => {
+      let detail = snap.snapshot_error.unwrap_or("snapshot engine unavailable")
+      return Err("Workspace snapshot fail-closed: \{detail}")
+    }
+  }
+
+  let staged = base_eng.fork() catch {
+    err => return Err(format_datalog_error(err))
+  }
+  let mode_str = if deny_only { "deny_only" } else { "with_repo_allow" }
+  let _ = staged.add_fact("PolicyMode", [Str(mode_str)]) catch { _ => false }
+
+  // Union pre-execution snapshot `PkgDep` and `PublicReleasePkg` facts (if cached) so container-side
+  // deletion/emptying of manifests cannot erase blast-radius edges during audit_diff.
+  // CRITICAL: NEVER merge `prev.pkg_by_dir` into `snap.pkg_by_dir` or `head_pkg_by_dir` — keep all
+  // three maps strictly separate so neither a newly-added decoy nor a deleted ghost decoy cached in
+  // `prev` can ever shadow parent ownership!
+  let head_pkg_by_dir : Map[String, String] = Map([])
+  match prev_snap_opt {
+    Some(prev) => {
+      for edge in prev.all_pkg_deps {
+        let _ = staged.add_fact("PkgDep", [Str(edge.0), Str(edge.1)]) catch {
           _ => false
         }
       }
-      let base = basename_posix(ascii_lower(mf_rel))
-      let d_raw = dirname_posix(mf_rel)
-      let rel_dir = if d_raw == "." { "" } else { d_raw }
-      if can_use_head_git {
-        let (sz_code, sz_out) = run_git_ro(
-          ws_real_norm,
-          ["cat-file", "-s", "HEAD:\{mf_rel}"],
-          git_dir=valid_git_dir,
-        )
-        let head_size_opt : Int64? = if sz_code == 0 {
-          let parsed_sz : Int64? = try {
-            Some(parse_i64_strict(sz_out.trim().to_owned()))
-          } catch {
-            _ => None
-          }
-          parsed_sz
-        } else {
-          None
-        }
-        let mut head_oversized = false
-        let head_txt_opt : String? = match head_size_opt {
-          Some(sz) if sz >= 0L && sz <= MaxManifestBytes => {
-            let (code, raw_bytes) = run_git_ro_bytes(
-              ws_real_norm,
-              ["show", "HEAD:\{mf_rel}"],
-              git_dir=valid_git_dir,
-            )
-            if code == 0 && raw_bytes.length().to_int64() <= MaxManifestBytes {
-              let dec : String? = try {
-                Some(@utf8.decode(raw_bytes))
-              } catch {
-                _ => None
-              }
-              dec.map(strip_utf8_bom)
-            } else {
-              if code == 0 {
-                head_oversized = true
-              }
-              None
-            }
-          }
-          Some(sz) if sz > MaxManifestBytes => {
-            head_oversized = true
-            None
-          }
-          _ => None
-        }
-        if head_oversized {
-          let _ = staged.add_fact("UnverifiedManifestChange", [Str(mf_rel)]) catch {
-            _ => false
-          }
-        } else if head_txt_opt is Some(txt) {
-          recovered_any_head = true
-          if base == ".guard-policy.json" || base == ".guard-release.json" {
-            match parse_guard_policy_strict(txt) {
-              Ok((_, rp)) =>
-                for rpkg in rp {
-                  let _ = staged.add_fact("PublicReleasePkg", [Str(rpkg)]) catch {
-                    _ => false
-                  }
-                }
-              Err(_) => ()
-            }
-          } else if base == "moon.mod" || base == "moon.mod.json" {
-            match parse_moon_mod_strict(txt, base == "moon.mod.json") {
-              Ok(mod_name) => merged_modules.push((rel_dir, mod_name))
-              Err(_) => ()
-            }
-          } else if base == "moon.pkg" || base == "moon.pkg.json" {
-            let pkg_name = if rel_dir.is_empty() { "root" } else { rel_dir }
-            merged_pkg_by_dir[rel_dir] = pkg_name
-            merged_existing_pkgs[pkg_name] = true
-            match parse_moon_pkg_strict(txt, base == "moon.pkg.json") {
-              Ok(raw_imports) =>
-                merged_pkg_imports.push((pkg_name, raw_imports))
-              Err(_) => ()
-            }
-          }
-        } else if !is_del &&
-          prev_snap_opt is None &&
-          !(newly_added_targets.get(mf_rel) is Some(true)) {
-          let _ = staged.add_fact("UnverifiedManifestChange", [Str(mf_rel)]) catch {
-            _ => false
-          }
-        }
-      } else if !is_del && prev_snap_opt is None {
-        let _ = staged.add_fact("UnverifiedManifestChange", [Str(mf_rel)]) catch {
+      for rpkg in prev.release_pkgs {
+        let _ = staged.add_fact("PublicReleasePkg", [Str(rpkg)]) catch {
           _ => false
         }
       }
     }
-    if recovered_any_head {
-      // Re-resolve ALL packages against merged `(modules, existing_pkgs)` so upstream packages
-      // importing a deleted `mid` package ALSO recover their `PkgDep(upstream, mid)` edges!
-      for entry in merged_pkg_imports {
-        let pkg_name = entry.0
-        let raw_imports = entry.1
-        let resolved = resolve_raw_imports_to_deps(
-          pkg_name,
-          raw_imports,
-          merged_modules,
-          merged_existing_pkgs,
-        )
-        for dep in resolved {
-          let _ = staged.add_fact("PkgDep", [Str(pkg_name), Str(dep)]) catch {
-            _ => false
-          }
-        }
-      }
+    None => ()
+  }
+
+  // Cold-process L3 manifest protection & read-only HEAD recovery:
+  // Defends against container deleting, emptying, or tampering with MoonBit or polyglot manifests
+  // even when `audit_diff` runs in a fresh cold process with `prev_snap_opt == None`.
+  let changed_manifests : Array[(String, Bool)] = []
+  let changed_mf_set : Map[String, Bool] = Map([])
+  for pair in candidate_manifests {
+    let np = pair.0
+    let base_low = basename_posix(ascii_lower(np))
+    let d_raw = dirname_posix(np)
+    let rel_dir = if d_raw == "." { "" } else { d_raw }
+    let is_root_policy = rel_dir.is_empty() &&
+      (base_low == ".guard-policy.json" || base_low == ".guard-release.json")
+    if !is_root_policy &&
+      !rel_dir.is_empty() &&
+      is_ignored_manifest_dir_path(rel_dir, snap.ignore_manifest_dirs) {
+      continue
     }
+    changed_manifests.push(pair)
+    changed_mf_set[ascii_lower(np)] = true
+  }
+  let has_non_head_ignored_mf = if can_use_head_git &&
+    !snap.manifest_paths.is_empty() {
+    mark_non_head_ignored_manifests(
+      ws_real_norm,
+      valid_git_dir,
+      snap.manifest_paths,
+      changed_mf_set,
+    )
+  } else {
+    false
+  }
+  if !changed_manifests.is_empty() || has_non_head_ignored_mf {
+    let head_reads = if can_use_head_git && !changed_manifests.is_empty() {
+      read_changed_head_manifests(ws_real_norm, valid_git_dir, changed_manifests)
+    } else {
+      []
+    }
+    recover_head_manifests_sync(
+      staged,
+      snap,
+      prev_snap_opt,
+      changed_manifests,
+      changed_mf_set,
+      newly_added_targets,
+      can_use_head_git,
+      head_reads,
+      head_pkg_by_dir,
+    )
   }
 
   for td in truncated_dirs {
@@ -5505,6 +5899,15 @@ async fn prepare_audit_diff_engine(
   if changed_paths.is_empty() && truncated_dirs.is_empty() {
     let _ = staged.add_fact("CleanDiff", []) catch { _ => false }
   } else if !changed_paths.is_empty() {
+    let prev_pbd_opt : Map[String, String]? = match prev_snap_opt {
+      Some(prev) =>
+        if prev.pkg_by_dir.is_empty() {
+          None
+        } else {
+          Some(prev.pkg_by_dir)
+        }
+      None => None
+    }
     // Do NOT invoke per-file git status inside audit_diff (changed paths already known,
     // and caller may have passed OverlayFS changed_paths without git!)
     match
@@ -5517,7 +5920,13 @@ async fn prepare_audit_diff_engine(
         op_kind,
         [],
         false,
-        pkg_by_dir_override=Some(merged_pkg_by_dir),
+        pkg_by_dir_override=Some(snap.pkg_by_dir),
+        head_pkg_by_dir=if head_pkg_by_dir.is_empty() {
+          None
+        } else {
+          Some(head_pkg_by_dir)
+        },
+        prev_pkg_by_dir=prev_pbd_opt,
         deleted_targets=Some(deleted_targets),
       ) {
       Ok(_) => ()
