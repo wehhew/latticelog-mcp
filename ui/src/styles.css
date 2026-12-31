@@ -990,6 +990,45 @@ details.workbench > summary {
   user-select: none;
 }
 
+.runner-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 8px;
+}
+
+.runner-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.runner-input {
+  width: 100%;
+  font-family: var(--ll-mono);
+  font-size: 11.5px;
+  padding: 5px 8px;
+  background: var(--ll-bg);
+  color: var(--ll-fg);
+  border: 1px solid var(--ll-hairline);
+  border-radius: var(--ll-radius);
+}
+
+.runner-input:focus {
+  outline: none;
+  border-color: var(--ll-accent);
+}
+
+.check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--ll-fg-dim);
+  cursor: pointer;
+  user-select: none;
+}
+
 .status-bar {
   padding: 7px 14px;
   font-size: 11.5px;

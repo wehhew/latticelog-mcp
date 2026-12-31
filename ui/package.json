@@ -7,7 +7,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "node build.mjs",
-    "check": "tsc --noEmit && node build.mjs --check"
+    "test": "node test_ui_v2.mjs",
+    "check": "tsc --noEmit && node build.mjs --check && node test_ui_v2.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^2.2.0"

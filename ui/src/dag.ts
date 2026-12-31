@@ -1,6 +1,14 @@
 // Zero-dependency, pure-DOM pure-SVG layered topological Proof DAG viewer
 // for wehhew/latticelog_mcp v0.2.2 (Carbon Graphite Dark & Swiss Editorial Light).
 
+import {
+  formatAggregateSummary,
+  formatNegatedReason,
+  formatProofValue,
+} from "./proof_fmt";
+
+export { formatProofValue };
+
 export type DagLang = "zh" | "en";
 
 export interface ProofDagData {
@@ -143,44 +151,6 @@ function truncate(s: string, maxLen: number): string {
   return s.length <= maxLen ? s : `${s.slice(0, maxLen - 1)}…`;
 }
 
-export function formatProofValue(v: unknown): string {
-  if (v === null || v === undefined) return "null";
-  if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
-    return String(v);
-  }
-  if (Array.isArray(v)) {
-    return `{${v.map(formatProofValue).join(", ")}}`;
-  }
-  if (typeof v === "object") {
-    const o = v as Record<string, unknown>;
-    if ("$set" in o && Array.isArray(o.$set)) {
-      return `{${o.$set.map(formatProofValue).join(", ")}}`;
-    }
-    if ("$interval" in o) {
-      const iv = o.$interval;
-      if (iv === "empty") return "∅";
-      if (iv && typeof iv === "object") {
-        const ivObj = iv as Record<string, unknown>;
-        const lo =
-          ivObj.lo === null || ivObj.lo === undefined ? "-∞" : String(ivObj.lo);
-        const hi =
-          ivObj.hi === null || ivObj.hi === undefined ? "+∞" : String(ivObj.hi);
-        return `[${lo}, ${hi}]`;
-      }
-    }
-    if ("$top" in o) return "⊤";
-    if ("$custom" in o) {
-      const tag = String(o.$custom);
-      const payload =
-        typeof o.payload === "string" && o.payload.length > 0
-          ? `:0x${o.payload}`
-          : "";
-      return `Custom(#${tag}${payload})`;
-    }
-  }
-  return JSON.stringify(v);
-}
-
 function getNodeDeps(node: Record<string, unknown>): DagDep[] {
   const deps: DagDep[] = [];
   const kind = String(node.type || "");
@@ -230,7 +200,7 @@ function getNodeSummary(
     const keys = Array.isArray(node.key) ? node.key.map(formatProofValue) : [];
     const rel = String(node.rel || "?");
     const title = keys[0] ?? rel;
-    let sub =
+    const sub =
       node.value !== undefined
         ? `= ${formatProofValue(node.value)}`
         : keys.length >= 2
@@ -254,15 +224,21 @@ function getNodeSummary(
           : isZh
             ? `规则 #${String(node.rule_id ?? "?")}`
             : `rule #${String(node.rule_id ?? "?")}`;
+    let aggFull = "";
     if (Array.isArray(node.aggregates) && node.aggregates.length > 0) {
-      const a = node.aggregates[0] as Record<string, unknown>;
-      sub = `${String(a.op)}(${String(a.rel)}) = ${formatProofValue(a.result)}`;
+      const aggs = node.aggregates.filter(
+        (a): a is Record<string, unknown> => Boolean(a && typeof a === "object")
+      );
+      if (aggs.length > 0) {
+        sub = formatAggregateSummary(aggs[0]);
+        aggFull = ` [agg: ${aggs.map(formatAggregateSummary).join("; ")}]`;
+      }
     }
     const rn =
       typeof node.rule_name === "string"
         ? ` <= ${node.rule_name.replace(/\s+/g, " ")}`
         : "";
-    const full = `${rel}(${keys.join(", ")}${h.value !== undefined ? `; ${formatProofValue(h.value)}` : ""})${rn}`;
+    const full = `${rel}(${keys.join(", ")}${h.value !== undefined ? `; ${formatProofValue(h.value)}` : ""})${aggFull}${rn}`;
     return { rel, title, sub, full };
   }
   if (kind === "LatticeJoin") {
@@ -284,20 +260,21 @@ function getNodeSummary(
       rel,
       title: keys.join(" · ") || rel,
       sub: `∇ ${val} (k=${String(node.threshold_k ?? "?")})`,
-      full: `${rel}(${keys.join(", ")}) ∇ ${val}`,
+      full: `${rel}(${keys.join(", ")}) ∇ ${val} (k=${String(node.threshold_k ?? "?")})`,
     };
   }
   if (kind === "Narrowed") {
     const rel = String(node.rel || "?");
     const keys = Array.isArray(node.key) ? node.key.map(formatProofValue) : [];
     const val = formatProofValue(node.narrowed_value);
+    const stepStr = isZh
+      ? `第 ${String(node.step ?? "?")} 步`
+      : `step ${String(node.step ?? "?")}`;
     return {
       rel,
       title: keys.join(" · ") || rel,
-      sub: isZh
-        ? `Δ ${val} (第 ${String(node.step ?? "?")} 步)`
-        : `Δ ${val} (step ${String(node.step ?? "?")})`,
-      full: `${rel}(${keys.join(", ")}) Δ ${val}`,
+      sub: `Δ ${val} (${stepStr})`,
+      full: `${rel}(${keys.join(", ")}) Δ ${val} (${stepStr})`,
     };
   }
   if (kind === "NegatedAbsence") {
@@ -305,13 +282,16 @@ function getNodeSummary(
     const pat = Array.isArray(node.key_pattern)
       ? node.key_pattern.map(formatProofValue)
       : [];
-    const rawReason = String(node.reason || "absent");
-    const reason = isZh && rawReason === "absent" ? "基表中不存在" : rawReason;
+    const vp =
+      node.val_pattern !== undefined
+        ? `; ${formatProofValue(node.val_pattern)}`
+        : "";
+    const reason = formatNegatedReason(node, lang);
     return {
       rel,
       title: pat.join(" · ") || rel,
       sub: reason,
-      full: `${rel}(${pat.join(", ")}) [${reason}]`,
+      full: `${rel}(${pat.join(", ")}${vp}) [${reason}]`,
     };
   }
   return {
