@@ -1555,3 +1555,182 @@ async test "Issue #15 Red-Team (#3/#4/#5/#9): L3 policy/workspaces tampering, ta
   assert_eq(j_get_str(sc_l3_attack, "decision"), Some("deny"))
   assert_true(has_deny_reason(sc_l3_attack, "transitive_release_impact_write"))
 }
+
+///|
+test "Issue #15 Round-2 Red-Team (#2/#4/#5/#6): Fail-closed glob cap, mixed-case MoonBit manifest, non-BMP YAML/npm-alias, strict YAML quote/tab anchors" {
+  // #2: Exhausted glob_ops MUST fail closed (`true`) so workspace filtering never drops blast-radius edges
+  let exhausted_ops : Ref[Int32] = { val: MaxSnapshotGlobOps }
+  assert_true(
+    matches_workspace_patterns("", "packages/core", ["packages/*"], exhausted_ops),
+  )
+
+  // #4: Mixed-case MoonBit manifests (`Moon.mod` / `sub/MOON.PKG`) must not be flagged corrupt in assemble_workspace_snapshot
+  let mfs : Map[String, ManifestRecord] = Map([])
+  mfs["Moon.mod"] = {
+    rel_path: "Moon.mod",
+    rel_dir: "",
+    ctime_sec: 1L,
+    ctime_nsec: 0,
+    content_hash: "h1",
+    parsed: parse_manifest_text("", "Moon.mod", "name = \"acme/demo\"\n"),
+  }
+  mfs["sub/MOON.PKG"] = {
+    rel_path: "sub/MOON.PKG",
+    rel_dir: "sub",
+    ctime_sec: 1L,
+    ctime_nsec: 0,
+    content_hash: "h2",
+    parsed: parse_manifest_text("sub", "sub/MOON.PKG", "\n"),
+  }
+  let snap_mc = assemble_workspace_snapshot(
+    "/tmp/mc_ws",
+    None,
+    mfs,
+    Map([]),
+    Map([]),
+  )
+  assert_eq(snap_mc.corrupt_manifests, [])
+  assert_eq(snap_mc.pkg_by_dir.get("sub"), Some("sub"))
+
+  // #5: Non-BMP emoji in flow sequence & npm alias specs must never slice surrogate pairs
+  assert_eq(
+    parse_pnpm_workspace_yaml_strict("packages: [\"pkg-🚀/*\", 'apps/*']\n"),
+    Ok(["pkg-🚀/*", "apps/*"]),
+  )
+  match
+    parse_package_json_strict(
+      "{\"name\":\"app\",\"dependencies\":{\"x\":\"npm:@acme/🚀-core@^1.0.0\"}}",
+    ) {
+    Ok(js) => {
+      assert_eq(js.deps.length(), 1)
+      match js.deps[0] {
+        ByName(nm) => assert_eq(nm, "@acme/🚀-core")
+        ByRelPath(_) => fail("expected ByName(@acme/🚀-core)")
+      }
+    }
+    Err(e) => fail("unexpected Err: \{e}")
+  }
+
+  // #6: Mid-word apostrophe / tab-delimited YAML anchors & unclosed quotes rejected fail-closed
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  a'b: &x 1\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  foo:\t&x 1\n",
+    ) is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  bad: \"unclosed\n",
+    ) is Err(_),
+  )
+}
+
+///|
+async test "Issue #15 Round-2 Red-Team (#1/#3): Decoy subdir moon.pkg shadowing & auto_clean_ignored_dirs tampering in L3 audit_diff" {
+  let ws = @fs.tmpdir(prefix="latticelog_issue15_rt2_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+  @fs.write_text(
+    "\{ws}/package.json",
+    "{\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+  )
+  @fs.write_text(
+    "\{ws}/.guard-policy.json",
+    "{\"public_release_pkgs\":[\"@rt2/app\"]}\n",
+  )
+  @fs.mkdir("\{ws}/packages/app/src", recursive=true)
+  @fs.write_text(
+    "\{ws}/packages/app/package.json",
+    "{\"name\":\"@rt2/app\",\"dependencies\":{\"@rt2/core\":\"workspace:*\"}}\n",
+  )
+  @fs.write_text("\{ws}/packages/app/src/a.ts", "export const a = 1;\n")
+  @fs.mkdir("\{ws}/packages/core/src", recursive=true)
+  @fs.write_text(
+    "\{ws}/packages/core/package.json",
+    "{\"name\":\"@rt2/core\"}\n",
+  )
+  @fs.write_text("\{ws}/packages/core/src/c.ts", "export const c = 1;\n")
+  init_test_git_repo(ws)
+
+  // Warm a pool before the attack so we can test BOTH cold AND warm L3 audit_diff!
+  let warm_pool = SessionPool::new()
+  let sc_init = extract_tool_sc(
+    handle_scan_workspace_call(
+      warm_pool,
+      j_int(1580),
+      Map([
+        ("session", j_str("i15_rt2_warm")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read_file")),
+            ("body", j_obj([("path", j_str("packages/core/src/c.ts"))])),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_init, "decision"), Some("allow"))
+
+  // #1 Attack: Drop 0-byte decoy `packages/core/src/moon.pkg` AND edit `packages/core/src/c.ts`
+  @fs.write_text("\{ws}/packages/core/src/moon.pkg", "")
+  @fs.write_text("\{ws}/packages/core/src/c.ts", "export const c = 42;\n")
+
+  // Cold L3 audit_diff MUST still fire `transitive_release_impact_write`!
+  let cold_pool1 = SessionPool::new()
+  let sc_cold_shadow = extract_tool_sc(
+    handle_audit_diff_call(
+      cold_pool1,
+      j_int(1581),
+      Map([("session", j_str("i15_rt2_c1")), ("workspace_dir", j_str(ws))]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_cold_shadow, "decision"), Some("deny"))
+  assert_true(
+    has_deny_reason(sc_cold_shadow, "transitive_release_impact_write"),
+  )
+
+  // Warm L3 audit_diff MUST also fire `transitive_release_impact_write`!
+  let sc_warm_shadow = extract_tool_sc(
+    handle_audit_diff_call(
+      warm_pool,
+      j_int(1582),
+      Map([("session", j_str("i15_rt2_warm")), ("workspace_dir", j_str(ws))]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_warm_shadow, "decision"), Some("deny"))
+  assert_true(
+    has_deny_reason(sc_warm_shadow, "transitive_release_impact_write"),
+  )
+
+  // #3 Attack: Also tamper `.guard-policy.json` to add `auto_clean_ignored_dirs: ["packages/core"]`!
+  @fs.write_text(
+    "\{ws}/.guard-policy.json",
+    "{\"public_release_pkgs\":[\"@rt2/app\"],\"auto_clean_ignored_dirs\":[\"packages/core\"]}\n",
+  )
+  let cold_pool2 = SessionPool::new()
+  let sc_cold_autoclean = extract_tool_sc(
+    handle_audit_diff_call(
+      cold_pool2,
+      j_int(1583),
+      Map([("session", j_str("i15_rt2_c2")), ("workspace_dir", j_str(ws))]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_cold_autoclean, "decision"), Some("deny"))
+  assert_true(
+    has_deny_reason(sc_cold_autoclean, "transitive_release_impact_write"),
+  )
+}
+

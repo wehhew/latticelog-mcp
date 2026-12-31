@@ -1125,6 +1125,7 @@ fn assemble_workspace_snapshot(
   dir_ctimes : Map[String, (Int64, Int32)],
   recently_changed : Map[String, Bool],
   ignore_dirs_override~ : Array[String]? = None,
+  auto_clean_dirs_override~ : Array[String]? = None,
 ) -> WorkspaceSnapshot {
   let prev_rev = match prev_opt {
     Some(p) => p.snapshot_rev
@@ -1196,7 +1197,7 @@ fn assemble_workspace_snapshot(
   // Pass 1: process root policy files first so `ignore_manifest_dirs` is known
   for mf_rel in manifest_paths {
     guard manifest_records.get(mf_rel) is Some(rec) else { continue }
-    let base = basename_posix(mf_rel)
+    let base = ascii_lower(basename_posix(mf_rel))
     if base == ".guard-policy.json" || base == ".guard-release.json" {
       active_policy_keys[mf_rel] = true
       match rec.parsed {
@@ -1245,12 +1246,16 @@ fn assemble_workspace_snapshot(
     Some(ov) => ov
     None => ignore_manifest_dirs
   }
+  let effective_auto_clean_dirs = match auto_clean_dirs_override {
+    Some(ov) => ov
+    None => auto_clean_dirs
+  }
 
   // Pass 2: process MoonBit and polyglot manifests (skipping any inside `effective_ignore_dirs`)
   for mf_rel in manifest_paths {
     guard manifest_records.get(mf_rel) is Some(rec) else { continue }
     let rel_dir = rec.rel_dir
-    let base = basename_posix(mf_rel)
+    let base = ascii_lower(basename_posix(mf_rel))
     if base == ".guard-policy.json" || base == ".guard-release.json" {
       continue
     }
@@ -1539,7 +1544,7 @@ fn assemble_workspace_snapshot(
     last_good_ignore_manifest_dirs,
     all_pkg_deps,
     pkg_by_dir,
-    auto_clean_dirs,
+    auto_clean_dirs: effective_auto_clean_dirs,
     release_pkgs,
     ignore_manifest_dirs: effective_ignore_dirs,
     corrupt_manifests,
@@ -1553,12 +1558,13 @@ fn assemble_workspace_snapshot(
 ///|
 /// Full concurrent manifest discovery + concurrent manifest read/parse + immutable Engine build.
 /// Used for cold start, `refresh_mode="force"`, `audit_diff`, and newly discovered root/ancestor manifests.
-/// When `ignore_dirs_override` is `Some(dirs)` (e.g. cold L3 `audit_diff` when `.guard-policy.json`
-/// was modified in the working tree), BFS uses the trusted override instead of the untrusted working tree.
+/// When `ignore_dirs_override` / `auto_clean_dirs_override` are `Some(dirs)` (e.g. cold L3 `audit_diff`
+/// when `.guard-policy.json` was modified in the working tree), BFS & ownership use trusted overrides.
 async fn build_workspace_snapshot(
   ws_real_norm : String,
   prev_opt : WorkspaceSnapshot?,
   ignore_dirs_override~ : Array[String]? = None,
+  auto_clean_dirs_override~ : Array[String]? = None,
 ) -> WorkspaceSnapshot {
   let manifest_records : Map[String, ManifestRecord] = Map([])
   let dir_ctimes : Map[String, (Int64, Int32)] = Map([])
@@ -1636,6 +1642,7 @@ async fn build_workspace_snapshot(
     dir_ctimes,
     Map([]),
     ignore_dirs_override~,
+    auto_clean_dirs_override~,
   )
 }
 

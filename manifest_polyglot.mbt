@@ -214,7 +214,15 @@ fn parse_npm_alias_pkg_name(spec : String) -> String? {
       break
     }
   }
-  let name = if at_idx > 0 { rest[:at_idx].to_owned() } else { rest }
+  let name = if at_idx > 0 {
+    let buf = StringBuilder()
+    for i = 0; i < at_idx; i = i + 1 {
+      buf.write_char(chars[i])
+    }
+    buf.to_string()
+  } else {
+    rest
+  }
   if name.is_empty() {
     None
   } else {
@@ -486,8 +494,8 @@ fn parse_yaml_scalar_strict(raw : String) -> Result[String, String] {
 }
 
 ///|
-/// Check an arbitrary YAML line (outside quoted strings and `#` comments) for
-/// forbidden YAML anchors (`&name`), aliases (`*name`), or merge keys (`<<:`).
+/// Check an arbitrary YAML line (outside token-start quoted strings and `#` comments) for
+/// forbidden YAML anchors (`&name`), aliases (`*name`), merge keys (`<<:`), or unclosed quotes.
 fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
   let chars = line.to_array()
   let n = chars.length()
@@ -518,30 +526,32 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
       i += 1
       continue
     }
-    if c == '\'' {
-      in_sq = true
-      i += 1
-      continue
-    }
-    if c == '"' {
-      in_dq = true
-      i += 1
-      continue
-    }
-    if c == '#' && (i == 0 || chars[i - 1] == ' ') {
+    if c == '#' && (i == 0 || chars[i - 1] == ' ' || chars[i - 1] == '\t') {
       break
     }
     let at_tok_start = i == 0 ||
       chars[i - 1] == ' ' ||
+      chars[i - 1] == '\t' ||
       chars[i - 1] == '[' ||
       chars[i - 1] == '{' ||
       chars[i - 1] == ',' ||
       chars[i - 1] == ':'
     if at_tok_start {
+      if c == '\'' {
+        in_sq = true
+        i += 1
+        continue
+      }
+      if c == '"' {
+        in_dq = true
+        i += 1
+        continue
+      }
       if c == '&' {
         return true
       }
-      if c == '*' && i + 1 < n && chars[i + 1] != ' ' && chars[i + 1] != '/' &&
+      if c == '*' && i + 1 < n && chars[i + 1] != ' ' && chars[i + 1] != '\t' &&
+        chars[i + 1] != '/' &&
         chars[i + 1] != '*' && chars[i + 1] != ',' && chars[i + 1] != ']' {
         // YAML alias `*anchor` (not bare glob `*` or `**`)
         return true
@@ -552,7 +562,7 @@ fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
     }
     i += 1
   }
-  false
+  in_sq || in_dq
 }
 
 ///|
@@ -620,7 +630,11 @@ fn parse_yaml_flow_seq_strict(raw : String) -> Result[Array[String], String] {
       }
       i += 1
     }
-    let tok = raw[start:i].to_owned().trim().to_owned()
+    let tok_buf = StringBuilder()
+    for k = start; k < i; k = k + 1 {
+      tok_buf.write_char(chars[k])
+    }
+    let tok = tok_buf.to_string().trim().to_owned()
     if tok.is_empty() {
       return Err("empty entry in pnpm-workspace.yaml flow sequence")
     }
@@ -1847,7 +1861,8 @@ fn matches_workspace_patterns(
   let mut matched = false
   for raw_pat in patterns {
     if glob_ops.val >= MaxSnapshotGlobOps {
-      return matched
+      // Fail closed: conservatively keep candidate blast-radius edges if glob budget exhausts
+      return true
     }
     glob_ops.val += 1
     if raw_pat.has_prefix("!") {
@@ -2024,7 +2039,8 @@ fn resolve_polyglot_manifests(
     edges.push((src, dst))
   }
 
-  // 1. JS/TS edges
+  // 1. JS/TS edges (memoize `(ws_dir, dst_dir)` workspace glob matches per snapshot)
+  let ws_match_cache : Map[String, Bool] = Map([])
   for entry in js_records {
     let rel_dir = entry.0
     let mf_rel = entry.1
@@ -2053,9 +2069,21 @@ fn resolve_polyglot_manifests(
               let allowed = match anc_ws {
                 None => true
                 Some((ws_dir, pats)) =>
-                  pats.is_empty() ||
-                  dst_dir == ws_dir ||
-                  matches_workspace_patterns(ws_dir, dst_dir, pats, glob_ops)
+                  if pats.is_empty() || dst_dir == ws_dir {
+                    true
+                  } else {
+                    let ckey = "\{ws_dir}\u0000\{dst_dir}"
+                    match ws_match_cache.get(ckey) {
+                      Some(v) => v
+                      None => {
+                        let v = matches_workspace_patterns(
+                          ws_dir, dst_dir, pats, glob_ops,
+                        )
+                        ws_match_cache[ckey] = v
+                        v
+                      }
+                    }
+                  }
               }
               if allowed {
                 push_edge(edges, src_pkg, dst_pkg)

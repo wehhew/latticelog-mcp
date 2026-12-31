@@ -4295,6 +4295,7 @@ async fn inject_targets_into_engine(
   intents : Array[String],
   use_git_state : Bool,
   pkg_by_dir_override~ : Map[String, String]? = None,
+  extra_pkg_by_dir~ : Map[String, String]? = None,
   deleted_targets~ : Map[String, Bool]? = None,
 ) -> Result[Int32, String] {
   let mut added_count : Int32 = 0
@@ -4449,11 +4450,15 @@ async fn inject_targets_into_engine(
       is_secret_path(final_rel) ||
       is_protected_path(final_rel)
 
-    // Dynamic O(depth) package ownership for BOTH target path and canonical symlink destination
+    // Dynamic O(depth) package ownership for BOTH target path and canonical symlink destination,
+    // unioned with `extra_pkg_by_dir` (pre-existing/HEAD package boundaries) so newly-added decoy
+    // manifests in subdirectories can NEVER shadow parent package blast-radius ownership!
     let mut target_in_pkg = false
+    let mut active_norm_pkg : String? = None
     match
       lookup_owning_pkg(norm_p, init_outside, active_pkg_by_dir, snap.auto_clean_dirs) {
       Some(pkg) => {
+        active_norm_pkg = Some(pkg)
         add_fact_safe("FileInPkg", [Str(norm_p), Str(pkg)])
         if pkg != RootSentinelPkg {
           target_in_pkg = true
@@ -4461,10 +4466,28 @@ async fn inject_targets_into_engine(
       }
       None => ()
     }
+    match extra_pkg_by_dir {
+      Some(head_pbd) =>
+        match
+          lookup_owning_pkg(norm_p, init_outside, head_pbd, snap.auto_clean_dirs) {
+          Some(pkg) => {
+            if active_norm_pkg != Some(pkg) {
+              add_fact_safe("FileInPkg", [Str(norm_p), Str(pkg)])
+            }
+            if pkg != RootSentinelPkg {
+              target_in_pkg = true
+            }
+          }
+          None => ()
+        }
+      None => ()
+    }
     if !any_outside && final_rel != norm_p {
+      let mut active_final_pkg : String? = None
       match
         lookup_owning_pkg(final_rel, false, active_pkg_by_dir, snap.auto_clean_dirs) {
         Some(pkg) => {
+          active_final_pkg = Some(pkg)
           add_fact_safe("FileInPkg", [Str(final_rel), Str(pkg)])
           // Also associate the symlink target itself so ReleaseImpact/TransitiveDepImpact fire!
           add_fact_safe("FileInPkg", [Str(norm_p), Str(pkg)])
@@ -4474,10 +4497,28 @@ async fn inject_targets_into_engine(
         }
         None => ()
       }
+      match extra_pkg_by_dir {
+        Some(head_pbd) =>
+          match
+            lookup_owning_pkg(final_rel, false, head_pbd, snap.auto_clean_dirs) {
+            Some(pkg) => {
+              if active_final_pkg != Some(pkg) {
+                add_fact_safe("FileInPkg", [Str(final_rel), Str(pkg)])
+                add_fact_safe("FileInPkg", [Str(norm_p), Str(pkg)])
+              }
+              if pkg != RootSentinelPkg {
+                target_in_pkg = true
+              }
+            }
+            None => ()
+          }
+        None => ()
+      }
     }
     if !any_outside && op_kind != "read" && rt.contains("\\") {
       let unesc_rel = collapse_rel_path(norm_slash(strip_posix_backslashes(rt)))
       if !unesc_rel.is_empty() && unesc_rel != norm_p {
+        let mut active_unesc_pkg : String? = None
         match
           lookup_owning_pkg(
             unesc_rel,
@@ -4487,8 +4528,24 @@ async fn inject_targets_into_engine(
           ) {
           Some(pkg) =>
             if pkg != RootSentinelPkg {
+              active_unesc_pkg = Some(pkg)
               add_fact_safe("FileInPkg", [Str(norm_p), Str(pkg)])
               target_in_pkg = true
+            }
+          None => ()
+        }
+        match extra_pkg_by_dir {
+          Some(head_pbd) =>
+            match
+              lookup_owning_pkg(unesc_rel, false, head_pbd, snap.auto_clean_dirs) {
+              Some(pkg) =>
+                if pkg != RootSentinelPkg {
+                  if active_unesc_pkg != Some(pkg) {
+                    add_fact_safe("FileInPkg", [Str(norm_p), Str(pkg)])
+                  }
+                  target_in_pkg = true
+                }
+              None => ()
             }
           None => ()
         }
@@ -5389,10 +5446,11 @@ async fn prepare_audit_diff_engine(
   }
 
   // Always force-refresh manifest snapshot on L3 post-audit.
-  // When root guard policy was modified/deleted, gate BFS with HEAD's trusted
-  // `ignore_manifest_dirs` (or `[]` fail-closed if git HEAD is unavailable).
+  // When root guard policy was modified/deleted, gate BFS & auto-clean exemptions with HEAD's
+  // trusted `ignore_manifest_dirs` and `auto_clean_ignored_dirs` (or `[]` fail-closed if git HEAD is unavailable).
   let (snap, cache_hit) = if policy_file_changed {
     let trusted_ignore_dirs : Array[String] = []
+    let trusted_auto_clean_dirs : Array[String] = []
     if can_use_head_git {
       for fname in [".guard-policy.json", ".guard-release.json"] {
         let (htxt_opt, _) = read_git_head_manifest_bounded(
@@ -5403,12 +5461,18 @@ async fn prepare_audit_diff_engine(
         match htxt_opt {
           Some(txt) =>
             match parse_guard_policy_strict(txt) {
-              Ok((_, _, ign)) =>
+              Ok((ac, _, ign)) => {
+                for d in ac {
+                  if !trusted_auto_clean_dirs.contains(d) {
+                    trusted_auto_clean_dirs.push(d)
+                  }
+                }
                 for d in ign {
                   if !trusted_ignore_dirs.contains(d) {
                     trusted_ignore_dirs.push(d)
                   }
                 }
+              }
               Err(_) => ()
             }
           None => ()
@@ -5419,6 +5483,7 @@ async fn prepare_audit_diff_engine(
       ws_real_norm,
       prev_snap_opt,
       ignore_dirs_override=Some(trusted_ignore_dirs),
+      auto_clean_dirs_override=Some(trusted_auto_clean_dirs),
     )
     (s, false)
   } else {
@@ -5440,7 +5505,11 @@ async fn prepare_audit_diff_engine(
 
   // Union pre-execution snapshot facts (if cached) so container-side deletion/emptying
   // of `moon.pkg` or `.guard-policy.json` cannot erase blast-radius edges during audit_diff!
+  // Also track `head_pkg_by_dir` (pre-existing / HEAD package boundaries only, excluding newly-added
+  // working-tree decoy manifests) so dropping `packages/core/src/moon.pkg` can NEVER shadow
+  // `FileInPkg` ownership for `packages/core`!
   let merged_pkg_by_dir : Map[String, String] = Map([])
+  let head_pkg_by_dir : Map[String, String] = Map([])
   for k, v in snap.pkg_by_dir {
     merged_pkg_by_dir[k] = v
   }
@@ -5457,6 +5526,7 @@ async fn prepare_audit_diff_engine(
         }
       }
       for k, v in prev.pkg_by_dir {
+        head_pkg_by_dir[k] = v
         if merged_pkg_by_dir.get(k) is None {
           merged_pkg_by_dir[k] = v
         }
@@ -5500,11 +5570,15 @@ async fn prepare_audit_diff_engine(
       }
     }
     for _, rec in snap.manifest_records {
+      let is_changed = changed_mf_set.contains(ascii_lower(rec.rel_path))
       match rec.parsed {
         ModOk(m) => merged_modules.push((rec.rel_dir, m))
         PkgOk(pkg_name, raw_imports) => {
           merged_existing_pkgs[pkg_name] = true
           merged_pkg_imports.push((pkg_name, raw_imports))
+          if !is_changed {
+            head_pkg_by_dir[rec.rel_dir] = pkg_name
+          }
         }
         JsPkgOk(_)
         | PnpmWorkspaceOk(_)
@@ -5512,7 +5586,7 @@ async fn prepare_audit_diff_engine(
         | PyProjectOk(_)
         | GoModOk(_)
         | GoWorkOk(_) =>
-          if !changed_mf_set.contains(ascii_lower(rec.rel_path)) {
+          if !is_changed {
             head_polyglot_records.push((rec.rel_dir, rec.rel_path, rec.parsed))
           }
         _ => ()
@@ -5566,6 +5640,7 @@ async fn prepare_audit_diff_engine(
               ModOk(mod_name) => merged_modules.push((rel_dir, mod_name))
               PkgOk(pkg_name, raw_imports) => {
                 merged_pkg_by_dir[rel_dir] = pkg_name
+                head_pkg_by_dir[rel_dir] = pkg_name
                 merged_existing_pkgs[pkg_name] = true
                 merged_pkg_imports.push((pkg_name, raw_imports))
               }
@@ -5623,10 +5698,15 @@ async fn prepare_audit_diff_engine(
         )
         resolve_polyglot_manifests(
           head_polyglot_records,
-          merged_pkg_by_dir,
+          head_pkg_by_dir,
           merged_declared_names,
           recovered_polyglot_edges,
         )
+        for k, v in head_pkg_by_dir {
+          if merged_pkg_by_dir.get(k) is None {
+            merged_pkg_by_dir[k] = v
+          }
+        }
         for _, edges in recovered_polyglot_edges {
           for edge in edges {
             let _ = staged.add_fact("PkgDep", [Str(edge.0), Str(edge.1)]) catch {
@@ -5691,6 +5771,11 @@ async fn prepare_audit_diff_engine(
         [],
         false,
         pkg_by_dir_override=Some(merged_pkg_by_dir),
+        extra_pkg_by_dir=if head_pkg_by_dir.is_empty() {
+          None
+        } else {
+          Some(head_pkg_by_dir)
+        },
         deleted_targets=Some(deleted_targets),
       ) {
       Ok(_) => ()
