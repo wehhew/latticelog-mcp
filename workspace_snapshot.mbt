@@ -29,7 +29,13 @@ const SmallRepoFullHashThreshold : Int = 64
 priv enum ParsedManifest {
   ModOk(String)
   PkgOk(String, Array[String])
-  PolicyOk(Array[String], Array[String])
+  PolicyOk(Array[String], Array[String], Array[String])
+  JsPkgOk(JsManifestData)
+  PnpmWorkspaceOk(Array[String])
+  CargoOk(CargoManifestData)
+  PyProjectOk(PyManifestData)
+  GoModOk(GoModData)
+  GoWorkOk(GoWorkData)
   ParseFailed
 }
 
@@ -52,13 +58,16 @@ priv struct WorkspaceSnapshot {
   dir_paths : Array[String]
   recently_changed : Map[String, Bool]
   last_good_deps : Map[String, Array[(String, String)]]
+  last_good_declared_names : Map[String, Array[(String, String)]]
   last_good_modules : Map[String, (String, String)]
   last_good_auto_clean : Map[String, Array[String]]
   last_good_release_pkgs : Map[String, Array[String]]
+  last_good_ignore_manifest_dirs : Map[String, Array[String]]
   all_pkg_deps : Array[(String, String)]
   pkg_by_dir : Map[String, String]
   auto_clean_dirs : Array[String]
   release_pkgs : Array[String]
+  ignore_manifest_dirs : Array[String]
   corrupt_manifests : Array[(String, String)]
   snapshot_rev : Int64
   snapshot_engine : @latticelog.Engine?
@@ -607,7 +616,7 @@ fn parse_moon_pkg_strict(
 /// Strict `.guard-policy.json` / `.guard-release.json` parser.
 fn parse_guard_policy_strict(
   text : String,
-) -> Result[(Array[String], Array[String]), String] {
+) -> Result[(Array[String], Array[String], Array[String]), String] {
   let parsed = @json.parse(strip_utf8_bom(text)) catch {
     err => return Err("invalid JSON in guard policy: \{err}")
   }
@@ -616,6 +625,7 @@ fn parse_guard_policy_strict(
   }
   let auto_clean : Array[String] = []
   let release_pkgs : Array[String] = []
+  let ignore_manifest_dirs : Array[String] = []
   match m.get("auto_clean_ignored_dirs") {
     None => ()
     Some(Array(arr)) =>
@@ -646,7 +656,25 @@ fn parse_guard_policy_strict(
       }
     Some(_) => return Err("public_release_pkgs must be an array")
   }
-  Ok((auto_clean, release_pkgs))
+  match m.get("ignore_manifest_dirs") {
+    None => ()
+    Some(Array(arr)) =>
+      for it in arr {
+        match it {
+          String(s) =>
+            match validate_ignore_manifest_dir(s) {
+              Ok(clean) =>
+                if !ignore_manifest_dirs.contains(clean) {
+                  ignore_manifest_dirs.push(clean)
+                }
+              Err(e) => return Err(e)
+            }
+          _ => return Err("ignore_manifest_dirs entries must be strings")
+        }
+      }
+    Some(_) => return Err("ignore_manifest_dirs must be an array")
+  }
+  Ok((auto_clean, release_pkgs, ignore_manifest_dirs))
 }
 
 ///|
@@ -660,6 +688,7 @@ fn is_skipped_manifest_dir(name : String) -> Bool {
   name == ".venv" ||
   name == "venv" ||
   name == "vendor" ||
+  name == "coverage" ||
   name == "__pycache__"
 }
 
@@ -699,20 +728,26 @@ async fn parallel_for_indices(
 }
 
 ///|
-/// Concurrent level-by-level BFS discovering ONLY manifest files (`moon.mod`, `moon.mod.json`,
-/// `moon.pkg`, `moon.pkg.json`) and recording directory `ctime`s.
+/// Concurrent level-by-level BFS discovering ONLY manifest files (`moon.mod*`, `moon.pkg*`,
+/// `package.json`, `pnpm-workspace.yaml`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `go.work`)
+/// and recording directory `ctime`s.
 /// Uses `DirectoryEntry.is_dir` (guaranteed non-symlink by `moonbitlang/core/async/fs`) so
-/// symlinked directories are never traversed and zero ordinary `.mbt` files are opened.
-/// When `known_dirs_opt` is `Some(known)`, subdirectories already tracked in `known` are NOT
-/// re-descended (they are checked independently in O(1) via flat `dir_ctimes`).
+/// symlinked directories are never traversed and zero ordinary source files are opened.
+/// Directories matching `ignore_manifest_dirs` are never descended.
 async fn discover_moon_manifests_from_frontier(
   ws_real : String,
   initial_frontier : Array[String],
   known_dirs_opt : Map[String, (Int64, Int32)]?,
+  ignore_manifest_dirs : Array[String],
   out_manifests : Array[(String, String)],
   out_dir_ctimes : Map[String, (Int64, Int32)],
 ) -> Unit {
-  let mut frontier : Array[String] = initial_frontier
+  let mut frontier : Array[String] = []
+  for d in initial_frontier {
+    if d.is_empty() || !is_ignored_manifest_dir_path(d, ignore_manifest_dirs) {
+      frontier.push(d)
+    }
+  }
   while !frontier.is_empty() {
     let batch = frontier
     let n = batch.length()
@@ -750,16 +785,16 @@ async fn discover_moon_manifests_from_frontier(
             if is_skipped_manifest_dir(name) {
               continue
             }
-            if name == "moon.mod" ||
-              name == "moon.mod.json" ||
-              name == "moon.pkg" ||
-              name == "moon.pkg.json" {
+            if is_discovered_manifest_name(name) {
               local_mfs.push(name)
             } else if entry.is_dir {
               let child_rel = if rel_dir.is_empty() {
                 name
               } else {
                 "\{rel_dir}/\{name}"
+              }
+              if is_ignored_manifest_dir_path(child_rel, ignore_manifest_dirs) {
+                continue
               }
               let already_known = match known_dirs_opt {
                 Some(known) => known.contains(child_rel)
@@ -897,25 +932,7 @@ async fn read_and_parse_manifest(
         parsed: ParseFailed,
       }
   }
-  let base = basename_posix(mf_rel)
-  let parsed : ParsedManifest = if base == ".guard-policy.json" ||
-    base == ".guard-release.json" {
-    match parse_guard_policy_strict(txt) {
-      Ok((ac, rp)) => PolicyOk(ac, rp)
-      Err(_) => ParseFailed
-    }
-  } else if base == "moon.mod" || base == "moon.mod.json" {
-    match parse_moon_mod_strict(txt, base == "moon.mod.json") {
-      Ok(mod_name) => ModOk(mod_name)
-      Err(_) => ParseFailed
-    }
-  } else {
-    let pkg_name = if rel_dir.is_empty() { "root" } else { rel_dir }
-    match parse_moon_pkg_strict(txt, base == "moon.pkg.json") {
-      Ok(raw_imports) => PkgOk(pkg_name, raw_imports)
-      Err(_) => ParseFailed
-    }
-  }
+  let parsed = parse_manifest_text(rel_dir, mf_rel, txt)
   { rel_dir, rel_path: mf_rel, ctime_sec, ctime_nsec, content_hash, parsed }
 }
 
@@ -928,15 +945,11 @@ priv enum FreshnessResult {
 
 ///|
 /// Fast concurrent `"auto"` freshness check:
-/// 1. Checks 6 fixed root manifest paths for newly created root policies/manifests.
-/// 2. Checks O(depth) ancestor directories of current request targets for newly created manifests.
-/// 3. Checks all tracked manifests concurrently across `SnapshotIoWorkers`:
-///    - For small repos (`<= SmallRepoFullHashThreshold`) or manifests in `snap.recently_changed`,
-///      verifies `@fs.kind(..., follow_symlink=false)` + FNV-1a raw-byte fingerprint (100% immune
-///      to sub-millisecond same-tick in-place edits).
-///    - For large repos, executes a single non-following `@fs.ctime(abs_p, follow_symlink=false)`
-///      (`statx(AT_SYMLINK_NOFOLLOW)`, 0 `openat`s), catching edits, deletions, chmod, utimes,
-///      and symlink replacement with minimal latency.
+/// 1. Checks fixed root manifest paths (MoonBit + polyglot + guard policy) for newly created files.
+/// 2. Checks O(depth) ancestor directories of current request targets (skipping `ignore_manifest_dirs`).
+/// 3. Checks all tracked manifests concurrently across `SnapshotIoWorkers`.
+///    Any change/deletion of `.guard-policy.json` or `.guard-release.json` triggers full discovery
+///    so `ignore_manifest_dirs` edits immediately re-scan cleanly.
 async fn check_snapshot_freshness(
   ws_real : String,
   snap : WorkspaceSnapshot,
@@ -945,7 +958,8 @@ async fn check_snapshot_freshness(
   // 1. Check fixed root manifest files in case one was newly created since last build
   for root_mf in [
     ".guard-policy.json", ".guard-release.json", "moon.mod", "moon.mod.json",
-    "moon.pkg", "moon.pkg.json",
+    "moon.pkg", "moon.pkg.json", "package.json", "pnpm-workspace.yaml",
+    "Cargo.toml", "pyproject.toml", "go.mod", "go.work",
   ] {
     if !snap.manifest_records.contains(root_mf) {
       let k_opt : @fs.FileKind? = try {
@@ -968,16 +982,22 @@ async fn check_snapshot_freshness(
     while !cur.is_empty() && cur != "." {
       if checked_dirs.get(cur) is None {
         checked_dirs[cur] = true
-        for mf in ["moon.pkg", "moon.pkg.json", "moon.mod", "moon.mod.json"] {
-          let cand_rel = "\{cur}/\{mf}"
-          if !snap.manifest_records.contains(cand_rel) {
-            let k_opt : @fs.FileKind? = try {
-              Some(@fs.kind("\{ws_real}/\{cand_rel}", follow_symlink=false))
-            } catch {
-              _ => None
-            }
-            if k_opt is Some(_) {
-              return NeedsFullDiscovery
+        if !is_ignored_manifest_dir_path(cur, snap.ignore_manifest_dirs) {
+          for mf in [
+            "moon.pkg", "moon.pkg.json", "moon.mod", "moon.mod.json",
+            "package.json", "pnpm-workspace.yaml", "Cargo.toml",
+            "pyproject.toml", "go.mod", "go.work",
+          ] {
+            let cand_rel = "\{cur}/\{mf}"
+            if !snap.manifest_records.contains(cand_rel) {
+              let k_opt : @fs.FileKind? = try {
+                Some(@fs.kind("\{ws_real}/\{cand_rel}", follow_symlink=false))
+              } catch {
+                _ => None
+              }
+              if k_opt is Some(_) {
+                return NeedsFullDiscovery
+              }
             }
           }
         }
@@ -1058,9 +1078,17 @@ async fn check_snapshot_freshness(
   let deleted : Array[String] = []
   for i = 0; i < n; i = i + 1 {
     if states[i] == 1 {
-      modified.push(paths[i])
+      let p = paths[i]
+      if p == ".guard-policy.json" || p == ".guard-release.json" {
+        return NeedsFullDiscovery
+      }
+      modified.push(p)
     } else if states[i] == 2 {
-      deleted.push(paths[i])
+      let p = paths[i]
+      if p == ".guard-policy.json" || p == ".guard-release.json" {
+        return NeedsFullDiscovery
+      }
+      deleted.push(p)
     }
   }
   if modified.is_empty() && deleted.is_empty() {
@@ -1085,15 +1113,20 @@ fn assemble_workspace_snapshot(
     None => 0L
   }
   let last_good_deps : Map[String, Array[(String, String)]] = Map([])
+  let last_good_declared_names : Map[String, Array[(String, String)]] = Map([])
   let last_good_modules : Map[String, (String, String)] = Map([])
   let last_good_auto_clean : Map[String, Array[String]] = Map([])
   let last_good_release_pkgs : Map[String, Array[String]] = Map([])
+  let last_good_ignore_manifest_dirs : Map[String, Array[String]] = Map([])
 
   // Carry over prior known-good maps so corrupting a manifest preserves old edges/policy
   match prev_opt {
     Some(prev) => {
       for k, v in prev.last_good_deps {
         last_good_deps[k] = v
+      }
+      for k, v in prev.last_good_declared_names {
+        last_good_declared_names[k] = v
       }
       for k, v in prev.last_good_modules {
         last_good_modules[k] = v
@@ -1103,6 +1136,9 @@ fn assemble_workspace_snapshot(
       }
       for k, v in prev.last_good_release_pkgs {
         last_good_release_pkgs[k] = v
+      }
+      for k, v in prev.last_good_ignore_manifest_dirs {
+        last_good_ignore_manifest_dirs[k] = v
       }
     }
     None => ()
@@ -1121,35 +1157,44 @@ fn assemble_workspace_snapshot(
   dir_paths.sort()
 
   let pkg_by_dir : Map[String, String] = Map([])
+  let declared_name_to_pkg : Map[String, String] = Map([])
   let auto_clean_dirs : Array[String] = []
-  let release_pkgs : Array[String] = []
+  let raw_release_pkgs : Array[String] = []
+  let ignore_manifest_dirs : Array[String] = []
   let corrupt_manifests : Array[(String, String)] = []
   let modules : Array[(String, String)] = []
   let existing_pkgs : Map[String, Bool] = Map([])
   let valid_pkg_imports : Array[(String, String, String, Array[String])] = []
+  let polyglot_records : Array[(String, String, ParsedManifest)] = []
   let corrupt_pkg_manifests : Array[(String, String)] = []
   let active_policy_keys : Map[String, Bool] = Map([])
   let active_mod_keys : Map[String, Bool] = Map([])
   let active_pkg_keys : Map[String, Bool] = Map([])
 
+  // Pass 1: process root policy files first so `ignore_manifest_dirs` is known
   for mf_rel in manifest_paths {
     guard manifest_records.get(mf_rel) is Some(rec) else { continue }
-    let rel_dir = rec.rel_dir
     let base = basename_posix(mf_rel)
     if base == ".guard-policy.json" || base == ".guard-release.json" {
       active_policy_keys[mf_rel] = true
       match rec.parsed {
-        PolicyOk(ac, rp) => {
+        PolicyOk(ac, rp, ign) => {
           last_good_auto_clean[mf_rel] = ac
           last_good_release_pkgs[mf_rel] = rp
+          last_good_ignore_manifest_dirs[mf_rel] = ign
           for d in ac {
             if !auto_clean_dirs.contains(d) {
               auto_clean_dirs.push(d)
             }
           }
           for r in rp {
-            if !release_pkgs.contains(r) {
-              release_pkgs.push(r)
+            if !raw_release_pkgs.contains(r) {
+              raw_release_pkgs.push(r)
+            }
+          }
+          for idir in ign {
+            if !ignore_manifest_dirs.contains(idir) {
+              ignore_manifest_dirs.push(idir)
             }
           }
         }
@@ -1161,13 +1206,33 @@ fn assemble_workspace_snapshot(
             }
           }
           for r in last_good_release_pkgs.get(mf_rel).unwrap_or([]) {
-            if !release_pkgs.contains(r) {
-              release_pkgs.push(r)
+            if !raw_release_pkgs.contains(r) {
+              raw_release_pkgs.push(r)
+            }
+          }
+          for idir in last_good_ignore_manifest_dirs.get(mf_rel).unwrap_or([]) {
+            if !ignore_manifest_dirs.contains(idir) {
+              ignore_manifest_dirs.push(idir)
             }
           }
         }
       }
-    } else if base == "moon.mod" || base == "moon.mod.json" {
+    }
+  }
+
+  // Pass 2: process MoonBit and polyglot manifests (skipping any inside `ignore_manifest_dirs`)
+  for mf_rel in manifest_paths {
+    guard manifest_records.get(mf_rel) is Some(rec) else { continue }
+    let rel_dir = rec.rel_dir
+    let base = basename_posix(mf_rel)
+    if base == ".guard-policy.json" || base == ".guard-release.json" {
+      continue
+    }
+    if !rel_dir.is_empty() &&
+      is_ignored_manifest_dir_path(rel_dir, ignore_manifest_dirs) {
+      continue
+    }
+    if base == "moon.mod" || base == "moon.mod.json" {
       active_mod_keys[mf_rel] = true
       match rec.parsed {
         ModOk(mod_name) => {
@@ -1195,6 +1260,59 @@ fn assemble_workspace_snapshot(
           corrupt_pkg_manifests.push((rel_dir, mf_rel))
         }
       }
+    } else if is_discovered_manifest_name(base) {
+      active_pkg_keys[mf_rel] = true
+      let pkg_id = dir_to_pkg_id(rel_dir)
+      match rec.parsed {
+        JsPkgOk(js) => {
+          polyglot_records.push((rel_dir, mf_rel, rec.parsed))
+          match js.pkg_name {
+            Some(nm) => last_good_declared_names[mf_rel] = [(nm, pkg_id)]
+            None => last_good_declared_names[mf_rel] = []
+          }
+        }
+        CargoOk(c) => {
+          polyglot_records.push((rel_dir, mf_rel, rec.parsed))
+          match c.pkg_name {
+            Some(nm) => last_good_declared_names[mf_rel] = [(nm, pkg_id)]
+            None => last_good_declared_names[mf_rel] = []
+          }
+        }
+        PyProjectOk(py) => {
+          polyglot_records.push((rel_dir, mf_rel, rec.parsed))
+          let names : Array[(String, String)] = []
+          match py.pkg_name {
+            Some(raw_nm) => {
+              names.push((raw_nm, pkg_id))
+              match py.norm_name {
+                Some(nm) => names.push((nm, pkg_id))
+                None => ()
+              }
+            }
+            None => ()
+          }
+          last_good_declared_names[mf_rel] = names
+        }
+        GoModOk(gm) => {
+          polyglot_records.push((rel_dir, mf_rel, rec.parsed))
+          last_good_declared_names[mf_rel] = [(gm.mod_path, pkg_id)]
+        }
+        PnpmWorkspaceOk(_) | GoWorkOk(_) =>
+          polyglot_records.push((rel_dir, mf_rel, rec.parsed))
+        _ => {
+          corrupt_manifests.push((rel_dir, mf_rel))
+          corrupt_pkg_manifests.push((rel_dir, mf_rel))
+          // Preserve prior pkg_by_dir ownership on corruption so FileInPkg stays intact
+          match prev_opt {
+            Some(prev) =>
+              match prev.pkg_by_dir.get(rel_dir) {
+                Some(old_pkg) => pkg_by_dir[rel_dir] = old_pkg
+                None => ()
+              }
+            None => ()
+          }
+        }
+      }
     }
   }
 
@@ -1208,6 +1326,7 @@ fn assemble_workspace_snapshot(
   for k in stale_policy_keys {
     last_good_auto_clean.remove(k)
     last_good_release_pkgs.remove(k)
+    last_good_ignore_manifest_dirs.remove(k)
   }
   let stale_mod_keys : Array[String] = []
   for k, _ in last_good_modules {
@@ -1226,6 +1345,15 @@ fn assemble_workspace_snapshot(
   }
   for k in stale_pkg_keys {
     last_good_deps.remove(k)
+  }
+  let stale_name_keys : Array[String] = []
+  for k, _ in last_good_declared_names {
+    if active_pkg_keys.get(k) is None {
+      stale_name_keys.push(k)
+    }
+  }
+  for k in stale_name_keys {
+    last_good_declared_names.remove(k)
   }
 
   // Resolve PkgDep edges (valid manifests overwrite last_good_deps; corrupt keep last_good_deps!)
@@ -1258,16 +1386,48 @@ fn assemble_workspace_snapshot(
     last_good_deps[mf_rel] = edges
   }
 
+  // Resolve all polyglot (JS/TS, Rust, Python, Go) edges via unified pure resolver
+  let polyglot_edges_by_mf : Map[String, Array[(String, String)]] = Map([])
+  resolve_polyglot_manifests(
+    polyglot_records,
+    pkg_by_dir,
+    declared_name_to_pkg,
+    polyglot_edges_by_mf,
+  )
+  for mf_rel, edges in polyglot_edges_by_mf {
+    for edge in edges {
+      add_dep_edge(edge.0, edge.1)
+    }
+    last_good_deps[mf_rel] = edges
+  }
+
   for cp in corrupt_pkg_manifests {
     let mf_rel = cp.1
     for edge in last_good_deps.get(mf_rel).unwrap_or([]) {
       add_dep_edge(edge.0, edge.1)
+    }
+    for pair in last_good_declared_names.get(mf_rel).unwrap_or([]) {
+      record_declared_pkg_name(declared_name_to_pkg, pair.0, pair.1)
+    }
+  }
+
+  // Resolve `public_release_pkgs` supporting both directory path AND unique declared package name
+  let release_pkgs : Array[String] = []
+  for r in raw_release_pkgs {
+    if !release_pkgs.contains(r) {
+      release_pkgs.push(r)
+    }
+    match declared_name_to_pkg.get(r) {
+      Some(mapped_pkg) if !mapped_pkg.is_empty() &&
+        !release_pkgs.contains(mapped_pkg) => release_pkgs.push(mapped_pkg)
+      _ => ()
     }
   }
 
   all_pkg_deps.sort()
   auto_clean_dirs.sort()
   release_pkgs.sort()
+  ignore_manifest_dirs.sort()
   corrupt_manifests.sort()
 
   // Construct a fresh immutable base Engine with ONLY static manifest facts
@@ -1302,13 +1462,16 @@ fn assemble_workspace_snapshot(
     dir_paths,
     recently_changed,
     last_good_deps,
+    last_good_declared_names,
     last_good_modules,
     last_good_auto_clean,
     last_good_release_pkgs,
+    last_good_ignore_manifest_dirs,
     all_pkg_deps,
     pkg_by_dir,
     auto_clean_dirs,
     release_pkgs,
+    ignore_manifest_dirs,
     corrupt_manifests,
     snapshot_rev: prev_rev + 1L,
     snapshot_engine,
@@ -1324,10 +1487,11 @@ async fn build_workspace_snapshot(
   ws_real_norm : String,
   prev_opt : WorkspaceSnapshot?,
 ) -> WorkspaceSnapshot {
-  let discovered : Array[(String, String)] = []
+  let manifest_records : Map[String, ManifestRecord] = Map([])
   let dir_ctimes : Map[String, (Int64, Int32)] = Map([])
+  let ignore_manifest_dirs : Array[String] = []
 
-  // 1. Check root policy manifests (`.guard-policy.json`, `.guard-release.json`)
+  // 1. Read & parse root policy manifests FIRST so `ignore_manifest_dirs` gates BFS discovery
   for fname in [".guard-policy.json", ".guard-release.json"] {
     let abs_p = "\{ws_real_norm}/\{fname}"
     let k_opt : @fs.FileKind? = try {
@@ -1336,15 +1500,38 @@ async fn build_workspace_snapshot(
       _ => None
     }
     if k_opt is Some(_) {
-      discovered.push(("", fname))
+      let rec = read_and_parse_manifest(ws_real_norm, "", fname)
+      manifest_records[rec.rel_path] = rec
+      match rec.parsed {
+        PolicyOk(_, _, ign) =>
+          for d in ign {
+            if !ignore_manifest_dirs.contains(d) {
+              ignore_manifest_dirs.push(d)
+            }
+          }
+        _ =>
+          match prev_opt {
+            Some(prev) =>
+              for d in prev.last_good_ignore_manifest_dirs
+                .get(fname)
+                .unwrap_or([]) {
+                if !ignore_manifest_dirs.contains(d) {
+                  ignore_manifest_dirs.push(d)
+                }
+              }
+            None => ()
+          }
+      }
     }
   }
 
-  // 2. Parallel BFS discovery of all `moon.mod*` and `moon.pkg*` manifests
+  // 2. Parallel BFS discovery of all MoonBit & polyglot manifests (skipping `ignore_manifest_dirs`)
+  let discovered : Array[(String, String)] = []
   discover_moon_manifests_from_frontier(
     ws_real_norm,
     [""],
     None,
+    ignore_manifest_dirs,
     discovered,
     dir_ctimes,
   )
@@ -1358,7 +1545,6 @@ async fn build_workspace_snapshot(
       read_and_parse_manifest(ws_real_norm, pair.0, pair.1),
     )
   })
-  let manifest_records : Map[String, ManifestRecord] = Map([])
   for slot in parsed_slots {
     match slot {
       Some(rec) => manifest_records[rec.rel_path] = rec
@@ -1439,6 +1625,7 @@ async fn rebuild_snapshot_incremental(
       ws_real_norm,
       dirty_dirs,
       Some(prev.dir_ctimes),
+      prev.ignore_manifest_dirs,
       newly_discovered,
       new_dir_ctimes,
     )
@@ -1573,9 +1760,10 @@ async fn WorkspaceSnapshotCache::get_or_refresh(
 ///|
 /// O(path depth) longest-prefix package ownership lookup via `pkg_by_dir`.
 /// - Checks exact directory match FIRST so directory targets like `rm -r core` map to `"core"`.
-/// - Skips `*_test.mbt` / `*_wbtest.mbt` (prevents false blocks when pruning tests).
+/// - Skips polyglot test files (`*_test.mbt`, `*_wbtest.mbt`, `*.test.*`, `*.spec.*`, `*_test.go`,
+///   `test_*.py`, `*_test.py`, Rust `tests/*.rs`/`benches/*.rs`/`examples/*.rs`).
 /// - Skips files inside `auto_clean_dirs`.
-/// - Maps non-protected, non-secret rootless files (no root `moon.pkg`) to `"<repo-root>"`.
+/// - Maps non-protected, non-secret rootless files to `"<repo-root>"`.
 fn lookup_owning_pkg(
   rel_path : String,
   outside : Bool,
@@ -1587,7 +1775,7 @@ fn lookup_owning_pkg(
   }
   let clean = strip_trailing_slashes(norm_slash(rel_path))
   let base = basename_posix(clean)
-  if is_moon_test_file(base) {
+  if is_moon_test_file(base) || is_polyglot_test_file(clean, base) {
     return None
   }
   if is_in_auto_clean_dir(clean, auto_clean_dirs) {

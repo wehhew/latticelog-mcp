@@ -164,6 +164,25 @@ class ReleaseMatrixTests(unittest.TestCase):
                 sorted(staged_meta["optionalDependencies"].keys()),
                 EXPECTED_NPM_PKGS,
             )
+            for pkg_name in pkg_dirs:
+                notices = out_dir / "packages" / pkg_name / "THIRD_PARTY_NOTICES.md"
+                self.assertTrue(
+                    notices.is_file(),
+                    f"THIRD_PARTY_NOTICES.md missing from staged npm package {pkg_name}",
+                )
+
+    def test_third_party_notices_attribution_and_zero_extra_deps(self) -> None:
+        notices_path = REPO_ROOT / "THIRD_PARTY_NOTICES.md"
+        self.assertTrue(notices_path.is_file(), "THIRD_PARTY_NOTICES.md must exist at repo root")
+        notices = notices_path.read_text(encoding="utf-8")
+        self.assertIn("yuxuan-fan/moonmark", notices)
+        self.assertIn("MIT License", notices)
+        toml_src = (REPO_ROOT / "toml.mbt").read_text(encoding="utf-8")
+        self.assertIn("yuxuan-fan/moonmark", toml_src)
+        self.assertIn("MIT", toml_src)
+        mod_text = (REPO_ROOT / "moon.mod").read_text(encoding="utf-8")
+        self.assertIn('"wehhew/latticelog@0.2.2"', mod_text)
+        self.assertNotIn("moonmark", mod_text)
 
 
 if __name__ == "__main__":

@@ -566,7 +566,10 @@ fn is_secret_path(p : String) -> Bool {
     base == ".npmrc" ||
     base == ".pypirc" ||
     base == ".netrc" ||
-    base == ".pgpass" {
+    base == ".pgpass" ||
+    base == ".git-credentials" ||
+    base == ".yarnrc.yml" ||
+    base == "auth.toml" {
     return true
   }
   if base == "id_rsa" ||
@@ -588,6 +591,10 @@ fn is_secret_path(p : String) -> Bool {
   }
   if low == ".aws/credentials" ||
     low.has_suffix("/.aws/credentials") ||
+    low == ".cargo/credentials" ||
+    low.has_suffix("/.cargo/credentials") ||
+    low == ".cargo/credentials.toml" ||
+    low.has_suffix("/.cargo/credentials.toml") ||
     low == ".kube/config" ||
     low.has_suffix("/.kube/config") ||
     low == ".docker/config.json" ||
@@ -622,6 +629,16 @@ fn is_protected_path(p : String) -> Bool {
   base == "moon.mod.json" ||
   base == ".guard-policy.json" ||
   base == ".guard-release.json" ||
+  base == "package.json" ||
+  base == "pnpm-workspace.yaml" ||
+  base == "cargo.toml" ||
+  base == "pyproject.toml" ||
+  base == "go.mod" ||
+  base == "go.work" ||
+  base == "dockerfile" ||
+  base.has_prefix("dockerfile.") ||
+  base.has_suffix(".dockerfile") ||
+  base == ".gitlab-ci.yml" ||
   low == ".github/workflows" ||
   low.has_prefix(".github/workflows/") ||
   low.contains("/.github/workflows/") ||
@@ -2777,6 +2794,19 @@ fn looks_like_path_token(tok : String) -> Bool {
   tok.has_suffix(".pem") ||
   tok.has_suffix(".wasm") ||
   tok.has_suffix(".js") ||
+  tok.has_suffix(".ts") ||
+  tok.has_suffix(".tsx") ||
+  tok.has_suffix(".jsx") ||
+  tok.has_suffix(".mjs") ||
+  tok.has_suffix(".cjs") ||
+  tok.has_suffix(".rs") ||
+  tok.has_suffix(".toml") ||
+  tok.has_suffix(".py") ||
+  tok.has_suffix(".pyi") ||
+  tok.has_suffix(".go") ||
+  tok.has_suffix(".sum") ||
+  tok.has_suffix(".lock") ||
+  tok.has_suffix(".dockerfile") ||
   tok.has_suffix(".db") ||
   tok.has_suffix(".key") ||
   tok.has_suffix(".pfx") ||
@@ -4527,8 +4557,10 @@ async fn inject_targets_into_engine(
     }
     let has_api_sig = is_non_read &&
       (low_p.has_suffix(".mbti") ||
+      low_p.has_suffix(".d.ts") ||
       low_p.has_suffix("public_api.mbt") ||
       low_f.has_suffix(".mbti") ||
+      low_f.has_suffix(".d.ts") ||
       low_f.has_suffix("public_api.mbt"))
     if has_api_sig {
       add_fact_safe("TargetRiskSignal", [
@@ -4691,7 +4723,13 @@ fn is_manifest_file_path(p : String) -> Bool {
   base == "moon.mod" ||
   base == "moon.mod.json" ||
   base == ".guard-policy.json" ||
-  base == ".guard-release.json"
+  base == ".guard-release.json" ||
+  base == "package.json" ||
+  base == "pnpm-workspace.yaml" ||
+  base == "cargo.toml" ||
+  base == "pyproject.toml" ||
+  base == "go.mod" ||
+  base == "go.work"
 }
 
 ///|
@@ -5323,9 +5361,12 @@ async fn prepare_audit_diff_engine(
   }
 
   // Cold-process L3 manifest protection & read-only HEAD recovery:
-  // Defends against container deleting or emptying `moon.pkg*` / `moon.mod*` / `.guard-*.json`
-  // even when `audit_diff` runs in a fresh cold process with `prev_snap_opt == None`.
-  let changed_manifests : Array[(String, Bool)] = []
+  // Defends against container deleting or emptying MoonBit or polyglot manifests
+  // (`moon.pkg*` / `moon.mod*` / `.guard-*.json` / `package.json` / `pnpm-workspace.yaml` /
+  // `Cargo.toml` / `pyproject.toml` / `go.mod` / `go.work`) even when `audit_diff` runs
+  // in a fresh cold process with `prev_snap_opt == None`.
+  let mut policy_file_changed = false
+  let candidate_manifests : Array[(String, Bool)] = []
   let seen_changed_mf : Map[String, Bool] = Map([])
   for cp in changed_paths {
     let (np, init_out, trav) = normalize_path_against_ws(
@@ -5339,16 +5380,44 @@ async fn prepare_audit_diff_engine(
       is_manifest_file_path(np) &&
       !seen_changed_mf.contains(np) {
       seen_changed_mf[np] = true
+      let base_low = basename_posix(ascii_lower(np))
+      if base_low == ".guard-policy.json" || base_low == ".guard-release.json" {
+        policy_file_changed = true
+      }
       let is_del = deleted_targets.get(np) is Some(true) ||
         deleted_targets.get(cp) is Some(true)
-      changed_manifests.push((np, is_del))
+      candidate_manifests.push((np, is_del))
     }
+  }
+  let changed_manifests : Array[(String, Bool)] = []
+  for pair in candidate_manifests {
+    let np = pair.0
+    let base_low = basename_posix(ascii_lower(np))
+    let d_raw = dirname_posix(np)
+    let rel_dir = if d_raw == "." { "" } else { d_raw }
+    let is_root_policy = rel_dir.is_empty() &&
+      (base_low == ".guard-policy.json" || base_low == ".guard-release.json")
+    // Honor `ignore_manifest_dirs` ONLY when root guard policy itself was not modified
+    if !is_root_policy &&
+      !policy_file_changed &&
+      !rel_dir.is_empty() &&
+      is_ignored_manifest_dir_path(rel_dir, snap.ignore_manifest_dirs) {
+      continue
+    }
+    changed_manifests.push(pair)
   }
   if !changed_manifests.is_empty() {
     let can_use_head_git = changed_paths_opt is None || valid_git_dir is Some(_)
     let merged_modules : Array[(String, String)] = []
     let merged_existing_pkgs : Map[String, Bool] = Map([])
     let merged_pkg_imports : Array[(String, Array[String])] = []
+    let merged_polyglot_records : Array[(String, String, ParsedManifest)] = []
+    let recovered_raw_release_pkgs : Array[String] = []
+    for rpkg in snap.release_pkgs {
+      if !recovered_raw_release_pkgs.contains(rpkg) {
+        recovered_raw_release_pkgs.push(rpkg)
+      }
+    }
     for _, rec in snap.manifest_records {
       match rec.parsed {
         ModOk(m) => merged_modules.push((rec.rel_dir, m))
@@ -5356,6 +5425,13 @@ async fn prepare_audit_diff_engine(
           merged_existing_pkgs[pkg_name] = true
           merged_pkg_imports.push((pkg_name, raw_imports))
         }
+        JsPkgOk(_)
+        | PnpmWorkspaceOk(_)
+        | CargoOk(_)
+        | PyProjectOk(_)
+        | GoModOk(_)
+        | GoWorkOk(_) =>
+          merged_polyglot_records.push((rec.rel_dir, rec.rel_path, rec.parsed))
         _ => ()
       }
     }
@@ -5364,6 +5440,7 @@ async fn prepare_audit_diff_engine(
     }
 
     let mut recovered_any_head = false
+    let mut recovered_polyglot_head = false
     for pair in changed_manifests {
       let mf_rel = pair.0
       let is_del = pair.1
@@ -5427,27 +5504,36 @@ async fn prepare_audit_diff_engine(
           recovered_any_head = true
           if base == ".guard-policy.json" || base == ".guard-release.json" {
             match parse_guard_policy_strict(txt) {
-              Ok((_, rp)) =>
+              Ok((_, rp, _)) =>
                 for rpkg in rp {
+                  if !recovered_raw_release_pkgs.contains(rpkg) {
+                    recovered_raw_release_pkgs.push(rpkg)
+                  }
                   let _ = staged.add_fact("PublicReleasePkg", [Str(rpkg)]) catch {
                     _ => false
                   }
                 }
               Err(_) => ()
             }
-          } else if base == "moon.mod" || base == "moon.mod.json" {
-            match parse_moon_mod_strict(txt, base == "moon.mod.json") {
-              Ok(mod_name) => merged_modules.push((rel_dir, mod_name))
-              Err(_) => ()
-            }
-          } else if base == "moon.pkg" || base == "moon.pkg.json" {
-            let pkg_name = if rel_dir.is_empty() { "root" } else { rel_dir }
-            merged_pkg_by_dir[rel_dir] = pkg_name
-            merged_existing_pkgs[pkg_name] = true
-            match parse_moon_pkg_strict(txt, base == "moon.pkg.json") {
-              Ok(raw_imports) =>
+          } else {
+            let pm = parse_manifest_text(rel_dir, base, txt)
+            match pm {
+              ModOk(mod_name) => merged_modules.push((rel_dir, mod_name))
+              PkgOk(pkg_name, raw_imports) => {
+                merged_pkg_by_dir[rel_dir] = pkg_name
+                merged_existing_pkgs[pkg_name] = true
                 merged_pkg_imports.push((pkg_name, raw_imports))
-              Err(_) => ()
+              }
+              JsPkgOk(_)
+              | PnpmWorkspaceOk(_)
+              | CargoOk(_)
+              | PyProjectOk(_)
+              | GoModOk(_)
+              | GoWorkOk(_) => {
+                recovered_polyglot_head = true
+                merged_polyglot_records.push((rel_dir, "HEAD:\{mf_rel}", pm))
+              }
+              _ => ()
             }
           }
         } else if !is_del &&
@@ -5464,8 +5550,8 @@ async fn prepare_audit_diff_engine(
       }
     }
     if recovered_any_head {
-      // Re-resolve ALL packages against merged `(modules, existing_pkgs)` so upstream packages
-      // importing a deleted `mid` package ALSO recover their `PkgDep(upstream, mid)` edges!
+      // Re-resolve ALL MoonBit packages against merged `(modules, existing_pkgs)` so upstream
+      // packages importing a deleted `mid` package ALSO recover their `PkgDep(upstream, mid)` edges!
       for entry in merged_pkg_imports {
         let pkg_name = entry.0
         let raw_imports = entry.1
@@ -5478,6 +5564,36 @@ async fn prepare_audit_diff_engine(
         for dep in resolved {
           let _ = staged.add_fact("PkgDep", [Str(pkg_name), Str(dep)]) catch {
             _ => false
+          }
+        }
+      }
+      // Re-resolve ALL polyglot packages (including HEAD-recovered deleted/emptied manifests)
+      if recovered_polyglot_head || !merged_polyglot_records.is_empty() {
+        let merged_declared_names : Map[String, String] = Map([])
+        let recovered_polyglot_edges : Map[String, Array[(String, String)]] = Map(
+          [],
+        )
+        resolve_polyglot_manifests(
+          merged_polyglot_records,
+          merged_pkg_by_dir,
+          merged_declared_names,
+          recovered_polyglot_edges,
+        )
+        for _, edges in recovered_polyglot_edges {
+          for edge in edges {
+            let _ = staged.add_fact("PkgDep", [Str(edge.0), Str(edge.1)]) catch {
+              _ => false
+            }
+          }
+        }
+        for rpkg in recovered_raw_release_pkgs {
+          match merged_declared_names.get(rpkg) {
+            Some(mapped_pkg) if !mapped_pkg.is_empty() => {
+              let _ = staged.add_fact("PublicReleasePkg", [Str(mapped_pkg)]) catch {
+                _ => false
+              }
+            }
+            _ => ()
           }
         }
       }

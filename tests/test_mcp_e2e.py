@@ -205,6 +205,94 @@ def create_temp_git_workspace(base_dir: Path) -> tuple[Path, bool]:
     return ws, used_symlink
 
 
+def create_temp_polyglot_workspace(base_dir: Path) -> Path:
+    ws = base_dir / "polyglot_repo"
+    (ws / "packages" / "app" / "src").mkdir(parents=True)
+    (ws / "packages" / "core" / "src").mkdir(parents=True)
+    (ws / "crates" / "app" / "src").mkdir(parents=True)
+    (ws / "crates" / "core" / "src").mkdir(parents=True)
+    (ws / "py" / "app").mkdir(parents=True)
+    (ws / "py" / "core").mkdir(parents=True)
+    (ws / "go" / "app").mkdir(parents=True)
+    (ws / "go" / "core").mkdir(parents=True)
+    (ws / ".cargo").mkdir(parents=True)
+    (ws / "testdata" / "broken").mkdir(parents=True)
+
+    (ws / ".guard-policy.json").write_text(
+        json.dumps(
+            {
+                "public_release_pkgs": [
+                    "@poly/app",
+                    "poly-rs-app",
+                    "Poly_Py_App",
+                    "example.com/poly/app",
+                ],
+                "ignore_manifest_dirs": ["testdata"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ws / "testdata" / "broken" / "package.json").write_text("{ invalid", encoding="utf-8")
+    (ws / ".cargo" / "credentials.toml").write_text('[registry]\ntoken = "x"\n', encoding="utf-8")
+
+    # JS/TS
+    (ws / "pnpm-workspace.yaml").write_text('packages:\n  - "packages/*"\n', encoding="utf-8")
+    (ws / "packages" / "app" / "package.json").write_text(
+        json.dumps({"name": "@poly/app", "dependencies": {"@poly/core": "workspace:^1.0.0"}}),
+        encoding="utf-8",
+    )
+    (ws / "packages" / "core" / "package.json").write_text(
+        json.dumps({"name": "@poly/core", "version": "1.0.0"}),
+        encoding="utf-8",
+    )
+    (ws / "packages" / "core" / "src" / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
+
+    # Rust
+    (ws / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["crates/*"]\n[workspace.dependencies]\npoly-rs-core = { path = "crates/core" }\n',
+        encoding="utf-8",
+    )
+    (ws / "crates" / "app" / "Cargo.toml").write_text(
+        '[package]\nname = "poly-rs-app"\nversion = "0.1.0"\n[dependencies]\npoly-rs-core = { workspace = true }\n',
+        encoding="utf-8",
+    )
+    (ws / "crates" / "core" / "Cargo.toml").write_text(
+        '[package]\nname = "poly-rs-core"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    (ws / "crates" / "core" / "src" / "lib.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+
+    # Python
+    (ws / "py" / "app" / "pyproject.toml").write_text(
+        '[project]\nname = "Poly_Py_App"\nversion = "0.1.0"\ndependencies = ["poly.py.core>=1.0"]\n',
+        encoding="utf-8",
+    )
+    (ws / "py" / "core" / "pyproject.toml").write_text(
+        '[project]\nname = "poly-py-core"\nversion = "1.0.0"\n',
+        encoding="utf-8",
+    )
+    (ws / "py" / "core" / "mod.py").write_text("X = 1\n", encoding="utf-8")
+
+    # Go
+    (ws / "go.work").write_text("go 1.23\nuse (\n\t./go/app\n\t./go/core\n)\n", encoding="utf-8")
+    (ws / "go" / "app" / "go.mod").write_text(
+        "module example.com/poly/app\ngo 1.23\nrequire ( example.com/poly/core v0.0.0 )\n",
+        encoding="utf-8",
+    )
+    (ws / "go" / "core" / "go.mod").write_text(
+        "module example.com/poly/core\ngo 1.23\n",
+        encoding="utf-8",
+    )
+    (ws / "go" / "core" / "core.go").write_text("package core\n", encoding="utf-8")
+
+    subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=ws, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=ws, check=True)
+    subprocess.run(["git", "add", "."], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=ws, check=True)
+    return ws
+
+
 def canonicalize_tool_resp(resp: dict[str, Any]) -> str:
     """Normalize structuredContent inside content[0].text as well so bytes match 100%."""
     cleaned = strip_timings(resp)
@@ -227,6 +315,7 @@ def run_suite(
     cmd: list[str],
     label: str,
     ws_dir: Path,
+    poly_ws_dir: Path,
     used_symlink: bool,
     scale_edges: list[list[str]],
 ) -> tuple[list[tuple[str, str]], dict[str, Any]]:
@@ -1022,6 +1111,54 @@ def run_suite(
         transcript.append(("protocol.scan_workspace_compact", canonicalize_tool_resp(r_sw_mod)))
         transcript.append(("protocol.scan_workspace_legacy", canonicalize_tool_resp(r_sw_leg)))
 
+        # 6d. Issue #15: Polyglot manifest discovery (JS/TS, Rust, Python, Go) + D16-3 + ignore_manifest_dirs
+        r_poly_read, _ = p.tool_call(
+            "scan_workspace",
+            {
+                "session": "poly15",
+                "workspace_dir": str(poly_ws_dir),
+                "request": {"tool_name": "read_file", "body": {"path": "Cargo.toml"}},
+            },
+        )
+        assert r_poly_read["result"]["isError"] is False
+        assert r_poly_read["result"]["structuredContent"]["decision"] == "allow"
+        transcript.append(("poly15.read_cargo_allow", canonicalize_tool_resp(r_poly_read)))
+
+        r_poly_cred, _ = p.tool_call(
+            "scan_workspace",
+            {
+                "session": "poly15",
+                "workspace_dir": str(poly_ws_dir),
+                "refresh_mode": "cached",
+                "request": {"tool_name": "read_file", "body": {"path": ".cargo/credentials.toml"}},
+            },
+        )
+        assert r_poly_cred["result"]["structuredContent"]["decision"] == "deny"
+        assert any("secret_access" in v for v in r_poly_cred["result"]["structuredContent"]["deny_reasons"])
+        transcript.append(("poly15.read_cargo_cred_deny", canonicalize_tool_resp(r_poly_cred)))
+
+        for tag, rel_target in [
+            ("js", "packages/core/src/index.ts"),
+            ("rust", "crates/core/src/lib.rs"),
+            ("python", "py/core/mod.py"),
+            ("go", "go/core/core.go"),
+        ]:
+            r_poly_del, _ = p.tool_call(
+                "scan_workspace",
+                {
+                    "session": "poly15",
+                    "workspace_dir": str(poly_ws_dir),
+                    "refresh_mode": "cached",
+                    "request": {"tool_name": "delete_file", "body": {"path": rel_target}},
+                },
+            )
+            sc_pd = r_poly_del["result"]["structuredContent"]
+            assert sc_pd["decision"] == "deny", f"[{label}] polyglot {tag} expected deny: {sc_pd}"
+            assert any("transitive_release_impact" in v for v in sc_pd["deny_reasons"]), (
+                f"[{label}] polyglot {tag} missing transitive_release_impact: {sc_pd['deny_reasons']}"
+            )
+            transcript.append((f"poly15.delete_{tag}", canonicalize_tool_resp(r_poly_del)))
+
         # 7. Scale-500 release-mode demand-driven benchmark
         r, _ = p.tool_call(
             "load_policy",
@@ -1120,8 +1257,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="latticelog_mcp_e2e_") as td:
         td_path = Path(td)
         ws_dir, used_symlink = create_temp_git_workspace(td_path)
-        wasm_tx, wasm_m = run_suite(["moonrun", str(wasm_bin)], "wasm", ws_dir, used_symlink, scale_edges)
-        native_tx, native_m = run_suite([str(native_bin)], "native", ws_dir, used_symlink, scale_edges)
+        poly_ws_dir = create_temp_polyglot_workspace(td_path)
+        wasm_tx, wasm_m = run_suite(["moonrun", str(wasm_bin)], "wasm", ws_dir, poly_ws_dir, used_symlink, scale_edges)
+        native_tx, native_m = run_suite([str(native_bin)], "native", ws_dir, poly_ws_dir, used_symlink, scale_edges)
 
         # Verify LATTICELOG_MCP_APP_HTML hot-override on both Wasm and Native
         override_file = td_path / "override.html"
