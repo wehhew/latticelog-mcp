@@ -24,6 +24,9 @@ const MaxDottedKeyDepth : Int32 = 64
 const MaxTomlEntries : Int32 = 16384
 
 ///|
+const MaxTomlNodes : Int32 = 65536
+
+///|
 priv enum TomlValue {
   String(String)
   Boolean(Bool)
@@ -33,8 +36,27 @@ priv enum TomlValue {
 }
 
 ///|
+fn utf8_byte_len(s : String) -> Int64 {
+  let mut total : Int64 = 0L
+  for c in s {
+    let cp = c.to_int()
+    if cp <= 0x7f {
+      total += 1L
+    } else if cp <= 0x7ff {
+      total += 2L
+    } else if cp <= 0xffff {
+      total += 3L
+    } else {
+      total += 4L
+    }
+  }
+  total
+}
+
+///|
 fn toml_parse_11(input : String) -> Result[Map[String, TomlValue], String] {
-  if input.length().to_int64() > MaxManifestBytes {
+  if input.length().to_int64() > MaxManifestBytes ||
+    utf8_byte_len(input) > MaxManifestBytes {
     return Err("TOML input exceeds size limit")
   }
   let parser = TomlParser::new_v11(input)
@@ -56,61 +78,19 @@ fn push_string_chars(out : Array[Char], s : String) -> Unit {
 }
 
 ///|
-/// One segment of a table path. `index` is -1 for a plain table
-/// and the element index for a segment reached through an array
-/// of tables, so metadata for tables inside different `[[a]]`
-/// elements never collides.
-priv struct TomlPathSeg {
-  name : String
-  index : Int32
-}
-
-///|
-/// Encode a path as a string key for the metadata maps: each
-/// segment is `len:name#index`, segments joined with `/`. Key
-/// names cannot contain control characters, so `/` and `#` are
-/// unambiguous once the length prefix is there.
-fn toml_path_encode(path : Array[TomlPathSeg]) -> String {
-  let out = []
-  let mut i = 0
-  while i < path.length() {
-    if i > 0 {
-      out.push('/')
-    }
-    push_string_chars(out, path[i].name.length().to_string())
-    out.push(':')
-    push_string_chars(out, path[i].name)
-    out.push('#')
-    push_string_chars(out, path[i].index.to_string())
-    i += 1
-  }
-  String::from_array(out)
-}
-
-///|
 /// The TOML parser: a cursor over the document's characters plus
 /// the table being filled and the bookkeeping that enforces the
 /// "define once" rules.
 ///
-/// Metadata maps (keyed by `toml_path_encode`):
-/// - `defined`: paths defined by a `[table]` header.
-/// - `dotted`: paths created by a dotted key.
-/// - `inline`: paths holding an inline-table value.
-/// - `arrays`: paths holding an array of tables, mapped to the
+/// Metadata maps are keyed by compact `Int32` trie node IDs
+/// (`node_children` for table keys and `node_elems` for array
+/// element indices), keeping total metadata memory strictly `O(N)`
+/// with zero ancestor-key duplication and zero nested-array collision:
+/// - `defined`: node IDs defined by a `[table]` header.
+/// - `dotted`: node IDs created by a dotted key.
+/// - `inline`: node IDs holding an inline-table value.
+/// - `arrays`: node IDs holding an array of tables, mapped to the
 ///   element count.
-///
-/// Rules enforced here (TOML v1.0, as pinned by toml-test):
-/// - a `[table]` header may only define a table that is implicit
-///   (a header parent); redefining a defined, dotted-created or
-///   inline table is an error.
-/// - a `[[array]]` header appends to an array of tables, or
-///   creates one; anything else at that path is an error.
-/// - a dotted key may extend a table created by dotted keys or an
-///   implicit table, but not a header-defined, inline or array
-///   table, and never a scalar value.
-/// - Targets TOML v1.1 (`\e` / `\xHH` escapes, optional seconds,
-///   newlines / comments / trailing comma in inline tables) with
-///   explicit depth, dotted-key, and total-entry DoS caps.
 priv struct TomlParser {
   chars : Array[Char]
   mut pos : Int32
@@ -118,11 +98,13 @@ priv struct TomlParser {
   mut entries : Int32
   root : Map[String, TomlValue]
   mut current : Map[String, TomlValue]
-  mut current_path : Array[TomlPathSeg]
-  defined : Map[String, Bool]
-  dotted : Map[String, Bool]
-  inline : Map[String, Bool]
-  arrays : Map[String, Int32]
+  mut current_node : Int32
+  node_children : Array[Map[String, Int32]]
+  node_elems : Array[Map[Int32, Int32]]
+  defined : Map[Int32, Bool]
+  dotted : Map[Int32, Bool]
+  inline : Map[Int32, Bool]
+  arrays : Map[Int32, Int32]
 }
 
 ///|
@@ -154,11 +136,56 @@ fn TomlParser::new_v11(input : String) -> TomlParser {
     entries: 0,
     root,
     current: root,
-    current_path: [],
+    current_node: 0,
+    node_children: [Map([])],
+    node_elems: [Map([])],
     defined: Map([]),
     dotted: Map([]),
     inline: Map([]),
     arrays: Map([]),
+  }
+}
+
+///|
+fn TomlParser::alloc_node(self : TomlParser) -> Int32 raise {
+  let id = self.node_children.length()
+  if id >= MaxTomlNodes {
+    self.fail("TOML node count exceeds limit (\{MaxTomlNodes})")
+  }
+  self.node_children.push(Map([]))
+  self.node_elems.push(Map([]))
+  id
+}
+
+///|
+fn TomlParser::child_node(
+  self : TomlParser,
+  parent_id : Int32,
+  key : String,
+) -> Int32 raise {
+  match self.node_children[parent_id].get(key) {
+    Some(id) => id
+    None => {
+      let id = self.alloc_node()
+      self.node_children[parent_id][key] = id
+      id
+    }
+  }
+}
+
+///|
+fn TomlParser::elem_node(
+  self : TomlParser,
+  arr_id : Int32,
+  idx : Int32,
+) -> Int32 raise {
+  match self.node_elems[arr_id].get(idx) {
+    Some(id) => id
+    None => {
+      let id = self.alloc_node()
+      self.node_elems[arr_id][idx] = id
+      id
+    }
   }
 }
 
@@ -314,7 +341,7 @@ fn TomlParser::parse_document(self : TomlParser) -> Unit raise {
     if self.peek_is('[') {
       self.parse_header()
     } else {
-      self.parse_key_value(self.current, self.current_path)
+      self.parse_key_value(self.current, self.current_node)
     }
     self.expect_line_end()
   }
@@ -357,36 +384,31 @@ fn TomlParser::enter_table(
   self : TomlParser,
   parts : Array[String],
 ) -> Unit raise {
-  let (parent, path) = self.resolve_parent(parts)
+  let (parent, parent_node) = self.resolve_parent(parts)
   let last = parts[parts.length() - 1]
-  let full = []
-  for seg in path {
-    full.push(seg)
-  }
-  full.push(TomlPathSeg::{ name: last, index: -1, })
-  let enc = toml_path_encode(full)
+  let node_id = self.child_node(parent_node, last)
   match parent.get(last) {
     None => {
       self.bump_entry()
       let table : Map[String, TomlValue] = Map([])
       parent[last] = TomlValue::Table(table)
-      self.defined[enc] = true
+      self.defined[node_id] = true
       self.current = table
-      self.current_path = full
+      self.current_node = node_id
     }
     Some(TomlValue::Table(table)) => {
-      if self.defined.contains(enc) {
+      if self.defined.contains(node_id) {
         self.fail("table '" + last + "' is already defined")
       }
-      if self.dotted.contains(enc) {
+      if self.dotted.contains(node_id) {
         self.fail("table '" + last + "' was defined by a dotted key")
       }
-      if self.inline.contains(enc) {
+      if self.inline.contains(node_id) {
         self.fail("table '" + last + "' is an inline table")
       }
-      self.defined[enc] = true
+      self.defined[node_id] = true
       self.current = table
-      self.current_path = full
+      self.current_node = node_id
     }
     Some(_) => self.fail("'" + last + "' is already defined as a value")
   }
@@ -399,35 +421,30 @@ fn TomlParser::enter_array_table(
   self : TomlParser,
   parts : Array[String],
 ) -> Unit raise {
-  let (parent, path) = self.resolve_parent(parts)
+  let (parent, parent_node) = self.resolve_parent(parts)
   let last = parts[parts.length() - 1]
-  let full = []
-  for seg in path {
-    full.push(seg)
-  }
-  let arr_path = full + [TomlPathSeg::{ name: last, index: -1, }]
-  let arr_enc = toml_path_encode(arr_path)
+  let arr_node = self.child_node(parent_node, last)
   match parent.get(last) {
     None => {
       self.bump_entry()
       let table : Map[String, TomlValue] = Map([])
       let arr = [TomlValue::Table(table)]
       parent[last] = TomlValue::Array(arr)
-      self.arrays[arr_enc] = 1
+      self.arrays[arr_node] = 1
       self.current = table
-      self.current_path = full + [TomlPathSeg::{ name: last, index: 0, }]
+      self.current_node = self.elem_node(arr_node, 0)
     }
     Some(TomlValue::Array(arr)) => {
-      if !self.arrays.contains(arr_enc) {
+      if !self.arrays.contains(arr_node) {
         self.fail("'" + last + "' is an array, not an array of tables")
       }
-      let count = self.arrays[arr_enc]
+      let count = self.arrays[arr_node]
       self.bump_entry()
       let table : Map[String, TomlValue] = Map([])
       arr.push(TomlValue::Table(table))
-      self.arrays[arr_enc] = count + 1
+      self.arrays[arr_node] = count + 1
       self.current = table
-      self.current_path = full + [TomlPathSeg::{ name: last, index: count, }]
+      self.current_node = self.elem_node(arr_node, count)
     }
     Some(_) => self.fail("'" + last + "' is already defined")
   }
@@ -436,48 +453,40 @@ fn TomlParser::enter_array_table(
 ///|
 /// Walk the parent segments of a header path from the root,
 /// creating implicit tables as needed. Returns the parent map and
-/// the path segments actually walked (array segments carry the
-/// last element's index). A segment that holds a scalar, an
-/// inline table or a plain array is an error; an array of tables
-/// descends into its last element.
+/// its trie node ID. A segment that holds a scalar, an inline table
+/// or a plain array is an error; an array of tables descends into
+/// its last element.
 fn TomlParser::resolve_parent(
   self : TomlParser,
   parts : Array[String],
-) -> (Map[String, TomlValue], Array[TomlPathSeg]) raise {
+) -> (Map[String, TomlValue], Int32) raise {
   let mut parent = self.root
-  let path = []
+  let mut cur_node : Int32 = 0
   let mut i = 0
   while i + 1 < parts.length() {
     let seg = parts[i]
     match parent.get(seg) {
       Some(TomlValue::Table(table)) => {
-        let seg_path = []
-        for s in path {
-          seg_path.push(s)
-        }
-        seg_path.push(TomlPathSeg::{ name: seg, index: -1, })
-        if self.inline.contains(toml_path_encode(seg_path)) {
+        let seg_node = self.child_node(cur_node, seg)
+        if self.inline.contains(seg_node) {
           self.fail("'" + seg + "' is an inline table")
         }
         parent = table
-        path.push(TomlPathSeg::{ name: seg, index: -1, })
+        cur_node = seg_node
       }
       Some(TomlValue::Array(arr)) => {
         if arr.length() == 0 {
           self.fail("'" + seg + "' is an empty array")
         }
+        let arr_node = self.child_node(cur_node, seg)
         match arr[arr.length() - 1] {
           TomlValue::Table(table) => {
-            let seg_path = []
-            for s in path {
-              seg_path.push(s)
-            }
-            seg_path.push(TomlPathSeg::{ name: seg, index: arr.length() - 1, })
-            if self.inline.contains(toml_path_encode(seg_path)) {
+            let elem_id = self.elem_node(arr_node, arr.length() - 1)
+            if self.inline.contains(elem_id) {
               self.fail("'" + seg + "' is an inline table")
             }
             parent = table
-            path.push(TomlPathSeg::{ name: seg, index: arr.length() - 1, })
+            cur_node = elem_id
           }
           _ => self.fail("'" + seg + "' is an array of values, not tables")
         }
@@ -488,21 +497,21 @@ fn TomlParser::resolve_parent(
         let table : Map[String, TomlValue] = Map([])
         parent[seg] = TomlValue::Table(table)
         parent = table
-        path.push(TomlPathSeg::{ name: seg, index: -1, })
+        cur_node = self.child_node(cur_node, seg)
       }
     }
     i += 1
   }
-  (parent, path)
+  (parent, cur_node)
 }
 
 ///|
-/// Parse one `key = value` pair into `table`, whose path is
-/// `base_path` (used for the duplicate-definition bookkeeping).
+/// Parse one `key = value` pair into `table`, whose trie node is
+/// `base_node` (used for the duplicate-definition bookkeeping).
 fn TomlParser::parse_key_value(
   self : TomlParser,
   table : Map[String, TomlValue],
-  base_path : Array[TomlPathSeg],
+  base_node : Int32,
 ) -> Unit raise {
   let parts = self.parse_dotted_key()
   self.skip_ws()
@@ -512,15 +521,12 @@ fn TomlParser::parse_key_value(
     self.fail("expected '=' after key")
   }
   self.skip_ws()
-  let value_path = []
-  for seg in base_path {
-    value_path.push(seg)
-  }
+  let mut val_node = base_node
   for part in parts {
-    value_path.push(TomlPathSeg::{ name: part, index: -1, })
+    val_node = self.child_node(val_node, part)
   }
-  let value = self.parse_value(value_path)
-  self.assign_dotted(table, base_path, parts, value)
+  let value = self.parse_value(val_node)
+  self.assign_dotted(table, base_node, parts, value)
 }
 
 ///|
@@ -529,26 +535,22 @@ fn TomlParser::parse_key_value(
 fn TomlParser::assign_dotted(
   self : TomlParser,
   table : Map[String, TomlValue],
-  base_path : Array[TomlPathSeg],
+  base_node : Int32,
   parts : Array[String],
   value : TomlValue,
 ) -> Unit raise {
   let mut target = table
-  let path = []
-  for seg in base_path {
-    path.push(seg)
-  }
+  let mut cur_node = base_node
   let mut i = 0
   while i + 1 < parts.length() {
     let seg = parts[i]
-    path.push(TomlPathSeg::{ name: seg, index: -1, })
-    let enc = toml_path_encode(path)
+    cur_node = self.child_node(cur_node, seg)
     match target.get(seg) {
       Some(TomlValue::Table(next)) => {
-        if self.inline.contains(enc) {
+        if self.inline.contains(cur_node) {
           self.fail("'" + seg + "' is an inline table")
         }
-        if self.defined.contains(enc) {
+        if self.defined.contains(cur_node) {
           self.fail(
             "cannot extend table '" +
             seg +
@@ -565,14 +567,13 @@ fn TomlParser::assign_dotted(
         self.bump_entry()
         let next : Map[String, TomlValue] = Map([])
         target[seg] = TomlValue::Table(next)
-        self.dotted[enc] = true
+        self.dotted[cur_node] = true
         target = next
       }
     }
     i += 1
   }
   let last = parts[parts.length() - 1]
-  path.push(TomlPathSeg::{ name: last, index: -1, })
   if target.contains(last) {
     self.fail("duplicate key '" + last + "'")
   }
@@ -633,17 +634,17 @@ fn is_bare_key_char(c : Char) -> Bool {
 }
 
 ///|
-/// Parse a value. `value_path` is the full path of the value
+/// Parse a value. `value_node` is the trie node ID of the value
 /// being parsed, used to bookkeep inline tables nested inside it.
 fn TomlParser::parse_value(
   self : TomlParser,
-  value_path : Array[TomlPathSeg],
+  value_node : Int32,
 ) -> TomlValue raise {
   match self.peek() {
     Some('"') => TomlValue::String(self.parse_basic_string(true))
     Some('\'') => TomlValue::String(self.parse_literal_string(true))
-    Some('[') => self.parse_array(value_path)
-    Some('{') => self.parse_inline_table(value_path)
+    Some('[') => self.parse_array(value_node)
+    Some('{') => self.parse_inline_table(value_node)
     Some('t') => {
       self.parse_keyword("true")
       TomlValue::Boolean(true)
@@ -1050,7 +1051,7 @@ fn TomlParser::count_quote_run(self : TomlParser, quote : Char) -> Int32 {
 /// tables.
 fn TomlParser::parse_array(
   self : TomlParser,
-  value_path : Array[TomlPathSeg],
+  value_node : Int32,
 ) -> TomlValue raise {
   if self.depth >= MaxTomlDepth {
     self.fail("TOML nesting depth exceeds limit (\{MaxTomlDepth})")
@@ -1059,13 +1060,13 @@ fn TomlParser::parse_array(
   defer {
     self.depth -= 1
   }
-  self.parse_array_inner(value_path)
+  self.parse_array_inner(value_node)
 }
 
 ///|
 fn TomlParser::parse_array_inner(
   self : TomlParser,
-  value_path : Array[TomlPathSeg],
+  value_node : Int32,
 ) -> TomlValue raise {
   // Current character is '['.
   self.pos += 1
@@ -1083,23 +1084,10 @@ fn TomlParser::parse_array_inner(
     if !first {
       self.fail("expected ',' in array")
     }
-    // One element. Its inline tables live under this array's
-    // path with the element index in the last segment, so dotted
-    // bookkeeping never leaks between elements.
-    let elem_path = []
-    for seg in value_path {
-      elem_path.push(seg)
-    }
-    let last_idx = elem_path.length() - 1
-    if last_idx >= 0 {
-      elem_path[last_idx] = TomlPathSeg::{
-        name: elem_path[last_idx].name,
-        index: items.length(),
-      }
-    } else {
-      elem_path.push(TomlPathSeg::{ name: "", index: items.length(), })
-    }
-    let value = self.parse_value(elem_path)
+    // Each element gets its own trie child under `value_node`, so nested arrays
+    // (`[[{...}]]`) never collide and long ancestor keys are never duplicated.
+    let elem_id = self.elem_node(value_node, items.length())
+    let value = self.parse_value(elem_id)
     self.bump_entry()
     items.push(value)
     first = false
@@ -1161,16 +1149,13 @@ fn TomlParser::skip_inline_ws(self : TomlParser) -> Unit raise {
 }
 
 ///|
-/// Parse an inline table. The cursor is on `{`. `value_path` is
-/// the full path of this inline table itself. Inline tables are
-/// single-line in TOML v1.0: no newlines, no trailing comma.
-/// TOML v1.1 allows newlines and comments inside and a trailing
-/// comma after the last pair. The table is closed once parsed:
-/// its own path is recorded in `inline`, so nothing may be added
-/// under it later.
+/// Parse an inline table. The cursor is on `{`. `value_node` is
+/// the trie node ID of this inline table itself. The table is closed
+/// once parsed: its node ID is recorded in `inline`, so nothing may
+/// be added under it later.
 fn TomlParser::parse_inline_table(
   self : TomlParser,
-  value_path : Array[TomlPathSeg],
+  value_node : Int32,
 ) -> TomlValue raise {
   if self.depth >= MaxTomlDepth {
     self.fail("TOML nesting depth exceeds limit (\{MaxTomlDepth})")
@@ -1179,13 +1164,13 @@ fn TomlParser::parse_inline_table(
   defer {
     self.depth -= 1
   }
-  self.parse_inline_table_inner(value_path)
+  self.parse_inline_table_inner(value_node)
 }
 
 ///|
 fn TomlParser::parse_inline_table_inner(
   self : TomlParser,
-  value_path : Array[TomlPathSeg],
+  value_node : Int32,
 ) -> TomlValue raise {
   // Current character is '{'.
   self.pos += 1
@@ -1193,14 +1178,14 @@ fn TomlParser::parse_inline_table_inner(
   self.skip_inline_ws()
   if self.peek_is('}') {
     self.pos += 1
-    // An inline table is closed once parsed: record its path so
+    // An inline table is closed once parsed: record its node ID so
     // nothing may be added under it later.
-    self.inline[toml_path_encode(value_path)] = true
+    self.inline[value_node] = true
     return TomlValue::Table(table)
   }
   while true {
     // Dotted keys inside the inline table extend `table`; the
-    // bookkeeping path is the inline table's own path.
+    // bookkeeping node is the inline table's own node ID.
     let parts = self.parse_dotted_key()
     self.skip_inline_ws()
     if self.peek_is('=') {
@@ -1209,15 +1194,12 @@ fn TomlParser::parse_inline_table_inner(
       self.fail("expected '=' in inline table")
     }
     self.skip_inline_ws()
-    let nested_path = []
-    for seg in value_path {
-      nested_path.push(seg)
-    }
+    let mut nested_node = value_node
     for part in parts {
-      nested_path.push(TomlPathSeg::{ name: part, index: -1, })
+      nested_node = self.child_node(nested_node, part)
     }
-    let value = self.parse_value(nested_path)
-    self.assign_dotted(table, value_path, parts, value)
+    let value = self.parse_value(nested_node)
+    self.assign_dotted(table, value_node, parts, value)
     self.skip_inline_ws()
     if self.peek_is(',') {
       self.pos += 1
@@ -1226,16 +1208,16 @@ fn TomlParser::parse_inline_table_inner(
       // another key must follow.
       if self.peek_is('}') {
         self.pos += 1
-        self.inline[toml_path_encode(value_path)] = true
+        self.inline[value_node] = true
         return TomlValue::Table(table)
       }
       continue
     }
     if self.peek_is('}') {
       self.pos += 1
-      // An inline table is closed once parsed: record its path so
+      // An inline table is closed once parsed: record its node ID so
       // nothing may be added under it later.
-      self.inline[toml_path_encode(value_path)] = true
+      self.inline[value_node] = true
       return TomlValue::Table(table)
     }
     if self.eof() {

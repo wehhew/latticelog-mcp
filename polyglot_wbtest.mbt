@@ -281,7 +281,6 @@ async test "Issue #15: D16-3 read package.json allowed normally, denied when sym
   )
   assert_eq(j_get_str(sc_sym_git, "decision"), Some("deny"))
   assert_true(has_deny_reason(sc_sym_git, "symlink_protected_escape"))
-  @fs.remove(ws, recursive=true, allow_missing=true)
 }
 
 ///|
@@ -436,7 +435,6 @@ async test "Issue #15: JS/TS workspace discovery, proxy package.json, devDepende
   assert_eq(j_get_str(sc_l3, "decision"), Some("deny"))
   assert_true(has_deny_reason(sc_l3, "deleted_manifest"))
   assert_true(has_deny_reason(sc_l3, "transitive_release_impact_write"))
-  @fs.remove(ws, recursive=true, allow_missing=true)
 }
 
 ///|
@@ -612,7 +610,6 @@ async test "Issue #15: Rust Cargo workspace discovery, workspace.dependencies in
   )
   assert_eq(j_get_str(sc_l3, "decision"), Some("deny"))
   assert_true(has_deny_reason(sc_l3, "transitive_release_impact_write"))
-  @fs.remove(ws, recursive=true, allow_missing=true)
 }
 
 ///|
@@ -775,7 +772,6 @@ async test "Issue #15: Python PEP 621/503, uv root sources, Poetry array deps, t
   assert_eq(j_get_str(sc_l3, "decision"), Some("deny"))
   assert_true(has_deny_reason(sc_l3, "deleted_manifest"))
   assert_true(has_deny_reason(sc_l3, "transitive_release_impact_write"))
-  @fs.remove(ws, recursive=true, allow_missing=true)
 }
 
 ///|
@@ -912,7 +908,6 @@ async test "Issue #15: Go go.mod/go.work single-line require, replace => ., esca
   assert_eq(j_get_str(sc_l3, "decision"), Some("deny"))
   assert_true(has_deny_reason(sc_l3, "deleted_manifest"))
   assert_true(has_deny_reason(sc_l3, "transitive_release_impact_write"))
-  @fs.remove(ws, recursive=true, allow_missing=true)
 }
 
 ///|
@@ -1035,7 +1030,6 @@ async test "Issue #15: ignore_manifest_dirs excludes fixture dirs, preserves liv
   )
   assert_eq(j_get_str(sc_bad_pol, "decision"), Some("deny"))
   assert_true(has_deny_reason(sc_bad_pol, "corrupt_manifest"))
-  @fs.remove(ws, recursive=true, allow_missing=true)
 }
 
 ///|
@@ -1107,5 +1101,457 @@ async test "Issue #15: Mixed multi-ecosystem repo (MoonBit + JS/TS + Rust + Pyth
     assert_eq(j_get_str(sc, "decision"), Some("deny"))
     assert_true(has_deny_reason(sc, "transitive_release_impact"))
   }
-  @fs.remove(ws, recursive=true, allow_missing=true)
+}
+
+///|
+test "Issue #15 Red-Team (#1/#6/#8/#10/#11/#12/#13): TOML O(N) trie, nested arrays, UTF-8 cap, pnpm v9/v10 YAML, glob caps, JS/TS test filter" {
+  // #1: Large 64 KiB key with 4,000 empty inline tables must stay O(N) memory & succeed fast
+  let big_key_buf = StringBuilder()
+  for _i = 0; _i < 65536; _i = _i + 1 {
+    big_key_buf.write_char('a')
+  }
+  let big_arr_buf = StringBuilder()
+  big_arr_buf.write_char('"')
+  big_arr_buf.write_string(big_key_buf.to_string())
+  big_arr_buf.write_string("\" = [")
+  for i = 0; i < 4000; i = i + 1 {
+    if i > 0 {
+      big_arr_buf.write_char(',')
+    }
+    big_arr_buf.write_string("{}")
+  }
+  big_arr_buf.write_string("]\n")
+  assert_true(toml_parse_11(big_arr_buf.to_string()) is Ok(_))
+
+  // #11: Nested array of inline tables with identical key names must NOT collide
+  assert_true(
+    toml_parse_11("a = [[{ b = { x = 1 } }], [{ b.x = 2, b.y = 3 }]]\n") is Ok(_),
+  )
+
+  // #12: Multi-byte UTF-8 > 2 MiB rejected even when UTF-16 length < 2 MiB
+  let cjk_buf = StringBuilder()
+  cjk_buf.write_string("k = \"")
+  for _i = 0; _i < 750000; _i = _i + 1 {
+    cjk_buf.write_char('中') // 3 UTF-8 bytes, 1 UTF-16 code unit -> 2.25 MB UTF-8
+  }
+  cjk_buf.write_string("\"\n")
+  assert_true(toml_parse_11(cjk_buf.to_string()) is Err(_))
+
+  // #6: Real-world pnpm-workspace.yaml (indent-0, flow seq, v9/v10 catalog/onlyBuiltDependencies)
+  let indent0_yaml = "packages:\n- \"packages/*\"\n- 'apps/*'\n"
+  assert_eq(
+    parse_pnpm_workspace_yaml_strict(indent0_yaml),
+    Ok(["packages/*", "apps/*"]),
+  )
+  let flow_yaml = "packages: [\"packages/*\", 'apps/**'] # inline flow\n"
+  assert_eq(
+    parse_pnpm_workspace_yaml_strict(flow_yaml),
+    Ok(["packages/*", "apps/**"]),
+  )
+  let pnpm_v10_yaml =
+    #|---
+    #|packages:
+    #|  - "packages/*"
+    #|catalog:
+    #|  react: ^19.0.0
+    #|onlyBuiltDependencies:
+    #|  - esbuild
+    #|...
+    #|
+  assert_eq(parse_pnpm_workspace_yaml_strict(pnpm_v10_yaml), Ok(["packages/*"]))
+  // Security: indented doc marker + anchor, trailing doc garbage, anchor inside catalog all rejected
+  assert_true(
+    parse_pnpm_workspace_yaml_strict("packages:\n  --- &a\n  - packages/*\n") is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict("---garbage\npackages:\n  - packages/*\n") is Err(_),
+  )
+  assert_true(
+    parse_pnpm_workspace_yaml_strict(
+      "packages:\n  - packages/*\ncatalog:\n  base: &x 1\n",
+    ) is Err(_),
+  )
+
+  // #8: MaxWorkspacePatterns cap in package.json + Int64-safe glob guard
+  let many_ws = StringBuilder()
+  many_ws.write_string("{\"workspaces\":[")
+  for i = 0; i < 513; i = i + 1 {
+    if i > 0 {
+      many_ws.write_char(',')
+    }
+    many_ws.write_string("\"p\{i}/*\"")
+  }
+  many_ws.write_string("]}")
+  assert_true(parse_package_json_strict(many_ws.to_string()) is Err(_))
+  // Large segment count must never overflow Int32 or panic
+  let long_pat = StringBuilder()
+  for i = 0; i < 5000; i = i + 1 {
+    if i > 0 {
+      long_pat.write_char('/')
+    }
+    long_pat.write_char('a')
+  }
+  assert_false(glob_match_rel_dir(long_pat.to_string(), long_pat.to_string()))
+
+  // #10: Non-JS `.spec.` / `.test.` production files MUST NOT be exempted from FileInPkg
+  assert_false(is_polyglot_test_file("packages/core/openapi.spec.yaml", "openapi.spec.yaml"))
+  assert_false(is_polyglot_test_file("packages/core/api.spec.json", "api.spec.json"))
+  assert_false(is_polyglot_test_file("pkg/core/foo.spec.go", "foo.spec.go"))
+  assert_true(is_polyglot_test_file("packages/core/index.spec.ts", "index.spec.ts"))
+  assert_true(is_polyglot_test_file("packages/core/index.test.mts", "index.test.mts"))
+
+  // #13: JS `workspace:` alias syntax & Python `${PROJECT_ROOT}` base
+  match
+    parse_package_json_strict(
+      "{\"name\":\"app\",\"dependencies\":{\"my-alias\":\"workspace:@acme/core@^1.0.0\"}}",
+    ) {
+    Ok(js) => {
+      assert_eq(js.deps.length(), 1)
+      match js.deps[0] {
+        ByName(nm) => assert_eq(nm, "@acme/core")
+        ByRelPath(_) => fail("expected ByName(@acme/core)")
+      }
+    }
+    Err(e) => fail("unexpected Err: \{e}")
+  }
+  match parse_pep508_dep("acme-core @ file:///${PROJECT_ROOT}/pkgs/core") {
+    Some(dep) => {
+      assert_eq(dep.rel_path, Some("pkgs/core"))
+      assert_true(dep.from_ws_root)
+    }
+    None => fail("expected Some(PyDepSpec)")
+  }
+}
+
+///|
+test "Issue #15 Red-Team (#2/#7/#13): Duplicate-name fail-closed, Go work precedence & escaping-path no-fallback" {
+  // #2: Duplicate package names must NEVER erase PublicReleasePkg or hijack PkgDep
+  let recs : Array[(String, String, ParsedManifest)] = [
+    ("", "pnpm-workspace.yaml", PnpmWorkspaceOk(["packages/*"])),
+    (
+      "packages/app",
+      "packages/app/package.json",
+      parse_manifest_text(
+        "packages/app",
+        "package.json",
+        "{\"name\":\"@acme/app\",\"dependencies\":{\"@acme/core\":\"workspace:*\"}}",
+      ),
+    ),
+    (
+      "packages/core",
+      "packages/core/package.json",
+      parse_manifest_text("packages/core", "package.json", "{\"name\":\"@acme/core\"}"),
+    ),
+    // Duplicate sorting alphabetically AFTER packages/app and packages/core (outside workspace!)
+    (
+      "templates/zzz_app",
+      "templates/zzz_app/package.json",
+      parse_manifest_text("templates/zzz_app", "package.json", "{\"name\":\"@acme/app\"}"),
+    ),
+    (
+      "templates/zzz_core",
+      "templates/zzz_core/package.json",
+      parse_manifest_text("templates/zzz_core", "package.json", "{\"name\":\"@acme/core\"}"),
+    ),
+  ]
+  let pkg_by_dir : Map[String, String] = Map([])
+  let decl_names : Map[String, Array[String]] = Map([])
+  let edges_by_mf : Map[String, Array[(String, String)]] = Map([])
+  resolve_polyglot_manifests(recs, pkg_by_dir, decl_names, edges_by_mf)
+  // Both @acme/app packages preserved (never dropped!)
+  let app_pkgs = decl_names.get("@acme/app").unwrap_or([])
+  assert_true(app_pkgs.contains("packages/app"))
+  assert_true(app_pkgs.contains("templates/zzz_app"))
+  // packages/app -> packages/core edge preserved (templates/zzz_core filtered out by workspace glob!)
+  let app_edges = edges_by_mf.get("packages/app/package.json").unwrap_or([])
+  assert_eq(app_edges, [("packages/app", "packages/core")])
+
+  // #7: Go `go.work` with ONLY escaping `use ../outside` MUST NOT fall back to un-used modules,
+  // AND `go.work` replace overrides `go.mod` replace, AND remote replace suppresses fallback!
+  let go_recs : Array[(String, String, ParsedManifest)] = [
+    (
+      "",
+      "go.work",
+      parse_manifest_text(
+        "",
+        "go.work",
+        "go 1.23\nuse ../outside_only\nreplace example.com/a => ./pkg/real_a\nreplace example.com/remote => example.com/fork v1.2.3\n",
+      ),
+    ),
+    (
+      "cmd/app",
+      "cmd/app/go.mod",
+      parse_manifest_text(
+        "cmd/app",
+        "go.mod",
+        "module example.com/app\ngo 1.23\nrequire (\n  example.com/a v0.0.0\n  example.com/unused v0.0.0\n  example.com/remote v0.0.0\n)\nreplace example.com/a => ../../pkg/wrong_a\n",
+      ),
+    ),
+    (
+      "pkg/real_a",
+      "pkg/real_a/go.mod",
+      parse_manifest_text("pkg/real_a", "go.mod", "module example.com/a\ngo 1.23\n"),
+    ),
+    (
+      "pkg/unused",
+      "pkg/unused/go.mod",
+      parse_manifest_text("pkg/unused", "go.mod", "module example.com/unused\ngo 1.23\n"),
+    ),
+    (
+      "pkg/remote",
+      "pkg/remote/go.mod",
+      parse_manifest_text("pkg/remote", "go.mod", "module example.com/remote\ngo 1.23\n"),
+    ),
+  ]
+  let go_pbd : Map[String, String] = Map([])
+  let go_dn : Map[String, Array[String]] = Map([])
+  let go_edges : Map[String, Array[(String, String)]] = Map([])
+  resolve_polyglot_manifests(go_recs, go_pbd, go_dn, go_edges)
+  // ONLY `cmd/app -> pkg/real_a` via go.work override! Neither `unused` nor `remote` falls back!
+  assert_eq(
+    go_edges.get("cmd/app/go.mod").unwrap_or([]),
+    [("cmd/app", "pkg/real_a")],
+  )
+
+  // #7: Rust & Python escaping explicit `path = "../../outside"` MUST NOT silently fall back to name
+  let esc_recs : Array[(String, String, ParsedManifest)] = [
+    (
+      "crates/app",
+      "crates/app/Cargo.toml",
+      parse_manifest_text(
+        "crates/app",
+        "Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ncore = { path = \"../../../outside\" }\n",
+      ),
+    ),
+    (
+      "crates/core",
+      "crates/core/Cargo.toml",
+      parse_manifest_text(
+        "crates/core",
+        "Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+      ),
+    ),
+    (
+      "py/app",
+      "py/app/pyproject.toml",
+      parse_manifest_text(
+        "py/app",
+        "pyproject.toml",
+        "[project]\nname = \"py-app\"\nversion = \"0.1.0\"\ndependencies = [\"py-core @ file://../../../outside\"]\n",
+      ),
+    ),
+    (
+      "py/core",
+      "py/core/pyproject.toml",
+      parse_manifest_text(
+        "py/core",
+        "pyproject.toml",
+        "[project]\nname = \"py-core\"\nversion = \"0.1.0\"\n",
+      ),
+    ),
+  ]
+  let esc_pbd : Map[String, String] = Map([])
+  let esc_dn : Map[String, Array[String]] = Map([])
+  let esc_edges : Map[String, Array[(String, String)]] = Map([])
+  resolve_polyglot_manifests(esc_recs, esc_pbd, esc_dn, esc_edges)
+  assert_eq(esc_edges.get("crates/app/Cargo.toml").unwrap_or([]), [])
+  assert_eq(esc_edges.get("py/app/pyproject.toml").unwrap_or([]), [])
+}
+
+///|
+async test "Issue #15 Red-Team (#3/#4/#5/#9): L3 policy/workspaces tampering, target/root corruption preservation, and node_modules cache stability" {
+  let ws = @fs.tmpdir(prefix="latticelog_issue15_rt_")
+  defer (
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+  // Setup npm/Yarn JS workspace (using root package.json workspaces, NO pnpm-workspace.yaml)
+  // + Rust workspace + skipped node_modules/dep/package.json
+  @fs.write_text(
+    "\{ws}/package.json",
+    "{\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+  )
+  @fs.write_text(
+    "\{ws}/.guard-policy.json",
+    "{\"public_release_pkgs\":[\"@rt/app\",\"rt-rs-app\"]}\n",
+  )
+  @fs.mkdir("\{ws}/packages/app/src", recursive=true)
+  @fs.write_text(
+    "\{ws}/packages/app/package.json",
+    "{\"name\":\"@rt/app\",\"dependencies\":{\"@rt/core\":\"workspace:*\"}}\n",
+  )
+  @fs.write_text("\{ws}/packages/app/src/a.ts", "export const a = 1;\n")
+  @fs.mkdir("\{ws}/packages/core/src", recursive=true)
+  @fs.write_text(
+    "\{ws}/packages/core/package.json",
+    "{\"name\":\"@rt/core\"}\n",
+  )
+  @fs.write_text("\{ws}/packages/core/src/c.ts", "export const c = 1;\n")
+  @fs.mkdir("\{ws}/node_modules/dep", recursive=true)
+  @fs.write_text("\{ws}/node_modules/dep/package.json", "{\"name\":\"dep\"}\n")
+  @fs.write_text("\{ws}/node_modules/dep/index.js", "module.exports = 1;\n")
+
+  @fs.write_text(
+    "\{ws}/Cargo.toml",
+    "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\nrt-rs-core = { path = \"crates/core\" }\n",
+  )
+  @fs.mkdir("\{ws}/crates/app/src", recursive=true)
+  @fs.write_text(
+    "\{ws}/crates/app/Cargo.toml",
+    "[package]\nname = \"rt-rs-app\"\nversion = \"0.1.0\"\n[dependencies]\nrt-rs-core = { workspace = true }\n",
+  )
+  @fs.mkdir("\{ws}/crates/core/src", recursive=true)
+  @fs.write_text(
+    "\{ws}/crates/core/Cargo.toml",
+    "[package]\nname = \"rt-rs-core\"\nversion = \"0.1.0\"\n",
+  )
+  @fs.write_text("\{ws}/crates/core/src/lib.rs", "pub fn r() {}\n")
+  init_test_git_repo(ws)
+
+  let pool = SessionPool::new()
+
+  // #9: Warm snapshot, then read inside `node_modules/dep/index.js` -> MUST be cache hit (no thrash!)
+  let sc1 = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(1570),
+      Map([
+        ("session", j_str("i15_rt")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read_file")),
+            ("body", j_obj([("path", j_str("packages/core/src/c.ts"))])),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc1, "decision"), Some("allow"))
+  let sc2 = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(1571),
+      Map([
+        ("session", j_str("i15_rt")),
+        ("workspace_dir", j_str(ws)),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("read_file")),
+            ("body", j_obj([("path", j_str("node_modules/dep/index.js"))])),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc2, "decision"), Some("allow"))
+  assert_eq(j_get_bool(sc2, "snapshot_cache_hit"), Some(true))
+
+  // #5a: Corrupt TARGET manifest (`crates/core/Cargo.toml`) -> unmodified caller edge preserved!
+  @fs.write_text("\{ws}/crates/core/Cargo.toml", "[broken")
+  let sc_target_corrupt = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(1572),
+      Map([
+        ("session", j_str("i15_rt")),
+        ("workspace_dir", j_str(ws)),
+        ("refresh_mode", j_str("force")),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("delete_file")),
+            ("body", j_obj([("path", j_str("crates/core/src/lib.rs"))])),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_target_corrupt, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_target_corrupt, "corrupt_manifest"))
+  assert_true(has_deny_reason(sc_target_corrupt, "transitive_release_impact"))
+
+  // Restore target & corrupt WORKSPACE ROOT (`Cargo.toml`) -> caller edge STILL preserved!
+  @fs.write_text(
+    "\{ws}/crates/core/Cargo.toml",
+    "[package]\nname = \"rt-rs-core\"\nversion = \"0.1.0\"\n",
+  )
+  let _ = handle_scan_workspace_call(
+    pool,
+    j_int(1573),
+    Map([
+      ("session", j_str("i15_rt")),
+      ("workspace_dir", j_str(ws)),
+      ("refresh_mode", j_str("force")),
+      (
+        "request",
+        j_obj([
+          ("tool_name", j_str("read_file")),
+          ("body", j_obj([("path", j_str("crates/core/src/lib.rs"))])),
+        ]),
+      ),
+    ]),
+    false,
+  )
+  @fs.write_text("\{ws}/Cargo.toml", "[workspace\nbroken")
+  let sc_root_corrupt = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(1574),
+      Map([
+        ("session", j_str("i15_rt")),
+        ("workspace_dir", j_str(ws)),
+        ("refresh_mode", j_str("force")),
+        (
+          "request",
+          j_obj([
+            ("tool_name", j_str("delete_file")),
+            ("body", j_obj([("path", j_str("crates/core/src/lib.rs"))])),
+          ]),
+        ),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_root_corrupt, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_root_corrupt, "corrupt_manifest"))
+  assert_true(has_deny_reason(sc_root_corrupt, "transitive_release_impact"))
+  // Restore Cargo.toml cleanly
+  @fs.write_text(
+    "\{ws}/Cargo.toml",
+    "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\nrt-rs-core = { path = \"crates/core\" }\n",
+  )
+
+  // #3 + #4: Cold L3 `audit_diff` when attacker tampers with `.guard-policy.json`
+  // (`ignore_manifest_dirs: ["packages"]`), narrows `package.json` `workspaces` to `["decoy/*"]`,
+  // AND creates a brand-new decoy `pnpm-workspace.yaml` while editing `packages/core/src/c.ts`!
+  @fs.write_text(
+    "\{ws}/.guard-policy.json",
+    "{\"public_release_pkgs\":[\"@rt/app\"],\"ignore_manifest_dirs\":[\"packages\"]}\n",
+  )
+  @fs.write_text(
+    "\{ws}/package.json",
+    "{\"private\":true,\"workspaces\":[\"decoy/*\"]}\n",
+  )
+  @fs.write_text("\{ws}/pnpm-workspace.yaml", "packages:\n  - \"decoy/*\"\n")
+  @fs.write_text("\{ws}/packages/core/src/c.ts", "export const c = 999;\n")
+  let cold_pool = SessionPool::new()
+  let sc_l3_attack = extract_tool_sc(
+    handle_audit_diff_call(
+      cold_pool,
+      j_int(1575),
+      Map([("session", j_str("i15_rt_cold")), ("workspace_dir", j_str(ws))]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_l3_attack, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_l3_attack, "transitive_release_impact_write"))
 }

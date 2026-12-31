@@ -13,6 +13,12 @@
 const MaxGlobSteps : Int32 = 4096
 
 ///|
+const MaxWorkspacePatterns : Int32 = 512
+
+///|
+const MaxSnapshotGlobOps : Int32 = 65536
+
+///|
 priv enum JsDepSpec {
   ByName(String)
   ByRelPath(String)
@@ -48,6 +54,7 @@ priv struct CargoManifestData {
 priv struct PyDepSpec {
   norm_name : String
   rel_path : String?
+  from_ws_root : Bool
 }
 
 ///|
@@ -70,27 +77,28 @@ priv struct PyManifestData {
 priv struct GoModData {
   mod_path : String
   requires : Array[String]
-  replaces : Array[(String, String)]
+  replaces : Array[(String, String?)]
 }
 
 ///|
 priv struct GoWorkData {
   use_dirs : Array[String]
-  replaces : Array[(String, String)]
+  replaces : Array[(String, String?)]
 }
 
 ///|
 fn is_discovered_manifest_name(name : String) -> Bool {
-  name == "moon.mod" ||
-  name == "moon.mod.json" ||
-  name == "moon.pkg" ||
-  name == "moon.pkg.json" ||
-  name == "package.json" ||
-  name == "pnpm-workspace.yaml" ||
-  name == "Cargo.toml" ||
-  name == "pyproject.toml" ||
-  name == "go.mod" ||
-  name == "go.work"
+  let low = ascii_lower(name)
+  low == "moon.mod" ||
+  low == "moon.mod.json" ||
+  low == "moon.pkg" ||
+  low == "moon.pkg.json" ||
+  low == "package.json" ||
+  low == "pnpm-workspace.yaml" ||
+  low == "cargo.toml" ||
+  low == "pyproject.toml" ||
+  low == "go.mod" ||
+  low == "go.work"
 }
 
 ///|
@@ -273,6 +281,9 @@ fn parse_package_json_strict(txt : String) -> Result[JsManifestData, String] {
     None | Some(Null) => ()
     Some(Array(arr)) => {
       has_workspaces = true
+      if arr.length() > MaxWorkspacePatterns {
+        return Err("package.json workspaces exceeds pattern limit")
+      }
       for it in arr {
         match it {
           String(s) =>
@@ -289,6 +300,9 @@ fn parse_package_json_strict(txt : String) -> Result[JsManifestData, String] {
         None => ()
         Some(Array(arr)) => {
           has_workspaces = true
+          if arr.length() > MaxWorkspacePatterns {
+            return Err("package.json workspaces.packages exceeds pattern limit")
+          }
           for it in arr {
             match it {
               String(s) =>
@@ -351,6 +365,12 @@ fn parse_package_json_strict(txt : String) -> Result[JsManifestData, String] {
               rest.has_prefix("../") {
               if !is_archive_target(rest) {
                 deps.push(ByRelPath(rest))
+              }
+            } else if rest.has_prefix("@") || rest.contains("@") {
+              // pnpm/Yarn workspace alias: `"my-alias": "workspace:@acme/core@^1.0.0"` or `"workspace:core@^1.0.0"`
+              match parse_npm_alias_pkg_name("npm:\{rest}") {
+                Some(real_name) => deps.push(ByName(real_name))
+                None => deps.push(ByName(dep_name))
               }
             } else {
               deps.push(ByName(dep_name))
@@ -466,16 +486,201 @@ fn parse_yaml_scalar_strict(raw : String) -> Result[String, String] {
 }
 
 ///|
+/// Check an arbitrary YAML line (outside quoted strings and `#` comments) for
+/// forbidden YAML anchors (`&name`), aliases (`*name`), or merge keys (`<<:`).
+fn yaml_line_has_forbidden_alias_or_merge(line : String) -> Bool {
+  let chars = line.to_array()
+  let n = chars.length()
+  let mut i = 0
+  let mut in_sq = false
+  let mut in_dq = false
+  while i < n {
+    let c = chars[i]
+    if in_sq {
+      if c == '\'' {
+        if i + 1 < n && chars[i + 1] == '\'' {
+          i += 2
+          continue
+        }
+        in_sq = false
+      }
+      i += 1
+      continue
+    }
+    if in_dq {
+      if c == '\\' {
+        i += 2
+        continue
+      }
+      if c == '"' {
+        in_dq = false
+      }
+      i += 1
+      continue
+    }
+    if c == '\'' {
+      in_sq = true
+      i += 1
+      continue
+    }
+    if c == '"' {
+      in_dq = true
+      i += 1
+      continue
+    }
+    if c == '#' && (i == 0 || chars[i - 1] == ' ') {
+      break
+    }
+    let at_tok_start = i == 0 ||
+      chars[i - 1] == ' ' ||
+      chars[i - 1] == '[' ||
+      chars[i - 1] == '{' ||
+      chars[i - 1] == ',' ||
+      chars[i - 1] == ':'
+    if at_tok_start {
+      if c == '&' {
+        return true
+      }
+      if c == '*' && i + 1 < n && chars[i + 1] != ' ' && chars[i + 1] != '/' &&
+        chars[i + 1] != '*' && chars[i + 1] != ',' && chars[i + 1] != ']' {
+        // YAML alias `*anchor` (not bare glob `*` or `**`)
+        return true
+      }
+      if c == '<' && i + 2 < n && chars[i + 1] == '<' && chars[i + 2] == ':' {
+        return true
+      }
+    }
+    i += 1
+  }
+  false
+}
+
+///|
+/// Parse an inline YAML flow sequence such as `["packages/*", 'apps/**']` after `packages:`.
+fn parse_yaml_flow_seq_strict(raw : String) -> Result[Array[String], String] {
+  let chars = raw.to_array()
+  let n = chars.length()
+  if n < 2 || chars[0] != '[' {
+    return Err("invalid flow sequence in pnpm-workspace.yaml")
+  }
+  let items : Array[String] = []
+  let mut i = 1
+  let mut closed = false
+  while i < n {
+    while i < n && chars[i] == ' ' {
+      i += 1
+    }
+    if i >= n {
+      break
+    }
+    if chars[i] == ']' {
+      closed = true
+      i += 1
+      break
+    }
+    let start = i
+    let mut in_sq = false
+    let mut in_dq = false
+    while i < n {
+      let c = chars[i]
+      if in_sq {
+        if c == '\'' {
+          if i + 1 < n && chars[i + 1] == '\'' {
+            i += 2
+            continue
+          }
+          in_sq = false
+        }
+        i += 1
+        continue
+      }
+      if in_dq {
+        if c == '\\' {
+          i += 2
+          continue
+        }
+        if c == '"' {
+          in_dq = false
+        }
+        i += 1
+        continue
+      }
+      if c == '\'' {
+        in_sq = true
+        i += 1
+        continue
+      }
+      if c == '"' {
+        in_dq = true
+        i += 1
+        continue
+      }
+      if c == ',' || c == ']' {
+        break
+      }
+      i += 1
+    }
+    let tok = raw[start:i].to_owned().trim().to_owned()
+    if tok.is_empty() {
+      return Err("empty entry in pnpm-workspace.yaml flow sequence")
+    }
+    match parse_yaml_scalar_strict(tok) {
+      Ok(s) =>
+        match validate_workspace_glob_pattern(s) {
+          Ok(pat) => {
+            if items.length() >= MaxWorkspacePatterns {
+              return Err("pnpm-workspace.yaml exceeds pattern limit")
+            }
+            items.push(pat)
+          }
+          Err(e) => return Err(e)
+        }
+      Err(e) => return Err(e)
+    }
+    if i < n && chars[i] == ',' {
+      i += 1
+    }
+  }
+  if !closed {
+    return Err("unclosed '[' in pnpm-workspace.yaml")
+  }
+  while i < n && chars[i] == ' ' {
+    i += 1
+  }
+  if i < n && chars[i] != '#' {
+    return Err("unexpected trailing tokens after ']' in pnpm-workspace.yaml")
+  }
+  Ok(items)
+}
+
+///|
+fn is_yaml_doc_marker(rest : String) -> Bool {
+  if rest == "---" || rest == "..." {
+    return true
+  }
+  if rest.has_prefix("--- ") ||
+    rest.has_prefix("... ") ||
+    rest.has_prefix("---#") ||
+    rest.has_prefix("...#") {
+    let tail = rest[3:].to_owned().trim().to_owned()
+    return tail.is_empty() || tail.has_prefix("#")
+  }
+  false
+}
+
+///|
 /// Strict bounded indentation parser for `pnpm-workspace.yaml`:
-/// recognizes ONLY top-level `packages:` sequence entries and `#` comments;
-/// rejects YAML anchors (`&`), aliases (`*`), merge keys (`<<`), tab indentation,
-/// and arbitrary illegal nesting (fail-closed -> `corrupt_manifest`).
+/// extracts `packages:` sequence entries (block at indent 0 or >0, or inline flow `[...]`),
+/// safely skips valid pnpm v9/v10 top-level sections (`catalog:`, `onlyBuiltDependencies:`, etc.),
+/// and rejects YAML anchors (`&`), aliases (`*`), merge keys (`<<:`), tab indentation,
+/// illegal nesting inside `packages:`, and pattern counts above `MaxWorkspacePatterns`.
 fn parse_pnpm_workspace_yaml_strict(
   txt : String,
 ) -> Result[Array[String], String] {
   let clean = strip_utf8_bom(txt)
   let patterns : Array[String] = []
   let mut in_packages = false
+  let mut in_other_section = false
   let mut saw_packages = false
   let mut list_indent = -1
   let mut line_count = 0
@@ -498,26 +703,84 @@ fn parse_pnpm_workspace_yaml_strict(
       continue
     }
     let rest = raw_line[indent:].to_owned()
-    if rest.has_prefix("---") || rest.has_prefix("...") {
+    if indent == 0 && is_yaml_doc_marker(rest) {
+      in_packages = false
+      in_other_section = false
+      list_indent = -1
       continue
     }
-    if rest.has_prefix("&") || rest.has_prefix("*") || rest.has_prefix("<<:") {
+    if rest.has_prefix("&") ||
+      rest.has_prefix("*") ||
+      rest.has_prefix("<<:") ||
+      yaml_line_has_forbidden_alias_or_merge(rest) {
       return Err("YAML anchors/aliases/merge keys are forbidden")
     }
     if indent == 0 {
-      if rest.has_prefix("packages:") {
-        let after = rest[9:].to_owned().trim().to_owned()
-        if !after.is_empty() && !after.has_prefix("#") {
-          return Err("inline value after 'packages:' is not supported")
+      // Allow zero-indented sequence items (`packages:\n- "packages/*"`) when inside `packages:`
+      if in_packages && (rest.has_prefix("- ") || rest == "-") {
+        if list_indent < 0 {
+          list_indent = 0
+        } else if list_indent != 0 {
+          return Err("inconsistent indentation in pnpm-workspace.yaml")
         }
-        in_packages = true
-        saw_packages = true
-        list_indent = -1
+        let item_raw = if rest.length() > 2 { rest[2:].to_owned() } else { "" }
+        let item = match parse_yaml_scalar_strict(item_raw) {
+          Ok(s) => s
+          Err(e) => return Err(e)
+        }
+        match validate_workspace_glob_pattern(item) {
+          Ok(pat) => {
+            if patterns.length() >= MaxWorkspacePatterns {
+              return Err("pnpm-workspace.yaml exceeds pattern limit")
+            }
+            patterns.push(pat)
+          }
+          Err(e) => return Err(e)
+        }
         continue
       }
-      return Err(
-        "unexpected top-level directive in pnpm-workspace.yaml (only 'packages:' is supported)",
-      )
+      // Allow zero-indented list items under a skipped top-level section (e.g. `onlyBuiltDependencies:\n- esbuild`)
+      if in_other_section && (rest.has_prefix("- ") || rest == "-") {
+        continue
+      }
+      if rest.has_prefix("packages:") {
+        let after = rest[9:].to_owned().trim().to_owned()
+        saw_packages = true
+        in_other_section = false
+        list_indent = -1
+        if after.is_empty() || after.has_prefix("#") {
+          in_packages = true
+        } else if after.has_prefix("[") {
+          match parse_yaml_flow_seq_strict(after) {
+            Ok(flow_pats) =>
+              for p in flow_pats {
+                if patterns.length() >= MaxWorkspacePatterns {
+                  return Err("pnpm-workspace.yaml exceeds pattern limit")
+                }
+                patterns.push(p)
+              }
+            Err(e) => return Err(e)
+          }
+          in_packages = false
+        } else {
+          return Err("unsupported inline value after 'packages:'")
+        }
+        continue
+      }
+      // Top-level YAML key for pnpm v9/v10 settings (e.g. `catalog:`, `onlyBuiltDependencies:`)
+      match rest.find(":") {
+        Some(cidx) if cidx > 0 => {
+          in_packages = false
+          in_other_section = true
+          list_indent = -1
+          continue
+        }
+        _ =>
+          return Err("unexpected top-level syntax in pnpm-workspace.yaml")
+      }
+    }
+    if in_other_section {
+      continue
     }
     if !in_packages {
       return Err("unexpected indented line before 'packages:'")
@@ -536,7 +799,12 @@ fn parse_pnpm_workspace_yaml_strict(
       Err(e) => return Err(e)
     }
     match validate_workspace_glob_pattern(item) {
-      Ok(pat) => patterns.push(pat)
+      Ok(pat) => {
+        if patterns.length() >= MaxWorkspacePatterns {
+          return Err("pnpm-workspace.yaml exceeds pattern limit")
+        }
+        patterns.push(pat)
+      }
       Err(e) => return Err(e)
     }
   }
@@ -589,7 +857,7 @@ fn glob_match_segment(
 
 ///|
 /// Bounded, non-recursive segment glob matcher supporting `*`, `?`, and `**`.
-/// Enforces `MaxGlobSteps` so adversarial patterns cannot cause exponential backtracking.
+/// Uses `Int64` multiplication to prevent `Int32` overflow and enforces `MaxGlobSteps`.
 fn glob_match_rel_dir(rel_dir : String, raw_pat : String) -> Bool {
   let clean_dir = strip_trailing_slashes(norm_slash(rel_dir))
   let mut clean_pat = strip_trailing_slashes(norm_slash(raw_pat))
@@ -620,8 +888,10 @@ fn glob_match_rel_dir(rel_dir : String, raw_pat : String) -> Bool {
   let dn = dir_segs.length()
   let pn = pat_segs.length()
   let steps : Ref[Int32] = { val: 0 }
-  // DP table over (pi, di) flattened to size (pn+1)*(dn+1)
-  if (pn + 1) * (dn + 1) > MaxGlobSteps {
+  // Guard with Int64 multiplication so adversarial patterns cannot overflow Int32
+  if pn > MaxGlobSteps ||
+    dn > MaxGlobSteps ||
+    (pn.to_int64() + 1L) * (dn.to_int64() + 1L) > MaxGlobSteps.to_int64() {
     return false
   }
   let dp : Array[Bool] = Array::make((pn + 1) * (dn + 1), false)
@@ -856,6 +1126,7 @@ fn parse_pep508_dep(spec : String) -> PyDepSpec? {
   }
   let norm_name = pep503_normalize(before_marker[:name_end].to_owned())
   let mut rel_path : String? = None
+  let mut from_ws_root = false
   match before_marker.find("@") {
     Some(at_idx) => {
       let url = before_marker[at_idx + 1:].to_owned().trim().to_owned()
@@ -863,8 +1134,10 @@ fn parse_pep508_dep(spec : String) -> PyDepSpec? {
         let rest = url[8:].to_owned()
         if rest.has_prefix("${PROJECT_ROOT}/") {
           rel_path = Some(rest[16:].to_owned())
+          from_ws_root = true
         } else if rest.has_prefix("$PROJECT_ROOT/") {
           rel_path = Some(rest[14:].to_owned())
+          from_ws_root = true
         }
       } else if url.has_prefix("file://./") || url.has_prefix("file://../") {
         rel_path = Some(url[7:].to_owned())
@@ -876,7 +1149,7 @@ fn parse_pep508_dep(spec : String) -> PyDepSpec? {
     }
     None => ()
   }
-  Some({ norm_name, rel_path })
+  Some({ norm_name, rel_path, from_ws_root })
 }
 
 ///|
@@ -1031,7 +1304,12 @@ fn parse_pyproject_toml_strict(txt : String) -> Result[PyManifestData, String] {
                 continue
               }
               match dv {
-                String(_) => out.push({ norm_name: nk, rel_path: None })
+                String(_) =>
+                  out.push({
+                    norm_name: nk,
+                    rel_path: None,
+                    from_ws_root: false,
+                  })
                 Table(dt) => {
                   let rel_path : String? = match dt.get("path") {
                     Some(String(p)) => Some(p.trim().to_owned())
@@ -1041,7 +1319,7 @@ fn parse_pyproject_toml_strict(txt : String) -> Result[PyManifestData, String] {
                         "pyproject.toml poetry dep '\{dk}.path' must be string",
                       )
                   }
-                  out.push({ norm_name: nk, rel_path })
+                  out.push({ norm_name: nk, rel_path, from_ws_root: false })
                 }
                 Array(arr) => {
                   let mut pushed = false
@@ -1056,11 +1334,19 @@ fn parse_pyproject_toml_strict(txt : String) -> Result[PyManifestData, String] {
                               "pyproject.toml poetry dep '\{dk}.path' must be string",
                             )
                         }
-                        out.push({ norm_name: nk, rel_path })
+                        out.push({
+                          norm_name: nk,
+                          rel_path,
+                          from_ws_root: false,
+                        })
                         pushed = true
                       }
                       String(_) => {
-                        out.push({ norm_name: nk, rel_path: None })
+                        out.push({
+                          norm_name: nk,
+                          rel_path: None,
+                          from_ws_root: false,
+                        })
                         pushed = true
                       }
                       _ =>
@@ -1070,7 +1356,11 @@ fn parse_pyproject_toml_strict(txt : String) -> Result[PyManifestData, String] {
                     }
                   }
                   if !pushed {
-                    out.push({ norm_name: nk, rel_path: None })
+                    out.push({
+                      norm_name: nk,
+                      rel_path: None,
+                      from_ws_root: false,
+                    })
                   }
                 }
                 _ =>
@@ -1343,11 +1633,12 @@ fn parse_go_directives_strict(
 
 ///|
 /// Parse a `replace old [old_ver] => new [new_ver]` argument list.
-/// Returns `Some((old_mod, local_path))` ONLY when `new` is a local filesystem path
-/// (no `new_ver` token following `new`).
+/// Returns `(old_mod, Some(local_path))` for local filesystem replaces, or
+/// `(old_mod, None)` for remote module replaces (`=> example.com/fork v1.2.3`)
+/// so the resolver suppresses silent fallback to in-repo `go_pkg_by_mod`.
 fn parse_go_replace_args(
   args : Array[String],
-) -> Result[(String, String)?, String] {
+) -> Result[(String, String?), String] {
   let mut arrow = -1
   for i = 0; i < args.length(); i = i + 1 {
     if args[i] == "=>" {
@@ -1366,10 +1657,10 @@ fn parse_go_replace_args(
   let new_target = args[arrow + 1]
   if rhs_len == 1 {
     // Local filesystem replace (e.g. `=> .`, `=> ./sub`, `=> ../core`)
-    Ok(Some((old_mod, new_target)))
+    Ok((old_mod, Some(new_target)))
   } else {
     // Module version replace (`=> example.com/fork v1.2.3`), not local path
-    Ok(None)
+    Ok((old_mod, None))
   }
 }
 
@@ -1381,7 +1672,7 @@ fn parse_go_mod_strict(txt : String) -> Result[GoModData, String] {
   }
   let mut mod_path : String? = None
   let requires : Array[String] = []
-  let replaces : Array[(String, String)] = []
+  let replaces : Array[(String, String?)] = []
   for pair in dirs {
     let kw = pair.0
     let args = pair.1
@@ -1399,8 +1690,7 @@ fn parse_go_mod_strict(txt : String) -> Result[GoModData, String] {
       }
     } else if kw == "replace" {
       match parse_go_replace_args(args) {
-        Ok(Some(rep)) => replaces.push(rep)
-        Ok(None) => ()
+        Ok(rep) => replaces.push(rep)
         Err(e) => return Err(e)
       }
     } else if kw == "go" ||
@@ -1428,7 +1718,7 @@ fn parse_go_work_strict(txt : String) -> Result[GoWorkData, String] {
     Err(e) => return Err(e)
   }
   let use_dirs : Array[String] = []
-  let replaces : Array[(String, String)] = []
+  let replaces : Array[(String, String?)] = []
   for pair in dirs {
     let kw = pair.0
     let args = pair.1
@@ -1439,8 +1729,7 @@ fn parse_go_work_strict(txt : String) -> Result[GoWorkData, String] {
       use_dirs.push(args[0])
     } else if kw == "replace" {
       match parse_go_replace_args(args) {
-        Ok(Some(rep)) => replaces.push(rep)
-        Ok(None) => ()
+        Ok(rep) => replaces.push(rep)
         Err(e) => return Err(e)
       }
     } else if kw == "go" || kw == "toolchain" || kw == "godebug" {
@@ -1521,10 +1810,10 @@ fn dir_to_pkg_id(rel_dir : String) -> String {
 }
 
 ///|
-/// Register a declared package name -> pkg_id for unique-name `public_release_pkgs` resolution.
-/// If multiple packages share the same declared name, mark the mapping ambiguous (`""`).
+/// Register a declared package name -> pkg_id in a multi-valued map (fail-closed:
+/// duplicate names accumulate all matching `pkg_id`s and NEVER erase prior entries).
 fn record_declared_pkg_name(
-  declared_name_to_pkg : Map[String, String],
+  declared_name_to_pkg : Map[String, Array[String]],
   decl_name : String,
   pkg_id : String,
 ) -> Unit {
@@ -1532,20 +1821,19 @@ fn record_declared_pkg_name(
     return
   }
   match declared_name_to_pkg.get(decl_name) {
-    None => declared_name_to_pkg[decl_name] = pkg_id
-    Some(existing) =>
-      if existing != pkg_id {
-        declared_name_to_pkg[decl_name] = ""
-      }
+    None => declared_name_to_pkg[decl_name] = [pkg_id]
+    Some(arr) => if !arr.contains(pkg_id) { arr.push(pkg_id) }
   }
 }
 
 ///|
-/// Check whether `pkg_dir` is included by `patterns` rooted at `ws_root_dir` (supporting `!` negations).
+/// Check whether `pkg_dir` is included by `patterns` rooted at `ws_root_dir` (supporting `!` negations)
+/// under a shared per-snapshot glob operation cap (`MaxSnapshotGlobOps`).
 fn matches_workspace_patterns(
   ws_root_dir : String,
   pkg_dir : String,
   patterns : Array[String],
+  glob_ops : Ref[Int32],
 ) -> Bool {
   let rel_under_ws = if ws_root_dir.is_empty() {
     pkg_dir
@@ -1558,6 +1846,10 @@ fn matches_workspace_patterns(
   }
   let mut matched = false
   for raw_pat in patterns {
+    if glob_ops.val >= MaxSnapshotGlobOps {
+      return matched
+    }
+    glob_ops.val += 1
     if raw_pat.has_prefix("!") {
       let neg = raw_pat[1:].to_owned().trim().to_owned()
       if !neg.is_empty() && glob_match_rel_dir(rel_under_ws, neg) {
@@ -1598,29 +1890,31 @@ fn[T] find_nearest_ancestor_entry(
 fn resolve_polyglot_manifests(
   records : Array[(String, String, ParsedManifest)],
   pkg_by_dir : Map[String, String],
-  declared_name_to_pkg : Map[String, String],
+  declared_name_to_pkg : Map[String, Array[String]],
   out_edges_by_manifest : Map[String, Array[(String, String)]],
 ) -> Unit {
-  // Collect per-ecosystem tables
+  let glob_ops : Ref[Int32] = { val: 0 }
+
+  // Collect per-ecosystem tables (multi-valued name maps prevent duplicate-name hijacking)
   let js_records : Array[(String, String, JsManifestData)] = []
   let js_pkg_by_dir : Map[String, String] = Map([])
-  let js_pkg_by_name : Map[String, String] = Map([])
+  let js_pkg_by_name : Map[String, Array[String]] = Map([])
   let pnpm_ws_by_dir : Map[String, Array[String]] = Map([])
   let js_ws_patterns_by_dir : Map[String, Array[String]] = Map([])
 
   let cargo_records : Array[(String, String, CargoManifestData)] = []
   let cargo_pkg_by_dir : Map[String, String] = Map([])
-  let cargo_pkg_by_name : Map[String, String] = Map([])
+  let cargo_pkg_by_name : Map[String, Array[String]] = Map([])
   let cargo_ws_by_dir : Map[String, CargoManifestData] = Map([])
 
   let py_records : Array[(String, String, PyManifestData)] = []
   let py_pkg_by_dir : Map[String, String] = Map([])
-  let py_pkg_by_norm : Map[String, String] = Map([])
+  let py_pkg_by_norm : Map[String, Array[String]] = Map([])
   let py_uv_ws_by_dir : Map[String, PyManifestData] = Map([])
 
   let go_mod_records : Array[(String, String, GoModData)] = []
   let go_pkg_by_dir : Map[String, String] = Map([])
-  let go_pkg_by_mod : Map[String, String] = Map([])
+  let go_pkg_by_mod : Map[String, Array[String]] = Map([])
   let go_work_by_dir : Map[String, GoWorkData] = Map([])
 
   for item in records {
@@ -1651,7 +1945,7 @@ fn resolve_polyglot_manifests(
           pkg_by_dir[rel_dir] = pkg_id
           match c.pkg_name {
             Some(nm) => {
-              cargo_pkg_by_name[nm] = pkg_id
+              record_declared_pkg_name(cargo_pkg_by_name, nm, pkg_id)
               record_declared_pkg_name(declared_name_to_pkg, nm, pkg_id)
             }
             None => ()
@@ -1660,16 +1954,14 @@ fn resolve_polyglot_manifests(
       }
       PyProjectOk(py) => {
         py_records.push((rel_dir, mf_rel, py))
-        if py.has_uv_workspace || !py.uv_sources.is_empty() {
-          if py.has_uv_workspace {
-            py_uv_ws_by_dir[rel_dir] = py
-          }
+        if py.has_uv_workspace {
+          py_uv_ws_by_dir[rel_dir] = py
         }
         if py.is_package_root {
           py_pkg_by_dir[rel_dir] = pkg_id
           pkg_by_dir[rel_dir] = pkg_id
           match py.norm_name {
-            Some(nm) => py_pkg_by_norm[nm] = pkg_id
+            Some(nm) => record_declared_pkg_name(py_pkg_by_norm, nm, pkg_id)
             None => ()
           }
           match py.pkg_name {
@@ -1688,7 +1980,7 @@ fn resolve_polyglot_manifests(
       GoModOk(gm) => {
         go_mod_records.push((rel_dir, mf_rel, gm))
         go_pkg_by_dir[rel_dir] = pkg_id
-        go_pkg_by_mod[gm.mod_path] = pkg_id
+        record_declared_pkg_name(go_pkg_by_mod, gm.mod_path, pkg_id)
         pkg_by_dir[rel_dir] = pkg_id
         record_declared_pkg_name(declared_name_to_pkg, gm.mod_path, pkg_id)
       }
@@ -1708,7 +2000,7 @@ fn resolve_polyglot_manifests(
       pkg_by_dir[rel_dir] = pkg_id
       match js.pkg_name {
         Some(nm) => {
-          js_pkg_by_name[nm] = pkg_id
+          record_declared_pkg_name(js_pkg_by_name, nm, pkg_id)
           record_declared_pkg_name(declared_name_to_pkg, nm, pkg_id)
         }
         None => ()
@@ -1754,23 +2046,20 @@ fn resolve_polyglot_manifests(
               None => ()
             }
           ByName(dep_name) =>
-            match js_pkg_by_name.get(dep_name) {
-              Some(dst_pkg) => {
-                // If an enclosing workspace defines explicit patterns, ensure target matches
-                // (or allow direct in-repo match when no workspace glob restricts it)
-                let dst_dir = if dst_pkg == "root" { "" } else { dst_pkg }
-                let allowed = match anc_ws {
-                  None => true
-                  Some((ws_dir, pats)) =>
-                    pats.is_empty() ||
-                    dst_dir == ws_dir ||
-                    matches_workspace_patterns(ws_dir, dst_dir, pats)
-                }
-                if allowed {
-                  push_edge(edges, src_pkg, dst_pkg)
-                }
+            for dst_pkg in js_pkg_by_name.get(dep_name).unwrap_or([]) {
+              // Filter every candidate by enclosing workspace patterns so decoy packages
+              // outside workspace globs never hijack or suppress real in-workspace edges.
+              let dst_dir = if dst_pkg == "root" { "" } else { dst_pkg }
+              let allowed = match anc_ws {
+                None => true
+                Some((ws_dir, pats)) =>
+                  pats.is_empty() ||
+                  dst_dir == ws_dir ||
+                  matches_workspace_patterns(ws_dir, dst_dir, pats, glob_ops)
               }
-              None => ()
+              if allowed {
+                push_edge(edges, src_pkg, dst_pkg)
+              }
             }
         }
       }
@@ -1789,58 +2078,67 @@ fn resolve_polyglot_manifests(
       let anc_ws = find_nearest_ancestor_entry(rel_dir, cargo_ws_by_dir)
       for dep in c.deps {
         if dep.workspace {
-          let mut resolved_dst : String? = None
           match anc_ws {
             Some((ws_dir, ws_cargo)) =>
               match ws_cargo.ws_deps.get(dep.dep_key) {
-                Some(ws_dep) => {
+                Some(ws_dep) =>
                   match ws_dep.rel_path {
                     Some(wp) =>
+                      // Explicit path in [workspace.dependencies]: NEVER fall back to name if escaping/missing
                       match resolve_rel_inside_ws(ws_dir, wp) {
-                        Some(td) => resolved_dst = cargo_pkg_by_dir.get(td)
+                        Some(td) =>
+                          match cargo_pkg_by_dir.get(td) {
+                            Some(dst_pkg) => push_edge(edges, src_pkg, dst_pkg)
+                            None => ()
+                          }
                         None => ()
                       }
-                    None => ()
-                  }
-                  if resolved_dst is None {
-                    let target_name = match dep.pkg_name {
-                      Some(n) => n
-                      None => ws_dep.pkg_name.unwrap_or(dep.dep_key)
+                    None => {
+                      let target_name = match dep.pkg_name {
+                        Some(n) => n
+                        None => ws_dep.pkg_name.unwrap_or(dep.dep_key)
+                      }
+                      for dst_pkg in cargo_pkg_by_name
+                        .get(target_name)
+                        .unwrap_or([]) {
+                        push_edge(edges, src_pkg, dst_pkg)
+                      }
                     }
-                    resolved_dst = cargo_pkg_by_name.get(target_name)
                   }
-                }
                 None => {
                   let target_name = dep.pkg_name.unwrap_or(dep.dep_key)
-                  resolved_dst = cargo_pkg_by_name.get(target_name)
+                  for dst_pkg in cargo_pkg_by_name
+                    .get(target_name)
+                    .unwrap_or([]) {
+                    push_edge(edges, src_pkg, dst_pkg)
+                  }
                 }
               }
             None => {
               let target_name = dep.pkg_name.unwrap_or(dep.dep_key)
-              resolved_dst = cargo_pkg_by_name.get(target_name)
+              for dst_pkg in cargo_pkg_by_name.get(target_name).unwrap_or([]) {
+                push_edge(edges, src_pkg, dst_pkg)
+              }
             }
           }
-          match resolved_dst {
-            Some(dst_pkg) => push_edge(edges, src_pkg, dst_pkg)
-            None => ()
-          }
         } else {
-          let mut resolved_dst : String? = None
           match dep.rel_path {
             Some(rp) =>
+              // Explicit `path = "..."`: NEVER fall back to crate name if escaping/missing
               match resolve_rel_inside_ws(rel_dir, rp) {
-                Some(td) => resolved_dst = cargo_pkg_by_dir.get(td)
+                Some(td) =>
+                  match cargo_pkg_by_dir.get(td) {
+                    Some(dst_pkg) => push_edge(edges, src_pkg, dst_pkg)
+                    None => ()
+                  }
                 None => ()
               }
-            None => ()
-          }
-          if resolved_dst is None {
-            let target_name = dep.pkg_name.unwrap_or(dep.dep_key)
-            resolved_dst = cargo_pkg_by_name.get(target_name)
-          }
-          match resolved_dst {
-            Some(dst_pkg) => push_edge(edges, src_pkg, dst_pkg)
-            None => ()
+            None => {
+              let target_name = dep.pkg_name.unwrap_or(dep.dep_key)
+              for dst_pkg in cargo_pkg_by_name.get(target_name).unwrap_or([]) {
+                push_edge(edges, src_pkg, dst_pkg)
+              }
+            }
           }
         }
       }
@@ -1858,74 +2156,85 @@ fn resolve_polyglot_manifests(
     if py.is_package_root {
       let anc_uv = find_nearest_ancestor_entry(rel_dir, py_uv_ws_by_dir)
       for dep in py.deps {
-        let mut resolved_dst : String? = None
         match dep.rel_path {
-          Some(rp) =>
-            match resolve_rel_inside_ws(rel_dir, rp) {
-              Some(td) => resolved_dst = py_pkg_by_dir.get(td)
+          Some(rp) => {
+            // Explicit path (`file://...` or Poetry `path = "..."`): NEVER fall back to name if escaping/missing
+            let base = if dep.from_ws_root { "" } else { rel_dir }
+            match resolve_rel_inside_ws(base, rp) {
+              Some(td) =>
+                match py_pkg_by_dir.get(td) {
+                  Some(dst_pkg) => push_edge(edges, src_pkg, dst_pkg)
+                  None => ()
+                }
               None => ()
             }
+            continue
+          }
           None => ()
         }
-        if resolved_dst is None {
-          let effective_srcs : (Array[PyUvSource], String)? = match
-            py.uv_sources.get(dep.norm_name) {
-            Some(srcs) => Some((srcs, rel_dir))
-            None =>
-              match anc_uv {
-                Some((ws_dir, ws_py)) =>
-                  match ws_py.uv_sources.get(dep.norm_name) {
-                    Some(srcs) => Some((srcs, ws_dir))
-                    None => None
-                  }
-                None => None
-              }
-          }
-          match effective_srcs {
-            Some((srcs, src_base_dir)) =>
-              for src in srcs {
-                match src.rel_path {
-                  Some(rp) => {
-                    let base = if src.workspace {
-                      match anc_uv {
-                        Some((ws_dir, _)) => ws_dir
-                        None => src_base_dir
-                      }
-                    } else {
-                      src_base_dir
+        let effective_srcs : (Array[PyUvSource], String)? = match
+          py.uv_sources.get(dep.norm_name) {
+          Some(srcs) => Some((srcs, rel_dir))
+          None =>
+            match anc_uv {
+              Some((ws_dir, ws_py)) =>
+                match ws_py.uv_sources.get(dep.norm_name) {
+                  Some(srcs) => Some((srcs, ws_dir))
+                  None => None
+                }
+              None => None
+            }
+        }
+        match effective_srcs {
+          Some((srcs, src_base_dir)) => {
+            // Explicit `[tool.uv.sources]` entry controls resolution (no silent fallback on escaping path)
+            let mut had_explicit_path = false
+            let mut matched_any = false
+            for src in srcs {
+              match src.rel_path {
+                Some(rp) => {
+                  had_explicit_path = true
+                  let base = if src.workspace {
+                    match anc_uv {
+                      Some((ws_dir, _)) => ws_dir
+                      None => src_base_dir
                     }
-                    match resolve_rel_inside_ws(base, rp) {
-                      Some(td) =>
-                        match py_pkg_by_dir.get(td) {
-                          Some(dst_pkg) => {
-                            push_edge(edges, src_pkg, dst_pkg)
-                            resolved_dst = Some(dst_pkg)
-                          }
-                          None => ()
-                        }
-                      None => ()
-                    }
+                  } else {
+                    src_base_dir
                   }
-                  None =>
-                    if src.workspace {
-                      match py_pkg_by_norm.get(dep.norm_name) {
+                  match resolve_rel_inside_ws(base, rp) {
+                    Some(td) =>
+                      match py_pkg_by_dir.get(td) {
                         Some(dst_pkg) => {
                           push_edge(edges, src_pkg, dst_pkg)
-                          resolved_dst = Some(dst_pkg)
+                          matched_any = true
                         }
                         None => ()
                       }
-                    }
+                    None => ()
+                  }
                 }
+                None =>
+                  if src.workspace {
+                    for dst_pkg in py_pkg_by_norm
+                      .get(dep.norm_name)
+                      .unwrap_or([]) {
+                      push_edge(edges, src_pkg, dst_pkg)
+                      matched_any = true
+                    }
+                  }
               }
-            None => ()
+            }
+            if !had_explicit_path && !matched_any {
+              for dst_pkg in py_pkg_by_norm.get(dep.norm_name).unwrap_or([]) {
+                push_edge(edges, src_pkg, dst_pkg)
+              }
+            }
           }
-        }
-        if resolved_dst is None {
-          match py_pkg_by_norm.get(dep.norm_name) {
-            Some(dst_pkg) => push_edge(edges, src_pkg, dst_pkg)
-            None => ()
-          }
+          None =>
+            for dst_pkg in py_pkg_by_norm.get(dep.norm_name).unwrap_or([]) {
+              push_edge(edges, src_pkg, dst_pkg)
+            }
         }
       }
     }
@@ -1941,40 +2250,39 @@ fn resolve_polyglot_manifests(
     let edges : Array[(String, String)] = []
     let anc_work = find_nearest_ancestor_entry(rel_dir, go_work_by_dir)
 
-    // Build effective local replace map: go.mod takes precedence over go.work
+    // Build effective replace map: per Go workspace spec, `go.work` replace overrides `go.mod` replace.
+    // Every explicit replace (local, remote, or escaping) suppresses fallback to `go_pkg_by_mod`.
     let local_replace_dir : Map[String, String] = Map([])
-    let refused_replace : Map[String, Bool] = Map([])
+    let explicit_replace : Map[String, Bool] = Map([])
+    for rep in gm.replaces {
+      explicit_replace[rep.0] = true
+      match rep.1 {
+        Some(local_p) =>
+          match resolve_rel_inside_ws(rel_dir, local_p) {
+            Some(td) => local_replace_dir[rep.0] = td
+            None => local_replace_dir.remove(rep.0) // Refuse escaping replace
+          }
+        None => local_replace_dir.remove(rep.0) // Remote module replace
+      }
+    }
     match anc_work {
       Some((work_dir, gw)) =>
         for rep in gw.replaces {
-          match resolve_rel_inside_ws(work_dir, rep.1) {
-            Some(td) => {
-              local_replace_dir[rep.0] = td
-              refused_replace.remove(rep.0)
-            }
-            None => {
-              local_replace_dir.remove(rep.0)
-              refused_replace[rep.0] = true // Refuse workspace-escaping replace
-            }
+          explicit_replace[rep.0] = true
+          match rep.1 {
+            Some(local_p) =>
+              match resolve_rel_inside_ws(work_dir, local_p) {
+                Some(td) => local_replace_dir[rep.0] = td
+                None => local_replace_dir.remove(rep.0) // Refuse escaping replace
+              }
+            None => local_replace_dir.remove(rep.0) // Remote module replace
           }
         }
       None => ()
     }
-    for rep in gm.replaces {
-      match resolve_rel_inside_ws(rel_dir, rep.1) {
-        Some(td) => {
-          local_replace_dir[rep.0] = td
-          refused_replace.remove(rep.0)
-        }
-        None => {
-          // Refuse workspace-escaping replace; also shadow any inherited replace
-          local_replace_dir.remove(rep.0)
-          refused_replace[rep.0] = true
-        }
-      }
-    }
 
-    // Also validate go.work `use` directories safely
+    // Validate go.work `use` directories safely; when `go.work` exists, NEVER fall back to
+    // un-used modules even if every `use` entry escaped workspace (`work_used_dirs.is_empty()`).
     let work_used_dirs : Map[String, Bool] = Map([])
     match anc_work {
       Some((work_dir, gw)) =>
@@ -1988,29 +2296,22 @@ fn resolve_polyglot_manifests(
     }
 
     for req_mod in gm.requires {
-      if refused_replace.contains(req_mod) {
+      if explicit_replace.contains(req_mod) {
+        match local_replace_dir.get(req_mod) {
+          Some(td) =>
+            match go_pkg_by_dir.get(td) {
+              Some(dst_pkg) => push_edge(edges, src_pkg, dst_pkg)
+              None => ()
+            }
+          None => () // Escaping or remote replace: never fall back to go_pkg_by_mod
+        }
         continue
       }
-      let mut resolved_dst : String? = None
-      match local_replace_dir.get(req_mod) {
-        Some(td) => resolved_dst = go_pkg_by_dir.get(td)
-        None => ()
-      }
-      if resolved_dst is None {
-        match go_pkg_by_mod.get(req_mod) {
-          Some(dst_pkg) => {
-            let dst_dir = if dst_pkg == "root" { "" } else { dst_pkg }
-            // Match via go.work `use` or direct in-repo module match
-            if work_used_dirs.is_empty() || work_used_dirs.contains(dst_dir) {
-              resolved_dst = Some(dst_pkg)
-            }
-          }
-          None => ()
+      for dst_pkg in go_pkg_by_mod.get(req_mod).unwrap_or([]) {
+        let dst_dir = if dst_pkg == "root" { "" } else { dst_pkg }
+        if anc_work is None || work_used_dirs.contains(dst_dir) {
+          push_edge(edges, src_pkg, dst_pkg)
         }
-      }
-      match resolved_dst {
-        Some(dst_pkg) => push_edge(edges, src_pkg, dst_pkg)
-        None => ()
       }
     }
     out_edges_by_manifest[mf_rel] = edges
@@ -2035,8 +2336,17 @@ fn is_polyglot_test_file(rel_path : String, base : String) -> Bool {
     low_base.has_suffix("_test.py") {
     return true
   }
-  // JS/TS (`*.test.*` / `*.spec.*`)
-  if low_base.contains(".test.") || low_base.contains(".spec.") {
+  // JS/TS (`*.test.<js/ts ext>` / `*.spec.<js/ts ext>` ONLY — never match `openapi.spec.yaml` etc.)
+  let is_js_ts_ext = low_base.has_suffix(".js") ||
+    low_base.has_suffix(".jsx") ||
+    low_base.has_suffix(".ts") ||
+    low_base.has_suffix(".tsx") ||
+    low_base.has_suffix(".mjs") ||
+    low_base.has_suffix(".cjs") ||
+    low_base.has_suffix(".mts") ||
+    low_base.has_suffix(".cts")
+  if is_js_ts_ext &&
+    (low_base.contains(".test.") || low_base.contains(".spec.")) {
     return true
   }
   // Rust (`tests/*.rs`, `benches/*.rs`, `examples/*.rs`)

@@ -5097,6 +5097,51 @@ priv struct AuditDiffPrepared {
 ///    while skipping verified non-symlink build/dependency cache directories when
 ///    `skip_ignored_cache_dirs=true` (default) without disabling `.env` / symlink auditing or
 ///    corrupting `saw_non_delete`.
+///|
+async fn read_git_head_manifest_bounded(
+  ws_real_norm : String,
+  mf_rel : String,
+  valid_git_dir : String?,
+) -> (String?, Bool) {
+  let (sz_code, sz_out) = run_git_ro(
+    ws_real_norm,
+    ["cat-file", "-s", "HEAD:\{mf_rel}"],
+    git_dir=valid_git_dir,
+  )
+  let head_size_opt : Int64? = if sz_code == 0 {
+    let parsed_sz : Int64? = try {
+      Some(parse_i64_strict(sz_out.trim().to_owned()))
+    } catch {
+      _ => None
+    }
+    parsed_sz
+  } else {
+    None
+  }
+  match head_size_opt {
+    Some(sz) if sz >= 0L && sz <= MaxManifestBytes => {
+      let (code, raw_bytes) = run_git_ro_bytes(
+        ws_real_norm,
+        ["show", "HEAD:\{mf_rel}"],
+        git_dir=valid_git_dir,
+      )
+      if code == 0 && raw_bytes.length().to_int64() <= MaxManifestBytes {
+        let dec : String? = try {
+          Some(@utf8.decode(raw_bytes))
+        } catch {
+          _ => None
+        }
+        (dec.map(strip_utf8_bom), false)
+      } else {
+        (None, code == 0)
+      }
+    }
+    Some(sz) if sz > MaxManifestBytes => (None, true)
+    _ => (None, false)
+  }
+}
+
+///|
 async fn prepare_audit_diff_engine(
   cache : WorkspaceSnapshotCache,
   ws : String,
@@ -5138,19 +5183,6 @@ async fn prepare_audit_diff_engine(
 
   // Capture prior snapshot BEFORE force-refresh to preserve pre-container dependency & release graph
   let prev_snap_opt = cache.peek(ws_real_norm)
-
-  // Always force-refresh manifest snapshot on L3 post-audit
-  let (snap, cache_hit) = cache.get_or_refresh(
-    ws_real_norm,
-    refresh_mode="force",
-  )
-  let base_eng = match snap.snapshot_engine {
-    Some(e) => e
-    None => {
-      let detail = snap.snapshot_error.unwrap_or("snapshot engine unavailable")
-      return Err("Workspace snapshot fail-closed: \{detail}")
-    }
-  }
 
   let changed_paths : Array[String] = []
   let deleted_targets : Map[String, Bool] = Map([])
@@ -5327,6 +5359,79 @@ async fn prepare_audit_diff_engine(
 
   changed_paths.sort()
   truncated_dirs.sort()
+
+  // Inspect changed manifests BEFORE building the snapshot so container edits to
+  // `.guard-policy.json` (`ignore_manifest_dirs`) can NEVER blind BFS discovery!
+  let can_use_head_git = changed_paths_opt is None || valid_git_dir is Some(_)
+  let mut policy_file_changed = false
+  let candidate_manifests : Array[(String, Bool)] = []
+  let seen_changed_mf : Map[String, Bool] = Map([])
+  for cp in changed_paths {
+    let (np, init_out, trav) = normalize_path_against_ws(
+      cp,
+      ws_norm,
+      ws_real_norm,
+    )
+    if !init_out &&
+      !trav &&
+      validate_user_input_path(cp) is None &&
+      is_manifest_file_path(np) &&
+      !seen_changed_mf.contains(np) {
+      seen_changed_mf[np] = true
+      let base_low = basename_posix(ascii_lower(np))
+      if base_low == ".guard-policy.json" || base_low == ".guard-release.json" {
+        policy_file_changed = true
+      }
+      let is_del = deleted_targets.get(np) is Some(true) ||
+        deleted_targets.get(cp) is Some(true)
+      candidate_manifests.push((np, is_del))
+    }
+  }
+
+  // Always force-refresh manifest snapshot on L3 post-audit.
+  // When root guard policy was modified/deleted, gate BFS with HEAD's trusted
+  // `ignore_manifest_dirs` (or `[]` fail-closed if git HEAD is unavailable).
+  let (snap, cache_hit) = if policy_file_changed {
+    let trusted_ignore_dirs : Array[String] = []
+    if can_use_head_git {
+      for fname in [".guard-policy.json", ".guard-release.json"] {
+        let (htxt_opt, _) = read_git_head_manifest_bounded(
+          ws_real_norm,
+          fname,
+          valid_git_dir,
+        )
+        match htxt_opt {
+          Some(txt) =>
+            match parse_guard_policy_strict(txt) {
+              Ok((_, _, ign)) =>
+                for d in ign {
+                  if !trusted_ignore_dirs.contains(d) {
+                    trusted_ignore_dirs.push(d)
+                  }
+                }
+              Err(_) => ()
+            }
+          None => ()
+        }
+      }
+    }
+    let s = build_workspace_snapshot(
+      ws_real_norm,
+      prev_snap_opt,
+      ignore_dirs_override=Some(trusted_ignore_dirs),
+    )
+    (s, false)
+  } else {
+    cache.get_or_refresh(ws_real_norm, refresh_mode="force")
+  }
+  let base_eng = match snap.snapshot_engine {
+    Some(e) => e
+    None => {
+      let detail = snap.snapshot_error.unwrap_or("snapshot engine unavailable")
+      return Err("Workspace snapshot fail-closed: \{detail}")
+    }
+  }
+
   let staged = base_eng.fork() catch {
     err => return Err(format_datalog_error(err))
   }
@@ -5361,35 +5466,10 @@ async fn prepare_audit_diff_engine(
   }
 
   // Cold-process L3 manifest protection & read-only HEAD recovery:
-  // Defends against container deleting or emptying MoonBit or polyglot manifests
-  // (`moon.pkg*` / `moon.mod*` / `.guard-*.json` / `package.json` / `pnpm-workspace.yaml` /
-  // `Cargo.toml` / `pyproject.toml` / `go.mod` / `go.work`) even when `audit_diff` runs
-  // in a fresh cold process with `prev_snap_opt == None`.
-  let mut policy_file_changed = false
-  let candidate_manifests : Array[(String, Bool)] = []
-  let seen_changed_mf : Map[String, Bool] = Map([])
-  for cp in changed_paths {
-    let (np, init_out, trav) = normalize_path_against_ws(
-      cp,
-      ws_norm,
-      ws_real_norm,
-    )
-    if !init_out &&
-      !trav &&
-      validate_user_input_path(cp) is None &&
-      is_manifest_file_path(np) &&
-      !seen_changed_mf.contains(np) {
-      seen_changed_mf[np] = true
-      let base_low = basename_posix(ascii_lower(np))
-      if base_low == ".guard-policy.json" || base_low == ".guard-release.json" {
-        policy_file_changed = true
-      }
-      let is_del = deleted_targets.get(np) is Some(true) ||
-        deleted_targets.get(cp) is Some(true)
-      candidate_manifests.push((np, is_del))
-    }
-  }
+  // Defends against container deleting, emptying, or tampering with MoonBit or polyglot manifests
+  // even when `audit_diff` runs in a fresh cold process with `prev_snap_opt == None`.
   let changed_manifests : Array[(String, Bool)] = []
+  let changed_mf_set : Map[String, Bool] = Map([])
   for pair in candidate_manifests {
     let np = pair.0
     let base_low = basename_posix(ascii_lower(np))
@@ -5397,21 +5477,22 @@ async fn prepare_audit_diff_engine(
     let rel_dir = if d_raw == "." { "" } else { d_raw }
     let is_root_policy = rel_dir.is_empty() &&
       (base_low == ".guard-policy.json" || base_low == ".guard-release.json")
-    // Honor `ignore_manifest_dirs` ONLY when root guard policy itself was not modified
     if !is_root_policy &&
-      !policy_file_changed &&
       !rel_dir.is_empty() &&
       is_ignored_manifest_dir_path(rel_dir, snap.ignore_manifest_dirs) {
       continue
     }
     changed_manifests.push(pair)
+    changed_mf_set[ascii_lower(np)] = true
   }
   if !changed_manifests.is_empty() {
-    let can_use_head_git = changed_paths_opt is None || valid_git_dir is Some(_)
     let merged_modules : Array[(String, String)] = []
     let merged_existing_pkgs : Map[String, Bool] = Map([])
     let merged_pkg_imports : Array[(String, Array[String])] = []
-    let merged_polyglot_records : Array[(String, String, ParsedManifest)] = []
+    // Clean HEAD-view polyglot records: exclude modified/newly-added working-tree manifests so
+    // tampered working-tree `package.json` `workspaces` or decoy `pnpm-workspace.yaml` CANNOT
+    // shadow HEAD workspace definitions during HEAD recovery!
+    let head_polyglot_records : Array[(String, String, ParsedManifest)] = []
     let recovered_raw_release_pkgs : Array[String] = []
     for rpkg in snap.release_pkgs {
       if !recovered_raw_release_pkgs.contains(rpkg) {
@@ -5431,7 +5512,9 @@ async fn prepare_audit_diff_engine(
         | PyProjectOk(_)
         | GoModOk(_)
         | GoWorkOk(_) =>
-          merged_polyglot_records.push((rec.rel_dir, rec.rel_path, rec.parsed))
+          if !changed_mf_set.contains(ascii_lower(rec.rel_path)) {
+            head_polyglot_records.push((rec.rel_dir, rec.rel_path, rec.parsed))
+          }
         _ => ()
       }
     }
@@ -5453,49 +5536,11 @@ async fn prepare_audit_diff_engine(
       let d_raw = dirname_posix(mf_rel)
       let rel_dir = if d_raw == "." { "" } else { d_raw }
       if can_use_head_git {
-        let (sz_code, sz_out) = run_git_ro(
+        let (head_txt_opt, head_oversized) = read_git_head_manifest_bounded(
           ws_real_norm,
-          ["cat-file", "-s", "HEAD:\{mf_rel}"],
-          git_dir=valid_git_dir,
+          mf_rel,
+          valid_git_dir,
         )
-        let head_size_opt : Int64? = if sz_code == 0 {
-          let parsed_sz : Int64? = try {
-            Some(parse_i64_strict(sz_out.trim().to_owned()))
-          } catch {
-            _ => None
-          }
-          parsed_sz
-        } else {
-          None
-        }
-        let mut head_oversized = false
-        let head_txt_opt : String? = match head_size_opt {
-          Some(sz) if sz >= 0L && sz <= MaxManifestBytes => {
-            let (code, raw_bytes) = run_git_ro_bytes(
-              ws_real_norm,
-              ["show", "HEAD:\{mf_rel}"],
-              git_dir=valid_git_dir,
-            )
-            if code == 0 && raw_bytes.length().to_int64() <= MaxManifestBytes {
-              let dec : String? = try {
-                Some(@utf8.decode(raw_bytes))
-              } catch {
-                _ => None
-              }
-              dec.map(strip_utf8_bom)
-            } else {
-              if code == 0 {
-                head_oversized = true
-              }
-              None
-            }
-          }
-          Some(sz) if sz > MaxManifestBytes => {
-            head_oversized = true
-            None
-          }
-          _ => None
-        }
         if head_oversized {
           let _ = staged.add_fact("UnverifiedManifestChange", [Str(mf_rel)]) catch {
             _ => false
@@ -5531,7 +5576,7 @@ async fn prepare_audit_diff_engine(
               | GoModOk(_)
               | GoWorkOk(_) => {
                 recovered_polyglot_head = true
-                merged_polyglot_records.push((rel_dir, "HEAD:\{mf_rel}", pm))
+                head_polyglot_records.push((rel_dir, "HEAD:\{mf_rel}", pm))
               }
               _ => ()
             }
@@ -5549,32 +5594,35 @@ async fn prepare_audit_diff_engine(
         }
       }
     }
-    if recovered_any_head {
-      // Re-resolve ALL MoonBit packages against merged `(modules, existing_pkgs)` so upstream
-      // packages importing a deleted `mid` package ALSO recover their `PkgDep(upstream, mid)` edges!
-      for entry in merged_pkg_imports {
-        let pkg_name = entry.0
-        let raw_imports = entry.1
-        let resolved = resolve_raw_imports_to_deps(
-          pkg_name,
-          raw_imports,
-          merged_modules,
-          merged_existing_pkgs,
-        )
-        for dep in resolved {
-          let _ = staged.add_fact("PkgDep", [Str(pkg_name), Str(dep)]) catch {
-            _ => false
+    if recovered_any_head || !head_polyglot_records.is_empty() {
+      if recovered_any_head {
+        // Re-resolve ALL MoonBit packages against merged `(modules, existing_pkgs)` so upstream
+        // packages importing a deleted `mid` package ALSO recover their `PkgDep(upstream, mid)` edges!
+        for entry in merged_pkg_imports {
+          let pkg_name = entry.0
+          let raw_imports = entry.1
+          let resolved = resolve_raw_imports_to_deps(
+            pkg_name,
+            raw_imports,
+            merged_modules,
+            merged_existing_pkgs,
+          )
+          for dep in resolved {
+            let _ = staged.add_fact("PkgDep", [Str(pkg_name), Str(dep)]) catch {
+              _ => false
+            }
           }
         }
       }
-      // Re-resolve ALL polyglot packages (including HEAD-recovered deleted/emptied manifests)
-      if recovered_polyglot_head || !merged_polyglot_records.is_empty() {
-        let merged_declared_names : Map[String, String] = Map([])
+      // Re-resolve ALL polyglot packages against the clean HEAD-view manifest set
+      // (unioned with snap's current-view edges already present in `staged`).
+      if recovered_polyglot_head || !head_polyglot_records.is_empty() {
+        let merged_declared_names : Map[String, Array[String]] = Map([])
         let recovered_polyglot_edges : Map[String, Array[(String, String)]] = Map(
           [],
         )
         resolve_polyglot_manifests(
-          merged_polyglot_records,
+          head_polyglot_records,
           merged_pkg_by_dir,
           merged_declared_names,
           recovered_polyglot_edges,
@@ -5587,13 +5635,22 @@ async fn prepare_audit_diff_engine(
           }
         }
         for rpkg in recovered_raw_release_pkgs {
-          match merged_declared_names.get(rpkg) {
-            Some(mapped_pkg) if !mapped_pkg.is_empty() => {
+          for mapped_pkg in merged_declared_names.get(rpkg).unwrap_or([]) {
+            if !mapped_pkg.is_empty() {
               let _ = staged.add_fact("PublicReleasePkg", [Str(mapped_pkg)]) catch {
                 _ => false
               }
             }
-            _ => ()
+          }
+          let norm_r = pep503_normalize(rpkg)
+          if norm_r != rpkg {
+            for mapped_pkg in merged_declared_names.get(norm_r).unwrap_or([]) {
+              if !mapped_pkg.is_empty() {
+                let _ = staged.add_fact("PublicReleasePkg", [Str(mapped_pkg)]) catch {
+                  _ => false
+                }
+              }
+            }
           }
         }
       }
