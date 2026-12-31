@@ -564,7 +564,7 @@ async fn main {
         @env.exit(code)
       }
     }
-    CliError(msg, host_opt) => {
+    CliError(msg, host_opt, is_hook_error) => {
       match host_opt {
         Some(host) => {
           let out = format_hook_fail_closed(host, msg)
@@ -578,7 +578,7 @@ async fn main {
           @stdio.stderr.text.write("latticelog-mcp error: \{msg}\n") catch {
             _ => ()
           }
-          @env.exit(1)
+          @env.exit(if is_hook_error { 2 } else { 1 })
         }
       }
     }

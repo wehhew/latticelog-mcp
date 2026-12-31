@@ -40,7 +40,7 @@ priv enum CliCommand {
   ShowHelp
   RunHook(HookConfig)
   RunAuditDiff(AuditDiffCliConfig)
-  CliError(String, HookHost?)
+  CliError(String, HookHost?, Bool)
 }
 
 ///|
@@ -95,25 +95,52 @@ fn parse_cli_args(args : Array[String]) -> CliCommand {
   if args.length() <= 1 {
     return ServeMcp
   }
+  // Pre-scan for `--hook` so any flag error (even before `--hook` or with a mistyped host)
+  // always exits with fail-closed hook code 2 (and emits host deny JSON if host is recognized).
+  let mut hook_requested = false
+  let mut prescanned_host : HookHost? = None
+  for k = 1; k < args.length(); k = k + 1 {
+    let a = args[k]
+    if a == "--hook" {
+      hook_requested = true
+      if k + 1 < args.length() {
+        prescanned_host = parse_hook_host(args[k + 1])
+      }
+    } else if a.has_prefix("--hook=") {
+      hook_requested = true
+      prescanned_host = parse_hook_host(a[7:].to_owned())
+    }
+  }
+
   let mut mode = ""
   let mut host_opt : HookHost? = None
   let mut workspace_dir : String? = None
   let mut deny_only = true
   let mut refresh_mode = "auto"
+  let mut refresh_mode_set = false
   let mut changed_paths_acc : Array[String]? = None
   let mut git_dir : String? = None
   let mut include_ignored = true
+  let mut include_ignored_set = false
   let mut skip_ignored_cache_dirs = true
+  let mut skip_ignored_cache_dirs_set = false
   let mut json_output = false
 
+  fn err_cmd(msg : String) -> CliCommand {
+    let h = match host_opt {
+      Some(_) => host_opt
+      None => prescanned_host
+    }
+    CliError(msg, h, hook_requested)
+  }
+
   fn push_changed_path(p : String) -> Unit {
-    let trimmed = p.trim().to_owned()
-    if trimmed.is_empty() {
+    if p.is_empty() {
       return
     }
     match changed_paths_acc {
-      Some(arr) => arr.push(trimmed)
-      None => changed_paths_acc = Some([trimmed])
+      Some(arr) => arr.push(p)
+      None => changed_paths_acc = Some([p])
     }
   }
 
@@ -125,15 +152,17 @@ fn parse_cli_args(args : Array[String]) -> CliCommand {
       if mode.is_empty() && args.length() == 2 {
         return ShowVersion
       }
-      return CliError("Unexpected '\{arg}' combined with other options", host_opt)
+      return err_cmd("Unexpected '\{arg}' combined with other options")
     } else if arg == "--help" || arg == "-h" {
       return ShowHelp
     } else if arg == "--hook" {
       if !mode.is_empty() {
-        return CliError("Cannot combine --hook with another CLI mode", host_opt)
+        return err_cmd("Cannot combine --hook with another CLI mode")
       }
       if i >= args.length() {
-        return CliError("--hook requires a host value: claude, cursor, or antigravity", None)
+        return err_cmd(
+          "--hook requires a host value: claude, cursor, or antigravity",
+        )
       }
       let h_str = args[i]
       i += 1
@@ -143,14 +172,13 @@ fn parse_cli_args(args : Array[String]) -> CliCommand {
           host_opt = Some(h)
         }
         None =>
-          return CliError(
+          return err_cmd(
             "Unsupported --hook host '\{h_str}': expected claude, cursor, or antigravity",
-            None,
           )
       }
     } else if arg.has_prefix("--hook=") {
       if !mode.is_empty() {
-        return CliError("Cannot combine --hook with another CLI mode", host_opt)
+        return err_cmd("Cannot combine --hook with another CLI mode")
       }
       let h_str = arg[7:].to_owned()
       match parse_hook_host(h_str) {
@@ -159,19 +187,18 @@ fn parse_cli_args(args : Array[String]) -> CliCommand {
           host_opt = Some(h)
         }
         None =>
-          return CliError(
+          return err_cmd(
             "Unsupported --hook host '\{h_str}': expected claude, cursor, or antigravity",
-            None,
           )
       }
     } else if arg == "--audit-diff" {
       if !mode.is_empty() {
-        return CliError("Cannot combine --audit-diff with another CLI mode", host_opt)
+        return err_cmd("Cannot combine --audit-diff with another CLI mode")
       }
       mode = "audit_diff"
     } else if arg == "--workspace" || arg == "--workspace-dir" {
       if i >= args.length() {
-        return CliError("'\{arg}' requires a directory path", host_opt)
+        return err_cmd("'\{arg}' requires a directory path")
       }
       workspace_dir = Some(args[i])
       i += 1
@@ -184,22 +211,23 @@ fn parse_cli_args(args : Array[String]) -> CliCommand {
     } else if arg.has_prefix("--deny-only=") {
       match parse_cli_bool(arg[12:].to_owned()) {
         Some(b) => deny_only = b
-        None =>
-          return CliError("Invalid boolean for --deny-only: '\{arg}'", host_opt)
+        None => return err_cmd("Invalid boolean for --deny-only: '\{arg}'")
       }
     } else if arg == "--with-repo-allow" {
       deny_only = false
     } else if arg == "--refresh-mode" {
       if i >= args.length() {
-        return CliError("--refresh-mode requires auto, force, or cached", host_opt)
+        return err_cmd("--refresh-mode requires auto, force, or cached")
       }
       refresh_mode = args[i]
+      refresh_mode_set = true
       i += 1
     } else if arg.has_prefix("--refresh-mode=") {
       refresh_mode = arg[15:].to_owned()
+      refresh_mode_set = true
     } else if arg == "--changed-paths" {
       if i >= args.length() {
-        return CliError("--changed-paths requires a comma-separated path list", host_opt)
+        return err_cmd("--changed-paths requires a comma-separated path list")
       }
       if changed_paths_acc is None {
         changed_paths_acc = Some([])
@@ -217,7 +245,7 @@ fn parse_cli_args(args : Array[String]) -> CliCommand {
       }
     } else if arg == "--changed-path" {
       if i >= args.length() {
-        return CliError("--changed-path requires a path argument", host_opt)
+        return err_cmd("--changed-path requires a path argument")
       }
       let p = args[i]
       i += 1
@@ -233,7 +261,7 @@ fn parse_cli_args(args : Array[String]) -> CliCommand {
       }
     } else if arg == "--git-dir" {
       if i >= args.length() {
-        return CliError("--git-dir requires a directory path", host_opt)
+        return err_cmd("--git-dir requires a directory path")
       }
       git_dir = Some(args[i])
       i += 1
@@ -241,45 +269,54 @@ fn parse_cli_args(args : Array[String]) -> CliCommand {
       git_dir = Some(arg[10:].to_owned())
     } else if arg == "--include-ignored" {
       include_ignored = true
+      include_ignored_set = true
     } else if arg.has_prefix("--include-ignored=") {
       match parse_cli_bool(arg[18:].to_owned()) {
-        Some(b) => include_ignored = b
+        Some(b) => {
+          include_ignored = b
+          include_ignored_set = true
+        }
         None =>
-          return CliError("Invalid boolean for --include-ignored: '\{arg}'", host_opt)
+          return err_cmd("Invalid boolean for --include-ignored: '\{arg}'")
       }
     } else if arg == "--skip-ignored-cache-dirs" {
       skip_ignored_cache_dirs = true
+      skip_ignored_cache_dirs_set = true
     } else if arg.has_prefix("--skip-ignored-cache-dirs=") {
       match parse_cli_bool(arg[26:].to_owned()) {
-        Some(b) => skip_ignored_cache_dirs = b
+        Some(b) => {
+          skip_ignored_cache_dirs = b
+          skip_ignored_cache_dirs_set = true
+        }
         None =>
-          return CliError(
+          return err_cmd(
             "Invalid boolean for --skip-ignored-cache-dirs: '\{arg}'",
-            host_opt,
           )
       }
     } else if arg == "--json" {
       json_output = true
     } else {
-      return CliError("Unknown CLI argument '\{arg}'", host_opt)
+      return err_cmd("Unknown CLI argument '\{arg}'")
     }
   }
 
   if mode == "hook" {
-    if changed_paths_acc is Some(_) || git_dir is Some(_) || json_output {
-      return CliError(
-        "--changed-paths, --git-dir, and --json are only valid with --audit-diff",
-        host_opt,
+    if changed_paths_acc is Some(_) ||
+      git_dir is Some(_) ||
+      json_output ||
+      include_ignored_set ||
+      skip_ignored_cache_dirs_set {
+      return err_cmd(
+        "--changed-paths, --git-dir, --include-ignored, --skip-ignored-cache-dirs, and --json are only valid with --audit-diff",
       )
     }
     match host_opt {
-      Some(host) =>
-        RunHook({ host, workspace_dir, deny_only, refresh_mode })
-      None => CliError("Missing --hook host", None)
+      Some(host) => RunHook({ host, workspace_dir, deny_only, refresh_mode })
+      None => err_cmd("Missing --hook host")
     }
   } else if mode == "audit_diff" {
-    if refresh_mode != "auto" {
-      return CliError("--refresh-mode is only valid with --hook", None)
+    if refresh_mode_set {
+      return err_cmd("--refresh-mode is only valid with --hook")
     }
     RunAuditDiff({
       workspace_dir,
@@ -291,9 +328,8 @@ fn parse_cli_args(args : Array[String]) -> CliCommand {
       json_output,
     })
   } else {
-    CliError(
+    err_cmd(
       "CLI flags require --hook <claude|cursor|antigravity> or --audit-diff (run --help for usage)",
-      None,
     )
   }
 }
@@ -355,10 +391,147 @@ fn extract_workspace_root_from_payload(
 }
 
 ///|
+fn push_unique_str(arr : Array[String], s : String) -> Unit {
+  if !s.is_empty() && !arr.contains(s) {
+    arr.push(s)
+  }
+}
+
+///|
+fn collect_cmd_json_value(
+  key : String,
+  val : Json,
+  out_cmds : Array[String],
+) -> Result[Unit, String] {
+  match val {
+    Null => Ok(())
+    String(s) => {
+      if !s.trim().to_owned().is_empty() {
+        push_unique_str(out_cmds, s)
+      }
+      Ok(())
+    }
+    Array(arr) => {
+      let parts : Array[String] = []
+      for item in arr {
+        match item {
+          String(s) => parts.push(s)
+          _ =>
+            return Err(
+              "Malformed hook '\{key}' array: expected only strings (fail-closed)",
+            )
+        }
+      }
+      let joined = parts.join(" ").trim().to_owned()
+      if !joined.is_empty() {
+        push_unique_str(out_cmds, joined)
+      }
+      Ok(())
+    }
+    _ =>
+      Err(
+        "Malformed hook '\{key}': expected string or string array (fail-closed)",
+      )
+  }
+}
+
+///|
+fn collect_path_json_value(
+  key : String,
+  val : Json,
+  out_paths : Array[String],
+) -> Result[Unit, String] {
+  match val {
+    Null => Ok(())
+    String(s) => {
+      push_unique_str(out_paths, s)
+      Ok(())
+    }
+    _ => Err("Malformed hook '\{key}': expected string path (fail-closed)")
+  }
+}
+
+///|
+fn collect_path_array_json_value(
+  key : String,
+  val : Json,
+  out_paths : Array[String],
+) -> Result[Unit, String] {
+  match val {
+    Null => Ok(())
+    Array(arr) => {
+      for item in arr {
+        match item {
+          String(s) => push_unique_str(out_paths, s)
+          _ =>
+            return Err(
+              "Malformed hook '\{key}' array: expected only strings (fail-closed)",
+            )
+        }
+      }
+      Ok(())
+    }
+    _ =>
+      Err(
+        "Malformed hook '\{key}': expected array of path strings (fail-closed)",
+      )
+  }
+}
+
+///|
+fn collect_fields_from_map(
+  m : Map[String, Json],
+  out_cmds : Array[String],
+  out_paths : Array[String],
+) -> Result[Unit, String] {
+  for ck in ["command", "CommandLine", "cmd"] {
+    match m.get(ck) {
+      Some(v) =>
+        match collect_cmd_json_value(ck, v, out_cmds) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      None => ()
+    }
+  }
+  for pk in [
+    "file_path", "filePath", "path", "target_file", "TargetFile", "AbsolutePath",
+    "old_path", "new_path", "source", "destination", "src", "dst", "from", "to",
+    "directory", "dir",
+  ] {
+    match m.get(pk) {
+      Some(v) =>
+        match collect_path_json_value(pk, v, out_paths) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      None => ()
+    }
+  }
+  for pak in ["paths", "files", "file_paths", "targets"] {
+    match m.get(pak) {
+      Some(v) =>
+        match collect_path_array_json_value(pak, v, out_paths) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      None => ()
+    }
+  }
+  Ok(())
+}
+
+///|
 /// Unwrap host-native PreToolUse hook JSON (`claude`, `cursor`, or `antigravity`)
-/// into `(workspace_dir, scan_workspace_request_json)`. Fail-closed on malformed payloads.
+/// into `(workspace_dir, scan_workspace_request_json)`.
+///
+/// Security invariants (fail-closed, zero field dropping):
+/// - Unions ALL input container aliases (`tool_input`, `arguments`, `body`, etc.) AND top-level
+///   `command`/`file_path`/`paths` fields so no colliding or secondary key can smuggle unchecked actions.
+/// - Rejects non-object/non-string container aliases and malformed `beforeShellExecution` payloads.
+/// - Never defaults non-read Cursor hooks (`beforeFileEdit`, omitted event) to `"Read"`.
 fn unwrap_hook_payload(
-  host : HookHost,
+  _host : HookHost,
   payload : Json,
   cli_workspace : String?,
   fallback_cwd : String?,
@@ -367,7 +540,8 @@ fn unwrap_hook_payload(
     Object(obj) => obj
     _ => return Err("Hook stdin payload must be a JSON object")
   }
-  let ws = match extract_workspace_root_from_payload(m, cli_workspace, fallback_cwd) {
+  let ws = match
+    extract_workspace_root_from_payload(m, cli_workspace, fallback_cwd) {
     Ok(w) => w
     Err(e) => return Err(e)
   }
@@ -385,92 +559,142 @@ fn unwrap_hook_payload(
     j_get_str(m, "tool"),
     j_get_str(m, "name"),
   ]).unwrap_or("")
-
   let mut detail = first_non_empty_str([j_get_str(m, "detail")]).unwrap_or("")
 
-  let mut tool_input_val : Json? = None
-  for k in ["tool_input", "toolInput", "tool_arguments", "arguments", "args", "input", "parameters", "body"] {
+  let container_objs : Array[Map[String, Json]] = []
+  let raw_str_inputs : Array[String] = []
+  for k in [
+    "tool_input", "toolInput", "tool_arguments", "arguments", "args", "input",
+    "parameters", "body",
+  ] {
     match m.get(k) {
-      Some(Object(_) as v) | Some(String(_) as v) => {
-        tool_input_val = Some(v)
-        break
+      None | Some(Null) => ()
+      Some(Object(obj)) => container_objs.push(obj)
+      Some(String(s)) => {
+        let trimmed = s.trim().to_owned()
+        if !trimmed.is_empty() {
+          let parsed = @json.parse(trimmed) catch { _ => Json::null() }
+          match parsed {
+            Object(obj) => container_objs.push(obj)
+            _ => raw_str_inputs.push(s)
+          }
+        }
       }
-      _ => ()
+      Some(_) =>
+        return Err(
+          "Malformed hook '\{k}': expected JSON object or string (fail-closed)",
+        )
     }
   }
 
-  // Synthesize tool_name & tool_input for Cursor / host top-level command or file hooks
-  let top_cmd = first_non_empty_str([
-    j_get_str(m, "command"),
-    j_get_str(m, "CommandLine"),
-    j_get_str(m, "cmd"),
-  ])
-  let top_path = first_non_empty_str([
-    j_get_str(m, "file_path"),
-    j_get_str(m, "filePath"),
-    j_get_str(m, "path"),
-    j_get_str(m, "target_file"),
-    j_get_str(m, "TargetFile"),
-    j_get_str(m, "AbsolutePath"),
-  ])
-  if tool_name.is_empty() {
-    if top_cmd is Some(_) || hook_event == "beforeshellexecution" {
-      tool_name = "Bash"
-    } else if hook_event == "beforereadfile" || hook_event == "beforetabfileread" {
-      tool_name = "Read"
-    } else if top_path is Some(_) {
-      tool_name = match host {
-        Cursor => "Read"
-        _ => "unknown"
-      }
+  let all_cmds : Array[String] = []
+  let all_paths : Array[String] = []
+  match collect_fields_from_map(m, all_cmds, all_paths) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  for obj in container_objs {
+    match collect_fields_from_map(obj, all_cmds, all_paths) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
     }
   }
-  if tool_name.is_empty() && tool_input_val is None && detail.is_empty() {
+
+  // Enforce strict hook_event semantics before defaulting tool_name
+  if hook_event == "beforeshellexecution" {
+    if !tool_name.is_empty() && !is_shell_tool_name(ascii_lower(tool_name)) {
+      return Err(
+        "Hook event 'beforeShellExecution' conflicts with non-shell tool_name '\{tool_name}' (fail-closed)",
+      )
+    }
+    tool_name = "Bash"
+    for rs in raw_str_inputs {
+      push_unique_str(all_cmds, rs)
+    }
+    if all_cmds.is_empty() {
+      return Err(
+        "Hook event 'beforeShellExecution' requires a non-empty command (fail-closed)",
+      )
+    }
+  } else if hook_event == "beforereadfile" ||
+    hook_event == "beforetabfileread" {
+    if tool_name.is_empty() {
+      tool_name = "Read"
+    }
+    if all_paths.is_empty() && container_objs.is_empty() {
+      return Err(
+        "Hook event '\{hook_event}' requires a target file_path (fail-closed)",
+      )
+    }
+  } else if tool_name.is_empty() {
+    if !all_cmds.is_empty() {
+      tool_name = "Bash"
+    } else if !all_paths.is_empty() {
+      // Never default non-beforeReadFile hooks (e.g. beforeFileEdit / omitted event) to Read!
+      tool_name = "unknown"
+    }
+  }
+
+  let tool_l = ascii_lower(tool_name)
+  if !raw_str_inputs.is_empty() && tool_l != "mbtx" {
+    if is_shell_tool_name(tool_l) {
+      for rs in raw_str_inputs {
+        push_unique_str(all_cmds, rs)
+      }
+    } else {
+      return Err(
+        "Malformed non-JSON string tool_input for non-shell tool '\{tool_name}' (fail-closed)",
+      )
+    }
+  }
+
+  if tool_name.is_empty() &&
+    container_objs.is_empty() &&
+    raw_str_inputs.is_empty() &&
+    all_cmds.is_empty() &&
+    all_paths.is_empty() &&
+    detail.is_empty() {
     return Err(
       "Hook payload missing tool_name, command, or file_path (fail-closed)",
     )
   }
 
-  // Ensure top-level command/file_path fields are never lost even when tool_input is omitted
-  let synth_input : Map[String, Json] = match tool_input_val {
-    Some(Object(existing)) => {
-      let copy : Map[String, Json] = Map([])
-      for k, v in existing {
-        copy[k] = v
+  // Merge ALL container fields into `merged_input`, preserving every non-colliding key
+  // and unifying all commands & paths so no colliding alias can drop or shadow anything.
+  let merged_input : Map[String, Json] = Map([])
+  for idx = 0; idx < container_objs.length(); idx = idx + 1 {
+    for k, v in container_objs[idx] {
+      if k == "command" ||
+        k == "CommandLine" ||
+        k == "cmd" ||
+        k == "file_path" ||
+        k == "filePath" ||
+        k == "path" ||
+        k == "target_file" ||
+        k == "TargetFile" ||
+        k == "AbsolutePath" ||
+        k == "paths" ||
+        k == "files" ||
+        k == "file_paths" ||
+        k == "targets" {
+        continue
       }
-      copy
+      if !merged_input.contains(k) {
+        merged_input[k] = v
+      } else {
+        merged_input["__alias_\{idx}_\{k}"] = v
+      }
     }
-    _ => Map([])
   }
-  let mut used_synth_map = false
-  match top_cmd {
-    Some(c) => {
-      if !synth_input.contains("command") {
-        synth_input["command"] = j_str(c)
-        used_synth_map = true
-      }
-      if detail.is_empty() {
-        detail = c
-      }
+  if !all_cmds.is_empty() {
+    let combined_cmd = all_cmds.join(" ; ")
+    merged_input["command"] = j_str(combined_cmd)
+    if detail.is_empty() {
+      detail = combined_cmd
     }
-    None => ()
   }
-  match top_path {
-    Some(p) => {
-      if !synth_input.contains("file_path") && !synth_input.contains("path") {
-        synth_input["file_path"] = j_str(p)
-        used_synth_map = true
-      }
-    }
-    None => ()
-  }
-  // Preserve Cursor/Claude multi-path edits or shell attachments if present at top level
-  match m.get("paths") {
-    Some(Array(_) as arr) if !synth_input.contains("paths") => {
-      synth_input["paths"] = arr
-      used_synth_map = true
-    }
-    _ => ()
+  if !all_paths.is_empty() {
+    merged_input["paths"] = j_arr(all_paths.map(j_str))
   }
 
   let req_map : Map[String, Json] = Map([])
@@ -478,22 +702,17 @@ fn unwrap_hook_payload(
   if !detail.is_empty() {
     req_map["detail"] = j_str(detail)
   }
-  match tool_input_val {
-    Some(String(s)) if !used_synth_map => req_map["tool_input"] = j_str(s)
-    Some(String(s)) => {
-      req_map["body"] = j_str(s)
-      req_map["tool_input"] = Json::object(synth_input)
-    }
-    Some(Object(_)) => req_map["tool_input"] = Json::object(synth_input)
-    _ =>
-      if !synth_input.is_empty() {
-        req_map["tool_input"] = Json::object(synth_input)
-      }
+  if tool_l == "mbtx" && !raw_str_inputs.is_empty() {
+    req_map["body"] = j_str(raw_str_inputs.join("\n"))
+  }
+  if !merged_input.is_empty() {
+    req_map["tool_input"] = Json::object(merged_input)
   }
   match m.get("intent") {
     Some(String(_) as v) | Some(Array(_) as v) => req_map["intent"] = v
     _ =>
-      match first_non_empty_str([j_get_str(m, "user_prompt"), j_get_str(m, "prompt")]) {
+      match
+        first_non_empty_str([j_get_str(m, "user_prompt"), j_get_str(m, "prompt")]) {
         Some(p) => req_map["intent"] = j_str(p)
         None => ()
       }

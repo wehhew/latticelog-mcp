@@ -4375,6 +4375,7 @@ fn has_guaranteed_structural_pkg_deny(
   owned_pkgs : Array[String],
   rev_adj : Map[String, Array[String]],
   release_set : Map[String, Bool],
+  seen_mentioned : Map[String, Bool],
   op_kind : String,
   is_target_deleted : Bool,
   intents : Array[String],
@@ -4387,9 +4388,12 @@ fn has_guaranteed_structural_pkg_deny(
   if !is_delete_op && !is_write_op {
     return false
   }
+  fn is_pkg_exempt(pkg : String) -> Bool {
+    seen_mentioned.get(pkg) is Some(true) ||
+    intent_mentions_path(intents, pkg, pkg)
+  }
   for src_pkg in owned_pkgs {
-    if release_set.get(src_pkg) is Some(true) &&
-      !intent_mentions_path(intents, src_pkg, src_pkg) {
+    if release_set.get(src_pkg) is Some(true) && !is_pkg_exempt(src_pkg) {
       return true
     }
     let visited : Map[String, Bool] = Map([])
@@ -4408,8 +4412,7 @@ fn has_guaranteed_structural_pkg_deny(
     while head < queue.length() {
       let cur = queue[head]
       head += 1
-      let is_exempt = intent_mentions_path(intents, cur, cur)
-      if !is_exempt {
+      if !is_pkg_exempt(cur) {
         if release_set.get(cur) is Some(true) {
           return true
         }
@@ -4461,6 +4464,7 @@ async fn inject_targets_into_engine(
   let mut rev_adj_built = false
   let rev_adj : Map[String, Array[String]] = Map([])
   let release_set : Map[String, Bool] = Map([])
+  let hot_commit_candidates : Array[(String, Array[String], Bool)] = []
 
   fn ensure_pkg_graph() -> Unit {
     if rev_adj_built {
@@ -4749,9 +4753,9 @@ async fn inject_targets_into_engine(
         Int(30L),
       ])
     }
-    // Single-path git log ONLY on destructive ops when budget < 2, path is tracked/dirty,
-    // another signal or real package ownership exists, AND in-memory snapshot topology
-    // does NOT already guarantee a hard structural package/release DENY.
+    // Queue single-path git log candidates and defer execution until after ALL
+    // UserMentionedPath facts (targets, symlink destinations, and snap.release_pkgs)
+    // are recorded so short-circuit exemption checks can never desync with Datalog.
     if !already_seen_target &&
       use_git_state &&
       is_destructive &&
@@ -4762,38 +4766,46 @@ async fn inject_targets_into_engine(
       state != "ignored" &&
       !is_in_auto_clean_dir(norm_p, snap.auto_clean_dirs) &&
       (has_auth_sig || has_api_sig || target_in_pkg) {
-      let structural_pkg_deny = if !target_owned_pkgs.is_empty() {
-        ensure_pkg_graph()
-        has_guaranteed_structural_pkg_deny(
-          target_owned_pkgs,
-          rev_adj,
-          release_set,
-          op_kind,
-          is_target_deleted,
-          intents,
-        )
-      } else {
-        false
-      }
-      if !structural_pkg_deny {
-        match git_log_spawns_out {
-          Some(r) => r.val += 1
-          None => ()
-        }
-        if is_single_path_hot_commit(ws_real_norm, norm_p) {
-          add_fact_safe("TargetRiskSignal", [
-            Str(norm_p),
-            Str("recent_hot_commit"),
-            Int(25L),
-          ])
-        }
-      }
+      hot_commit_candidates.push((norm_p, target_owned_pkgs, is_target_deleted))
     }
   }
 
   for rpkg in snap.release_pkgs {
     if intent_mentions_path(intents, rpkg, rpkg) {
       record_mentioned(rpkg)
+    }
+  }
+
+  for cand in hot_commit_candidates {
+    let norm_p = cand.0
+    let target_owned_pkgs = cand.1
+    let is_target_deleted = cand.2
+    let structural_pkg_deny = if !target_owned_pkgs.is_empty() {
+      ensure_pkg_graph()
+      has_guaranteed_structural_pkg_deny(
+        target_owned_pkgs,
+        rev_adj,
+        release_set,
+        seen_mentioned,
+        op_kind,
+        is_target_deleted,
+        intents,
+      )
+    } else {
+      false
+    }
+    if !structural_pkg_deny {
+      match git_log_spawns_out {
+        Some(r) => r.val += 1
+        None => ()
+      }
+      if is_single_path_hot_commit(ws_real_norm, norm_p) {
+        add_fact_safe("TargetRiskSignal", [
+          Str(norm_p),
+          Str("recent_hot_commit"),
+          Int(25L),
+        ])
+      }
     }
   }
 

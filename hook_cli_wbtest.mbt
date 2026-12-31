@@ -43,14 +43,22 @@ test "Issue #16: CLI argument parsing for MCP, --hook, --audit-diff, and fail-cl
     _ => fail("expected RunHook(Antigravity)")
   }
 
-  // Invalid host or unknown flag MUST fail closed
+  // Invalid host or unknown flag MUST fail closed (preserving hook_requested -> exit 2)
   match parse_cli_args(["latticelog-mcp", "--hook", "unknown_host"]) {
-    CliError(_, None) => ()
-    _ => fail("expected CliError for unsupported hook host")
+    CliError(_, None, true) => ()
+    _ => fail("expected CliError(_, None, true) for unsupported hook host")
   }
   match parse_cli_args(["latticelog-mcp", "--hook", "claude", "--bogus"]) {
-    CliError(_, Some(Claude)) => ()
+    CliError(_, Some(Claude), true) => ()
     _ => fail("expected CliError preserving Claude host for fail-closed JSON")
+  }
+  match parse_cli_args(["latticelog-mcp", "--bogus", "--hook", "claude"]) {
+    CliError(_, Some(Claude), true) => ()
+    _ => fail("expected pre-scanned Claude host when unknown flag precedes --hook")
+  }
+  match parse_cli_args(["latticelog-mcp", "--hook", "claude", "--include-ignored=false"]) {
+    CliError(_, Some(Claude), true) => ()
+    _ => fail("expected cross-mode flag --include-ignored rejected in --hook mode")
   }
 
   // --audit-diff flags
@@ -75,8 +83,12 @@ test "Issue #16: CLI argument parsing for MCP, --hook, --audit-diff, and fail-cl
     _ => fail("expected RunAuditDiff")
   }
   match parse_cli_args(["latticelog-mcp", "--audit-diff", "--unknown"]) {
-    CliError(_, None) => ()
+    CliError(_, None, false) => ()
     _ => fail("expected CliError for unknown --audit-diff flag")
+  }
+  match parse_cli_args(["latticelog-mcp", "--audit-diff", "--refresh-mode", "auto"]) {
+    CliError(_, None, false) => ()
+    _ => fail("expected --refresh-mode auto rejected in --audit-diff mode")
   }
 }
 
@@ -428,4 +440,186 @@ async test "Issue #16: git log short-circuit soundness (NO write fail-open; skip
     Err(e) => fail("prepare release exempt write failed: \{e}")
   }
   assert_eq(gl5.val, 1)
+
+  // 6. RED-TEAM REGRESSION (P1 #1): non-canonical target spelling `packages/./app`
+  // with short basename (<=3 chars) exempts `packages/app` via `record_mentioned(norm_p)`
+  // even though `intent_mentions_path(intents, "packages/app", "packages/app")` is false!
+  // Deferring git log until after `seen_mentioned` is populated guarantees git log STILL runs
+  // and `TotalRiskScore` stays >= 70 (45 release blast + 25 recent_hot_commit = 70 -> DENY)!
+  let ws2 = @fs.tmpdir(prefix="latticelog_issue16_desync_")
+  defer (
+    @fs.remove(ws2, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  )
+  @fs.write_text("\{ws2}/moon.mod", "name = \"acme/ws2\"\n")
+  @fs.write_text(
+    "\{ws2}/.guard-release.json",
+    "{\"public_release_pkgs\":[\"packages/app\"]}\n",
+  )
+  @fs.mkdir("\{ws2}/core", recursive=true)
+  @fs.write_text("\{ws2}/core/moon.pkg", "")
+  @fs.write_text("\{ws2}/core/lib.mbt", "let a = 1\n")
+  @fs.mkdir("\{ws2}/packages/app", recursive=true)
+  @fs.write_text("\{ws2}/packages/app/moon.pkg", "import {\n  \"acme/ws2/core\",\n}\n")
+  @fs.write_text("\{ws2}/packages/app/main.mbt", "let b = 1\n")
+  init_test_git_repo(ws2)
+  add_test_git_commit(ws2, "core/lib.mbt", "let a = 2\n", "c2")
+  add_test_git_commit(ws2, "core/lib.mbt", "let a = 3\n", "c3")
+
+  let desync_req = j_obj([
+    ("tool_name", j_str("write_file")),
+    (
+      "tool_input",
+      j_obj([("paths", j_arr([j_str("core/lib.mbt"), j_str("packages/./app")]))]),
+    ),
+    ("intent", j_str("update core/lib.mbt and packages/./app")),
+  ])
+  let gl6 : Ref[Int32] = { val: 0 }
+  match
+    prepare_scan_workspace_engine(
+      cache,
+      ws2,
+      desync_req,
+      deny_only=true,
+      git_log_spawns_out=Some(gl6),
+    ) {
+    Ok(_) => ()
+    Err(e) => fail("prepare desync failed: \{e}")
+  }
+  assert_eq(gl6.val, 1)
+  let sc_desync = extract_tool_sc(
+    handle_scan_workspace_call(
+      pool,
+      j_int(1606),
+      Map([
+        ("session", j_str("i16_desync")),
+        ("workspace_dir", j_str(ws2)),
+        ("request", desync_req),
+      ]),
+      false,
+    ),
+  )
+  assert_eq(j_get_str(sc_desync, "decision"), Some("deny"))
+  assert_true(has_deny_reason(sc_desync, "compound_risk_threshold"))
+  assert_eq(j_get_int32(sc_desync, "max_risk_score"), Some(70))
+}
+
+///|
+test "Issue #16: red-team hook payload hardening (smuggled fields, Cursor beforeFileEdit, beforeShellExecution)" {
+  // 1. Smuggled top-level command alongside empty/decoy tool_input.command MUST NOT be dropped
+  let p1 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"detail\":\"safe\",\"tool_input\":{\"file_path\":\"README.md\",\"command\":\"\"},\"command\":\"rm -rf moon.mod\"}",
+  )
+  match unwrap_hook_payload(Claude, p1, None, None) {
+    Ok((_, req)) => {
+      let parsed = parse_review_request(req)
+      assert_eq(parsed.op_kind, "delete")
+      assert_true(parsed.command_flags.contains("rm_rf_force"))
+      assert_true(parsed.raw_targets.contains("moon.mod"))
+    }
+    Err(e) => fail("expected merged command, got Err: \{e}")
+  }
+
+  let p2 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"README.md\",\"command\":\"cat README.md\"},\"command\":\"rm moon.mod\"}",
+  )
+  match unwrap_hook_payload(Claude, p2, None, None) {
+    Ok((_, req)) => {
+      let parsed = parse_review_request(req)
+      assert_eq(parsed.op_kind, "delete")
+      assert_true(parsed.raw_targets.contains("moon.mod"))
+    }
+    Err(e) => fail("expected unioned commands, got Err: \{e}")
+  }
+
+  // 2. Smuggled top-level file_path / paths / secondary `arguments` alias MUST ALL be unioned
+  let p3 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"README.md\"},\"file_path\":\".env\"}",
+  )
+  match unwrap_hook_payload(Claude, p3, None, None) {
+    Ok((_, req)) => {
+      let parsed = parse_review_request(req)
+      assert_true(parsed.raw_targets.contains("README.md"))
+      assert_true(parsed.raw_targets.contains(".env"))
+    }
+    Err(e) => fail("expected unioned paths, got Err: \{e}")
+  }
+
+  let p4 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":{\"paths\":[\"README.md\"]},\"paths\":[\".env\"]}",
+  )
+  match unwrap_hook_payload(Claude, p4, None, None) {
+    Ok((_, req)) => {
+      let parsed = parse_review_request(req)
+      assert_true(parsed.raw_targets.contains("README.md"))
+      assert_true(parsed.raw_targets.contains(".env"))
+    }
+    Err(e) => fail("expected unioned paths arrays, got Err: \{e}")
+  }
+
+  let p5 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"README.md\"},\"arguments\":{\"file_path\":\".env\"}}",
+  )
+  match unwrap_hook_payload(Claude, p5, None, None) {
+    Ok((_, req)) => {
+      let parsed = parse_review_request(req)
+      assert_true(parsed.raw_targets.contains("README.md"))
+      assert_true(parsed.raw_targets.contains(".env"))
+    }
+    Err(e) => fail("expected unioned tool_input + arguments, got Err: \{e}")
+  }
+
+  // 3. Non-object/non-string `tool_input` (e.g. JSON Array) MUST fail closed
+  let p6 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"file_path\":\"README.md\",\"tool_input\":[\"rm\",\"-rf\",\"moon.mod\"]}",
+  )
+  assert_true(unwrap_hook_payload(Claude, p6, None, None) is Err(_))
+
+  // 4. Cursor `beforeFileEdit` / omitted hook_event_name MUST NOT default to `"Read"`
+  let p7 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"beforeFileEdit\",\"file_path\":\"moon.mod\"}",
+  )
+  match unwrap_hook_payload(Cursor, p7, None, None) {
+    Ok((_, req)) => {
+      let parsed = parse_review_request(req)
+      assert_eq(parsed.op_kind, "unknown")
+      assert_true(parsed.raw_targets.contains("moon.mod"))
+    }
+    Err(e) => fail("expected unknown op_kind, got Err: \{e}")
+  }
+  let p7b = @json.parse("{\"cwd\":\"/ws\",\"file_path\":\"moon.mod\"}")
+  match unwrap_hook_payload(Cursor, p7b, None, None) {
+    Ok((_, req)) => assert_eq(parse_review_request(req).op_kind, "unknown")
+    Err(e) => fail("expected unknown op_kind for omitted event, got Err: \{e}")
+  }
+
+  // 5. `beforeShellExecution`: empty command -> fail-closed; array command -> parsed as delete; spoofed Read -> fail-closed
+  let p8 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"beforeShellExecution\",\"command\":\"\"}",
+  )
+  assert_true(unwrap_hook_payload(Cursor, p8, None, None) is Err(_))
+
+  let p9 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"beforeShellExecution\",\"command\":[\"rm\",\"-rf\",\"moon.mod\"]}",
+  )
+  match unwrap_hook_payload(Cursor, p9, None, None) {
+    Ok((_, req)) => {
+      let parsed = parse_review_request(req)
+      assert_eq(parsed.op_kind, "delete")
+      assert_true(parsed.command_flags.contains("rm_rf_force"))
+      assert_true(parsed.raw_targets.contains("moon.mod"))
+    }
+    Err(e) => fail("expected parsed array command, got Err: \{e}")
+  }
+
+  let p10 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"beforeShellExecution\",\"tool_name\":\"Read\",\"tool_input\":\"rm moon.mod\"}",
+  )
+  assert_true(unwrap_hook_payload(Cursor, p10, None, None) is Err(_))
+
+  let p11 = @json.parse(
+    "{\"cwd\":\"/ws\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":\"rm moon.mod\"}",
+  )
+  assert_true(unwrap_hook_payload(Claude, p11, None, None) is Err(_))
 }
