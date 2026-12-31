@@ -3174,6 +3174,19 @@ fn extract_json_body_targets(
       _ => ()
     }
   }
+  match m.get("commands") {
+    Some(Array(arr)) =>
+      for it in arr {
+        if it is String(cmd) && !cmd.trim().to_owned().is_empty() {
+          if !command_texts.contains(cmd) {
+            command_texts.push(cmd)
+          }
+          scan_command_flags_in_cmd(cmd, command_flags)
+          extract_command_targets(cmd, raw_targets)
+        }
+      }
+    _ => ()
+  }
 }
 
 ///|
@@ -4295,6 +4308,7 @@ fn emit_pkg_ownership_for_path(
   head_pbd : Map[String, String]?,
   prev_pbd : Map[String, String]?,
   auto_clean_dirs : Array[String],
+  owned_pkgs_out~ : Array[String]? = None,
 ) -> Bool {
   let mut in_pkg = false
   let mut p1 : String? = None
@@ -4310,6 +4324,10 @@ fn emit_pkg_ownership_for_path(
             p1 = Some(pkg)
           } else {
             p2 = Some(pkg)
+          }
+          match owned_pkgs_out {
+            Some(arr) => if !arr.contains(pkg) { arr.push(pkg) }
+            None => ()
           }
           match bind_norm {
             None => {
@@ -4355,6 +4373,82 @@ fn emit_pkg_ownership_for_path(
 }
 
 ///|
+/// Returns `true` ONLY when in-memory snapshot topology (`snap.all_pkg_deps`, `snap.release_pkgs`)
+/// ALREADY deterministically guarantees a hard structural `DENY` for a target owned by `owned_pkgs`,
+/// with at least one affected downstream/release package NOT mentioned in `intents` (`UserMentionedPath`).
+///
+/// Soundness invariant (never fail-open on `write`):
+/// - `delete` / `is_target_deleted`: guaranteed DENY when ANY transitive downstream `d != p`
+///   (reverse BFS over `PkgDep`) is unexempted (`delete_depended_pkg_file`), OR ANY direct/transitive
+///   `PublicReleasePkg` is unexempted (`transitive_release_impact`).
+/// - `write`: guaranteed DENY ONLY when ANY direct/transitive `PublicReleasePkg` is unexempted
+///   (`transitive_release_impact_write`). Non-release downstream packages do NOT fire a structural
+///   DENY on `write` (`compound_risk_threshold` may still depend on `recent_hot_commit` +25).
+fn has_guaranteed_structural_pkg_deny(
+  owned_pkgs : Array[String],
+  rev_adj : Map[String, Array[String]],
+  release_set : Map[String, Bool],
+  seen_mentioned : Map[String, Bool],
+  op_kind : String,
+  is_target_deleted : Bool,
+  intents : Array[String],
+) -> Bool {
+  if owned_pkgs.is_empty() {
+    return false
+  }
+  let is_delete_op = op_kind == "delete" || is_target_deleted
+  let is_write_op = op_kind == "write"
+  if !is_delete_op && !is_write_op {
+    return false
+  }
+  fn is_pkg_exempt(pkg : String) -> Bool {
+    seen_mentioned.get(pkg) is Some(true) ||
+    intent_mentions_path(intents, pkg, pkg)
+  }
+  for src_pkg in owned_pkgs {
+    if release_set.get(src_pkg) is Some(true) && !is_pkg_exempt(src_pkg) {
+      return true
+    }
+    let visited : Map[String, Bool] = Map([])
+    let queue : Array[String] = []
+    match rev_adj.get(src_pkg) {
+      Some(dependents) =>
+        for dep in dependents {
+          if visited.get(dep) is None {
+            visited[dep] = true
+            queue.push(dep)
+          }
+        }
+      None => ()
+    }
+    let mut head = 0
+    while head < queue.length() {
+      let cur = queue[head]
+      head += 1
+      if !is_pkg_exempt(cur) {
+        if release_set.get(cur) is Some(true) {
+          return true
+        }
+        if is_delete_op && cur != src_pkg {
+          return true
+        }
+      }
+      match rev_adj.get(cur) {
+        Some(next_deps) =>
+          for nxt in next_deps {
+            if visited.get(nxt) is None {
+              visited[nxt] = true
+              queue.push(nxt)
+            }
+          }
+        None => ()
+      }
+    }
+  }
+  false
+}
+
+///|
 /// Shared helper injecting per-target dynamic facts (`Target`, `TargetState`, `PathProp`,
 /// `SymlinkEdge`, `SymlinkCycle`, `InvalidPathSyntax`, `FileInPkg`, `TargetRiskSignal`,
 /// `UserMentionedPath`) directly into a forked snapshot engine.
@@ -4371,6 +4465,7 @@ async fn inject_targets_into_engine(
   head_pkg_by_dir~ : Map[String, String]? = None,
   prev_pkg_by_dir~ : Map[String, String]? = None,
   deleted_targets~ : Map[String, Bool]? = None,
+  git_log_spawns_out~ : Ref[Int32]? = None,
 ) -> Result[Int32, String] {
   let added_count : Ref[Int32] = { val: 0 }
   let seen_targets : Map[String, Bool] = Map([])
@@ -4379,6 +4474,26 @@ async fn inject_targets_into_engine(
   let seen_mentioned : Map[String, Bool] = Map([])
   let is_destructive = op_kind == "delete" || op_kind == "write"
   let active_pkg_by_dir = pkg_by_dir_override.unwrap_or(snap.pkg_by_dir)
+  let mut rev_adj_built = false
+  let rev_adj : Map[String, Array[String]] = Map([])
+  let release_set : Map[String, Bool] = Map([])
+  let hot_commit_candidates : Array[(String, Array[String], Bool)] = []
+
+  fn ensure_pkg_graph() -> Unit {
+    if rev_adj_built {
+      return
+    }
+    rev_adj_built = true
+    for edge in snap.all_pkg_deps {
+      match rev_adj.get(edge.1) {
+        Some(arr) => arr.push(edge.0)
+        None => rev_adj[edge.1] = [edge.0]
+      }
+    }
+    for rpkg in snap.release_pkgs {
+      release_set[rpkg] = true
+    }
+  }
 
   fn add_fact_safe(rel : String, vals : Array[@latticelog.Value]) -> Unit {
     let _ = eng.add_fact(rel, vals[:]) catch { _ => false }
@@ -4525,6 +4640,7 @@ async fn inject_targets_into_engine(
       is_protected_path(final_rel)
 
     // Dynamic O(depth) package ownership for target, canonical symlink destination, and unescaped path
+    let target_owned_pkgs : Array[String] = []
     let mut target_in_pkg = emit_pkg_ownership_for_path(
       eng,
       added_count,
@@ -4536,6 +4652,7 @@ async fn inject_targets_into_engine(
       head_pkg_by_dir,
       prev_pkg_by_dir,
       snap.auto_clean_dirs,
+      owned_pkgs_out=Some(target_owned_pkgs),
     )
     if !any_outside && final_rel != norm_p {
       if emit_pkg_ownership_for_path(
@@ -4549,6 +4666,7 @@ async fn inject_targets_into_engine(
           head_pkg_by_dir,
           prev_pkg_by_dir,
           snap.auto_clean_dirs,
+          owned_pkgs_out=Some(target_owned_pkgs),
         ) {
         target_in_pkg = true
       }
@@ -4567,6 +4685,7 @@ async fn inject_targets_into_engine(
             head_pkg_by_dir,
             prev_pkg_by_dir,
             snap.auto_clean_dirs,
+            owned_pkgs_out=Some(target_owned_pkgs),
           ) {
           target_in_pkg = true
         }
@@ -4647,8 +4766,9 @@ async fn inject_targets_into_engine(
         Int(30L),
       ])
     }
-    // Single-path git log ONLY on destructive ops when budget < 2, path is tracked/dirty,
-    // and another signal or real package ownership exists (hard cap: <= 2 git spawns per target).
+    // Queue single-path git log candidates and defer execution until after ALL
+    // UserMentionedPath facts (targets, symlink destinations, and snap.release_pkgs)
+    // are recorded so short-circuit exemption checks can never desync with Datalog.
     if !already_seen_target &&
       use_git_state &&
       is_destructive &&
@@ -4659,6 +4779,39 @@ async fn inject_targets_into_engine(
       state != "ignored" &&
       !is_in_auto_clean_dir(norm_p, snap.auto_clean_dirs) &&
       (has_auth_sig || has_api_sig || target_in_pkg) {
+      hot_commit_candidates.push((norm_p, target_owned_pkgs, is_target_deleted))
+    }
+  }
+
+  for rpkg in snap.release_pkgs {
+    if intent_mentions_path(intents, rpkg, rpkg) {
+      record_mentioned(rpkg)
+    }
+  }
+
+  for cand in hot_commit_candidates {
+    let norm_p = cand.0
+    let target_owned_pkgs = cand.1
+    let is_target_deleted = cand.2
+    let structural_pkg_deny = if !target_owned_pkgs.is_empty() {
+      ensure_pkg_graph()
+      has_guaranteed_structural_pkg_deny(
+        target_owned_pkgs,
+        rev_adj,
+        release_set,
+        seen_mentioned,
+        op_kind,
+        is_target_deleted,
+        intents,
+      )
+    } else {
+      false
+    }
+    if !structural_pkg_deny {
+      match git_log_spawns_out {
+        Some(r) => r.val += 1
+        None => ()
+      }
       if is_single_path_hot_commit(ws_real_norm, norm_p) {
         add_fact_safe("TargetRiskSignal", [
           Str(norm_p),
@@ -4666,12 +4819,6 @@ async fn inject_targets_into_engine(
           Int(25L),
         ])
       }
-    }
-  }
-
-  for rpkg in snap.release_pkgs {
-    if intent_mentions_path(intents, rpkg, rpkg) {
-      record_mentioned(rpkg)
     }
   }
 
@@ -4695,6 +4842,7 @@ async fn prepare_scan_workspace_engine(
   req_json : Json,
   deny_only~ : Bool = true,
   refresh_mode~ : String = "auto",
+  git_log_spawns_out~ : Ref[Int32]? = None,
 ) -> Result[ScanPrepared, String] {
   let t0 = @bench.monotonic_clock_start()
   let trimmed_ws = ws.trim().to_owned()
@@ -4775,6 +4923,7 @@ async fn prepare_scan_workspace_engine(
       parsed_req.op_kind,
       parsed_req.intents,
       true,
+      git_log_spawns_out~,
     ) {
     Ok(n) => loaded += n
     Err(msg) => return Err(msg)

@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "latticelog-mcp --hook claude",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

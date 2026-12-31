@@ -46,7 +46,7 @@ Every `check_action`, `scan_workspace`, and `audit_diff` response explicitly emi
    - `.guard-policy.json`, `.guard-release.json`, `moon.mod*`, `package.json`, `pnpm-workspace.yaml`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `go.work`, `Dockerfile*`, `.gitlab-ci.yml`, `.git`, and `.github/workflows` are write/delete-protected case-insensitively (`protected_file`, while `read_file` is permitted on manifests/CI except `.git` which is also `ReadProtectedFile`). Lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `Cargo.lock`, `uv.lock`, `poetry.lock`, `go.sum`) remain writable. Polyglot credentials (`.cargo/credentials`, `.cargo/credentials.toml`, `.git-credentials`, `.yarnrc.yml`, `auth.toml`) are permanent `SecretPath` entries hard-denied even on `read_file` and symlinks.
 5. **Demand-driven local hot path**:
    - **Read-only ops (`read`, `grep`, `ls`, etc.)**: **0 `git` subprocesses** and **0 workspace `openat`s** on warm `auto` / `cached` hits.
-   - **Destructive ops (`delete`, `write`, `mv`, `cp`)**: capped at **`<= 2` `git` subprocesses per target** (`git status --porcelain=v1 -z --ignored=matching -uall -- <target>` + optional single-path `git log -n 3` for tracked files, skipping `git ls-files` for regular/missing files), hardened with `--no-optional-locks --literal-pathspecs -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotepath=false -c core.attributesFile=/dev/null` and isolated env (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0`, `GIT_LITERAL_PATHSPECS=1`), executed **only** when static redlines have not already fired. Never caches dirty status using `.git/index` mtime (which misses unstaged working-tree edits).
+   - **Destructive ops (`delete`, `write`, `mv`, `cp`)**: capped at **`<= 2` `git` subprocesses per target** (`git status --porcelain=v1 -z --ignored=matching -uall -- <target>` + optional single-path `git log -n 3` for tracked files, skipping `git ls-files` for regular/missing files), hardened with `--no-optional-locks --literal-pathspecs -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotepath=false -c core.attributesFile=/dev/null` and isolated env (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0`, `GIT_LITERAL_PATHSPECS=1`), executed **only** when static redlines have not already fired. The secondary `git log` spawn (`is_single_path_hot_commit`) is further **short-circuited** when in-memory snapshot topology (`snap.all_pkg_deps`, `snap.release_pkgs`, `FileInPkg`) ALREADY deterministically guarantees a hard structural `DENY` with at least one unexempted affected package (`delete_depended_pkg_file` / `transitive_release_impact` on `delete`, or `transitive_release_impact_write` on `write`; never skipped for non-release `write` targets so `compound_risk_threshold` always sees `recent_hot_commit`, and never skipped when all triggering downstream/release packages are exempted by `UserMentionedPath`). Never caches dirty status using `.git/index` mtime (which misses unstaged working-tree edits).
    - **Dynamic `O(depth)` `FileInPkg`**: computed per target path (including exact package directory targets like `rm -r core`) and canonical symlink target via longest-prefix lookup in `pkg_by_dir` (skipping polyglot test files `*_test.mbt` / `*_wbtest.mbt` / `*_test.go` / `test_*.py` / `*_test.py` / `*.test.*` / `*.spec.*` / Rust `tests/*.rs`, `benches/*.rs`, `examples/*.rs`; mapping rootless non-protected files to `"<repo-root>"`).
    - **Strict left-to-right POSIX symlink expansion (32-hop cap)**: resolves every path segment left-to-right **before** collapsing `segment/..` (catching both `docs/escape/../passwd` and symlink chains `docs/bait -> escape/../passwd`), rewrites intermediate directory symlinks (`docs/latest/.env.prod` where `docs/latest -> ../secrets`) into explicit `SymlinkEdge`s, catches dangling escapes and symlink cycles (`SymlinkCycle` / `ELOOP`), and validates user-input path syntax (`invalid_path_syntax` for NUL/control chars, NTFS ADS `:`, trailing `.`/space, DOS reserved device names, high-risk Windows 8.3 short names) while permitting valid `..` inside in-workspace relative symlink targets.
 
@@ -58,7 +58,89 @@ Every `check_action`, `scan_workspace`, and `audit_diff` response explicitly emi
 
 ---
 
-## 4. L3 `audit_diff` Integration Recipe
+## 4. Built-In CLI PEP Adapters (`--hook` & `--audit-diff`)
+
+Instead of writing custom Python/Node JSON-RPC wrappers around stdio MCP, invoke the single native `latticelog-mcp` binary directly as a synchronous L1b `PreToolUse` hook or L3 post-execution CLI gate:
+
+### 4.1 Synchronous Host Pre-Tool Hooks (`--hook claude|cursor|antigravity`)
+
+```bash
+# Claude Code PreToolUse (stdin JSON -> hookSpecificOutput.permissionDecision)
+latticelog-mcp --hook claude [--workspace <dir>] [--deny-only=true|false]
+
+# Cursor beforeShellExecution / preToolUse / beforeReadFile (stdin JSON -> permission/user_message/agent_message)
+latticelog-mcp --hook cursor [--workspace <dir>] [--deny-only=true|false]
+
+# Antigravity hook (stdin JSON -> decision/permission/deny_reasons/proof_summary/assurance_level)
+latticelog-mcp --hook antigravity [--workspace <dir>] [--deny-only=true|false]
+```
+
+- **In-process evaluation**: reads bounded host JSON from stdin (`<= 4 MiB`, UTF-8 BOM safe), normalizes `tool_name` / `tool_input` / `command` / `file_path` / `cwd` / `workspace_roots`, runs `scan_workspace(..., enforcement_context="pre_hook")` directly in-process, and emits single-line host-native stdout JSON with exit code `0`.
+- **Fail-closed contract**: on malformed/empty/oversized stdin, missing/unreadable workspace, invalid CLI flags, or policy evaluation error, emits explicit host-native `deny` JSON on `stdout`, logs the diagnostic to `stderr`, and exits with code **`2`** (blocking in Claude Code `PreToolUse` and Cursor `"failClosed": true`).
+- **Tested copy-paste host configs**:
+  - **Claude Code** (`.claude/settings.json` — see [`examples/claude-settings.json`](../examples/claude-settings.json)):
+    ```json
+    {
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Read",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "latticelog-mcp --hook claude",
+                "timeout": 10
+              }
+            ]
+          }
+        ]
+      }
+    }
+    ```
+  - **Cursor** (`.cursor/hooks.json` — see [`examples/cursor-hooks.json`](../examples/cursor-hooks.json), with `"failClosed": true`):
+    ```json
+    {
+      "version": 1,
+      "hooks": {
+        "beforeShellExecution": [
+          { "command": "latticelog-mcp --hook cursor", "timeout": 10, "failClosed": true }
+        ],
+        "preToolUse": [
+          { "command": "latticelog-mcp --hook cursor", "timeout": 10, "failClosed": true }
+        ],
+        "beforeReadFile": [
+          { "command": "latticelog-mcp --hook cursor", "timeout": 10, "failClosed": true }
+        ]
+      }
+    }
+    ```
+
+### 4.2 Standalone L3 Post-Diff CLI Gate (`--audit-diff`)
+
+```bash
+# Auto-git mode (defaults: --include-ignored=true --skip-ignored-cache-dirs=true)
+latticelog-mcp --audit-diff --workspace . [--git-dir <dir>] [--json]
+
+# Zero-host-git OverlayFS mode (use repeatable --changed-path for paths containing commas)
+latticelog-mcp --audit-diff --workspace /staged --changed-paths core/lib.mbt,docs/new_link --json
+```
+
+Deterministic exit codes for CI pipelines, Git hooks, and container wrappers:
+- `0`: `decision == "allow"`
+- `2`: `decision == "deny"`
+- `3`: `decision == "escalate"`
+- `1`: CLI usage, workspace, or runtime error
+
+### 4.3 Follow-Up Design: Optional `--serve-hook` Warm Local-Socket Daemon
+
+One-shot native `--hook` runs in ~`50 ms` for clean reads and avoids secondary `git log` spawns on structurally-denied deletes/writes. On very large monorepos (400+ packages) where cold manifest discovery dominates one-shot invocations, a clean follow-up is an optional local daemon mode (`latticelog-mcp --serve-hook --socket <unix-socket-or-named-pipe>`):
+1. Keeps `WorkspaceSnapshotCache` warm in memory across consecutive hook calls (`refresh_mode="auto"`, achieving sub-25 ms p50 hook latency).
+2. Accepts newline-delimited `{host, workspace_dir, deny_only, payload}` frames over a user-private (`0600`) Unix domain socket / Windows named pipe with strict peer-UID verification and idle auto-shutdown.
+3. Thin `--hook <host> --socket <path>` clients fall back transparently to in-process evaluation (never fail-open) if the daemon socket is absent.
+
+---
+
+## 5. L3 `audit_diff` MCP Integration Recipe
 
 ### Recommended Pattern: OverlayFS `upperdir` -> `changed_paths` (Zero Host `git`)
 
@@ -99,7 +181,7 @@ If `changed_paths` is omitted, `audit_diff` runs hardened `git status --porcelai
 
 ---
 
-## 5. Real Measured Benchmarks (`moonbitlang/openseek`, `v0.2.1`)
+## 6. Real Measured Benchmarks (`moonbitlang/openseek`, `v0.2.1`)
 
 Measured directly on Ubuntu 24.04 Linux against a real shallow clone of [`moonbitlang/openseek`](https://github.com/moonbitlang/openseek) (commit `f57abfd`: **409 `moon.pkg`**, **20 `moon.mod`**, **4,955 tracked files**; **0 false-positive `corrupt_manifest`** across all 429 manifests) using the `openseek` benchmark baseline `v0.2.1` release binaries built with `moonc v1.0.0-rc2` (Ubuntu 24.04 native ELF `latticelog_mcp.exe`: `3,668.6 KiB` / `3,756,632 B` raw, `1,293.1 KiB` / `1,324,145 B` gz9; `latticelog_mcp.wasm` unstripped with embedded `325.2 KiB` / `332,975 B` UI HTML: `1,934.2 KiB` / `1,980,594 B` raw, `603.6 KiB` / `618,122 B` gz9). *(Post-PR `#7` `a067213` release sizes: embedded localized `guard.html` is **`341,949 B`** / **`333.9 KiB`** raw, **`93,021 B`** / **`90.8 KiB`** gz9; `moonc v1.0.0-rc3` unstripped `wasm --release` `latticelog_mcp.wasm` is **`1,845,573 B`** / **`1,802.3 KiB`** / **`1,845.6 KB`** raw, **`557,444 B`** / **`544.4 KiB`** gz9 [Windows `zlib-ng`]; compare bare `wehhew/latticelog` engine under `moonc v1.0.0-rc3 --release --strip` at **`473.5 KB` raw / `181.8 KB` gz9** `wasm-gc` & **`482.6 KB` raw / `199.4 KB` gz9** linear `wasm`.)*
 

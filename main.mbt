@@ -544,9 +544,43 @@ async fn serve_stdio_loop() -> Unit {
 ///|
 async fn main {
   let args = @env.args()
-  if args.length() >= 2 && (args[1] == "--version" || args[1] == "-v") {
-    @stdio.stdout.text.write("\{ServerName} \{ServerVersion}\n") catch { _ => () }
-    return
+  match parse_cli_args(args) {
+    ServeMcp => serve_stdio_loop()
+    ShowVersion =>
+      @stdio.stdout.text.write("\{ServerName} \{ServerVersion}\n") catch {
+        _ => ()
+      }
+    ShowHelp =>
+      @stdio.stdout.text.write(cli_usage_text()) catch { _ => () }
+    RunHook(cfg) => {
+      let code = run_hook_cli(cfg)
+      if code != 0 {
+        @env.exit(code)
+      }
+    }
+    RunAuditDiff(cfg) => {
+      let code = run_audit_diff_cli(cfg)
+      if code != 0 {
+        @env.exit(code)
+      }
+    }
+    CliError(msg, host_opt, is_hook_error) => {
+      match host_opt {
+        Some(host) => {
+          let out = format_hook_fail_closed(host, msg)
+          @stdio.stdout.text.write(out.stringify() + "\n") catch { _ => () }
+          @stdio.stderr.text.write("latticelog-mcp error: \{msg}\n") catch {
+            _ => ()
+          }
+          @env.exit(2)
+        }
+        None => {
+          @stdio.stderr.text.write("latticelog-mcp error: \{msg}\n") catch {
+            _ => ()
+          }
+          @env.exit(if is_hook_error { 2 } else { 1 })
+        }
+      }
+    }
   }
-  serve_stdio_loop()
 }

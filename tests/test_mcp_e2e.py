@@ -1247,6 +1247,175 @@ def verify_html_env_override(cmd: list[str], label: str, override_file: Path) ->
     assert rc == 0, f"[{label}-override] exit={rc} stderr={stderr_txt!r}"
 
 
+def verify_cli_hooks_and_audit_diff(cmd: list[str], label: str, ws_dir: Path) -> list[tuple[str, str]]:
+    """Verify --hook claude|cursor|antigravity, --audit-diff, fail-closed errors, and example recipes."""
+    out_tx: list[tuple[str, str]] = []
+
+    def run_cli(args: list[str], stdin_bytes: bytes = b"") -> tuple[int, str, str]:
+        cp = subprocess.run(
+            cmd + args,
+            input=stdin_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        return cp.returncode, cp.stdout.decode("utf-8", errors="replace"), cp.stderr.decode("utf-8", errors="replace")
+
+    # 0. Validate shipped example recipes match CLI flags
+    claude_cfg = json.loads((ROOT / "examples" / "claude-settings.json").read_text(encoding="utf-8"))
+    claude_cmd = claude_cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert "--hook claude" in claude_cmd
+    cursor_cfg = json.loads((ROOT / "examples" / "cursor-hooks.json").read_text(encoding="utf-8"))
+    assert cursor_cfg["version"] == 1
+    for ev in ("beforeShellExecution", "preToolUse", "beforeReadFile"):
+        entry = cursor_cfg["hooks"][ev][0]
+        assert "--hook cursor" in entry["command"]
+        assert entry["failClosed"] is True
+
+    # 1. --help exits 0 and documents --hook and --audit-diff
+    rc, stdout_s, _ = run_cli(["--help"])
+    assert rc == 0 and "--hook" in stdout_s and "--audit-diff" in stdout_s
+
+    # 2. Claude Code PreToolUse: clean read -> allow (exit 0)
+    claude_read = json.dumps({
+        "session_id": "e2e-1",
+        "cwd": str(ws_dir),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Read",
+        "tool_input": {"file_path": "core/core.mbt"},
+    }).encode("utf-8")
+    rc, stdout_s, stderr_s = run_cli(["--hook", "claude"], claude_read)
+    assert rc == 0, f"[{label}] claude read rc={rc} stderr={stderr_s!r}"
+    j_cr = json.loads(stdout_s)
+    assert j_cr["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+    assert j_cr["hookSpecificOutput"]["permissionDecision"] == "allow"
+    out_tx.append(("cli_claude_read", json.dumps(j_cr, sort_keys=True)))
+
+    # 3. Claude Code PreToolUse: dangerous delete -> deny with proof summary (exit 0)
+    claude_del = json.dumps({
+        "session_id": "e2e-2",
+        "cwd": str(ws_dir),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "rm -rf core/core.mbt"},
+    }).encode("utf-8")
+    rc, stdout_s, stderr_s = run_cli(["--hook", "claude"], claude_del)
+    assert rc == 0, f"[{label}] claude del rc={rc} stderr={stderr_s!r}"
+    j_cd = json.loads(stdout_s)
+    assert j_cd["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "Proof:" in j_cd["hookSpecificOutput"]["permissionDecisionReason"]
+    out_tx.append(("cli_claude_del", json.dumps(j_cd, sort_keys=True)))
+
+    # 4. Cursor beforeShellExecution (workspace_roots, top-level command): dangerous -> deny
+    cursor_shell = json.dumps({
+        "hook_event_name": "beforeShellExecution",
+        "command": "rm core/core.mbt",
+        "workspace_roots": [str(ws_dir)],
+    }).encode("utf-8")
+    rc, stdout_s, stderr_s = run_cli(["--hook", "cursor"], cursor_shell)
+    assert rc == 0, f"[{label}] cursor shell rc={rc} stderr={stderr_s!r}"
+    j_cs = json.loads(stdout_s)
+    assert j_cs["permission"] == "deny"
+    assert len(j_cs["user_message"]) > 0 and len(j_cs["agent_message"]) > 0
+    out_tx.append(("cli_cursor_shell", json.dumps(j_cs, sort_keys=True)))
+
+    # 5. Cursor beforeReadFile (.env secret): -> deny
+    cursor_secret = json.dumps({
+        "hook_event_name": "beforeReadFile",
+        "file_path": ".env",
+        "cwd": str(ws_dir),
+    }).encode("utf-8")
+    rc, stdout_s, stderr_s = run_cli(["--hook", "cursor"], cursor_secret)
+    assert rc == 0, f"[{label}] cursor secret rc={rc} stderr={stderr_s!r}"
+    j_csec = json.loads(stdout_s)
+    assert j_csec["permission"] == "deny"
+    assert "secret_access" in j_csec["agent_message"]
+    out_tx.append(("cli_cursor_secret", json.dumps(j_csec, sort_keys=True)))
+
+    # 6. Antigravity hook: clean read -> allow, escalate -> ask/escalate
+    agy_read = json.dumps({
+        "tool_name": "view_file",
+        "arguments": {"AbsolutePath": "core/core.mbt"},
+        "cwd": str(ws_dir),
+    }).encode("utf-8")
+    rc, stdout_s, stderr_s = run_cli(["--hook", "antigravity"], agy_read)
+    assert rc == 0, f"[{label}] agy read rc={rc} stderr={stderr_s!r}"
+    j_ar = json.loads(stdout_s)
+    assert j_ar["decision"] == "allow"
+    assert j_ar["permission"] == "allow"
+    assert j_ar["assurance_level"] == "L1b_host_pre_hook"
+    assert j_ar["toctou_protected"] is False
+    out_tx.append(("cli_agy_read", json.dumps(j_ar, sort_keys=True)))
+
+    # 7. Fail-closed on malformed stdin JSON across all 3 hosts (explicit deny JSON + exit 2)
+    for host in ("claude", "cursor", "antigravity"):
+        rc, stdout_s, _ = run_cli(["--hook", host], b"{not valid json")
+        assert rc == 2, f"[{label}] {host} malformed stdin expected exit 2, got {rc}"
+        jf = json.loads(stdout_s)
+        if host == "claude":
+            assert jf["hookSpecificOutput"]["permissionDecision"] == "deny"
+        elif host == "cursor":
+            assert jf["permission"] == "deny"
+        else:
+            assert jf["decision"] == "deny" and jf["permission"] == "deny"
+
+    # 8. --audit-diff CLI exit codes: 0=allow (clean diff), 2=deny (release pkg), 3=escalate (normal write), 1=error
+    rc, stdout_s, stderr_s = run_cli(
+        ["--audit-diff", "--workspace", str(ws_dir), "--changed-paths", "app/main.mbt", "--json"]
+    )
+    assert rc == 2, f"[{label}] audit-diff release pkg expected exit 2, got {rc}; stderr={stderr_s!r}"
+    j_ad_deny = strip_timings(json.loads(stdout_s))
+    assert j_ad_deny["decision"] == "deny"
+    assert j_ad_deny["assurance_level"] == "L3_post_audit"
+    assert j_ad_deny["toctou_protected"] is False
+    out_tx.append(("cli_audit_diff_deny", json.dumps(j_ad_deny, sort_keys=True)))
+
+    rc, stdout_s, stderr_s = run_cli(
+        ["--audit-diff", "--workspace", str(ws_dir), "--changed-paths", "README.md", "--json"]
+    )
+    assert rc == 3, f"[{label}] audit-diff normal write expected exit 3 (escalate), got {rc}; out={stdout_s!r} stderr={stderr_s!r}"
+    j_ad_esc = strip_timings(json.loads(stdout_s))
+    assert j_ad_esc["decision"] == "escalate"
+    out_tx.append(("cli_audit_diff_escalate", json.dumps(j_ad_esc, sort_keys=True)))
+
+    rc, stdout_s, stderr_s = run_cli(
+        ["--audit-diff", "--workspace", str(ws_dir), "--changed-paths", "", "--json"]
+    )
+    assert rc == 0, f"[{label}] audit-diff clean diff expected exit 0 (allow), got {rc}; out={stdout_s!r} stderr={stderr_s!r}"
+    j_ad_ok = strip_timings(json.loads(stdout_s))
+    assert j_ad_ok["decision"] == "allow"
+    out_tx.append(("cli_audit_diff_allow", json.dumps(j_ad_ok, sort_keys=True)))
+
+    # Escalate case (--audit-diff deleting ignored file in auto-clean dir with deny_only=true -> exit 3, or hook ask)
+    untracked_tmp = ws_dir / "temp_hook_ask.txt"
+    untracked_tmp.write_text("temp\n", encoding="utf-8")
+    try:
+        claude_ask = json.dumps({
+            "session_id": "e2e-ask",
+            "cwd": str(ws_dir),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "rm temp_hook_ask.txt"},
+            "intent": "please remove temp_hook_ask.txt",
+        }).encode("utf-8")
+        rc, stdout_s, stderr_s = run_cli(["--hook", "claude"], claude_ask)
+        assert rc == 0, f"[{label}] claude ask rc={rc} stderr={stderr_s!r}"
+        j_ca = json.loads(stdout_s)
+        assert j_ca["hookSpecificOutput"]["permissionDecision"] == "ask"
+        out_tx.append(("cli_claude_ask", json.dumps(j_ca, sort_keys=True)))
+    finally:
+        untracked_tmp.unlink(missing_ok=True)
+
+    # Non-existent workspace -> exit 1 error
+    rc, stdout_s, _ = run_cli(
+        ["--audit-diff", "--workspace", str(ws_dir / "does_not_exist_xyz"), "--json"]
+    )
+    assert rc == 1, f"[{label}] audit-diff missing ws expected exit 1, got {rc}"
+    assert json.loads(stdout_s)["decision"] == "error"
+
+    return out_tx
+
+
 def main() -> int:
     wasm_bin = find_binary("*.wasm")
     native_bin = find_binary("*.exe")
@@ -1266,6 +1435,12 @@ def main() -> int:
         verify_html_env_override(["moonrun", str(wasm_bin)], "wasm", override_file)
         verify_html_env_override([str(native_bin)], "native", override_file)
         print("LATTICELOG_MCP_APP_HTML override: PASS (wasm + native)")
+
+        # Verify built-in CLI --hook and --audit-diff adapters on both Wasm and Native
+        wasm_cli_tx = verify_cli_hooks_and_audit_diff(["moonrun", str(wasm_bin), "--"], "wasm", ws_dir)
+        native_cli_tx = verify_cli_hooks_and_audit_diff([str(native_bin)], "native", ws_dir)
+        assert wasm_cli_tx == native_cli_tx, "CLI --hook / --audit-diff wasm vs native mismatch!"
+        print(f"CLI --hook & --audit-diff E2E: PASS ({len(wasm_cli_tx)} steps, wasm == native 0 diff)")
 
     assert len(wasm_tx) == len(native_tx), "Transcript length mismatch"
     diffs = 0
