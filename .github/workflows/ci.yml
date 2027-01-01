@@ -92,6 +92,7 @@ jobs:
           echo "$PKG_OUT"
           echo "$PKG_OUT" | grep -qx "main.mbt"
           echo "$PKG_OUT" | grep -qx "moon.mod"
+          echo "$PKG_OUT" | grep -qx "THIRD_PARTY_NOTICES.md"
           echo "$PKG_OUT" | grep -E "node_modules|ui/dist|^npm/|^scripts/|\.tgz$" && exit 1 || true
 
   verify-macos:

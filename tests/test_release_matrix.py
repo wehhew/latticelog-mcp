@@ -34,9 +34,9 @@ class ReleaseMatrixTests(unittest.TestCase):
             "for pkg_base in mcp-linux-x64 mcp-linux-arm64 mcp-darwin-arm64 mcp-win32-x64 mcp;",
             text,
         )
-        # Both POSIX and Windows archive steps must bundle THIRD_PARTY_NOTICES.md when present
-        self.assertIn("if [ -f THIRD_PARTY_NOTICES.md ]; then", text)
-        self.assertIn('if (Test-Path "THIRD_PARTY_NOTICES.md") {', text)
+        # Both POSIX and Windows archive steps must fail-closed if THIRD_PARTY_NOTICES.md is missing
+        self.assertIn("test -f THIRD_PARTY_NOTICES.md ||", text)
+        self.assertIn('if (-not (Test-Path "THIRD_PARTY_NOTICES.md")) { throw', text)
 
     def test_ci_workflow_4_platforms_and_exact_count(self) -> None:
         text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(
@@ -47,6 +47,7 @@ class ReleaseMatrixTests(unittest.TestCase):
         for pkg in EXPECTED_NPM_PKGS:
             self.assertIn(f'"{pkg}"', text)
         self.assertIn("Object.keys(opt).length !== expected.length", text)
+        self.assertIn('echo "$PKG_OUT" | grep -qx "THIRD_PARTY_NOTICES.md"', text)
 
     def test_npm_meta_package_and_launcher_4_platforms(self) -> None:
         mod_text = (REPO_ROOT / "moon.mod").read_text(encoding="utf-8")
@@ -181,7 +182,7 @@ class ReleaseMatrixTests(unittest.TestCase):
         self.assertIn("yuxuan-fan/moonmark", toml_src)
         self.assertIn("MIT", toml_src)
         mod_text = (REPO_ROOT / "moon.mod").read_text(encoding="utf-8")
-        self.assertIn('"wehhew/latticelog@0.2.2"', mod_text)
+        self.assertIn('"wehhew/latticelog@0.3.0"', mod_text)
         self.assertNotIn("moonmark", mod_text)
 
 

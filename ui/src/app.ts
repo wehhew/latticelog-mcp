@@ -11,7 +11,7 @@ type Lang = "zh" | "en";
 type ProofViewMode = "svg" | "tree" | "json";
 type WorkbenchTab = "scan" | "diff" | "custom";
 
-const APP_VERSION = "0.2.2";
+const APP_VERSION = "0.3.0";
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 type ProofDag = ProofDagData;

@@ -1,9 +1,9 @@
 name = "wehhew/latticelog_mcp"
 
-version = "0.2.2"
+version = "0.3.0"
 
 import {
-  "wehhew/latticelog@0.2.2",
+  "wehhew/latticelog@0.3.0",
 }
 
 readme = "README.md"

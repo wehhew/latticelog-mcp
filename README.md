@@ -1,18 +1,18 @@
-# `wehhew/latticelog_mcp` (`v0.2.2`)
+# `wehhew/latticelog_mcp` (`v0.3.0`)
 
 **English** | [简体中文](README.zh-CN.md)
 
-Zero-dependency Wasm/Native MCP neuro-symbolic guardrail server & interactive **MCP Apps (SEP-1865)** UI powered by [`wehhew/latticelog@0.2.2`](https://mooncakes.io/docs/wehhew/latticelog).
+Zero-dependency Wasm/Native MCP neuro-symbolic guardrail server & interactive **MCP Apps (SEP-1865)** UI powered by [`wehhew/latticelog@0.3.0`](https://mooncakes.io/docs/wehhew/latticelog).
 
 [![Live Playground](https://img.shields.io/badge/Playground-Agent_Workspace_Guard-0D9488)](https://wehhew.github.io/latticelog/playground/?preset=guard&lang=en)
-[![mooncakes.io](https://img.shields.io/badge/mooncakes.io-wehhew%2Flatticelog__mcp%400.2.2-7B61FF)](https://mooncakes.io/docs/wehhew/latticelog_mcp)
+[![mooncakes.io](https://img.shields.io/badge/mooncakes.io-wehhew%2Flatticelog__mcp%400.3.0-7B61FF)](https://mooncakes.io/docs/wehhew/latticelog_mcp)
 [![Core Engine](https://img.shields.io/badge/Core_Engine-wehhew%2Flatticelog-2563EB)](https://github.com/wehhew/latticelog)
 [![OpenSeek Benchmark](https://img.shields.io/badge/Benchmark-openseek--guard--bench-0EA5E9)](https://github.com/wehhew/openseek-guard-bench)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 - **Try in browser (5 sec, zero install)**: [Live Browser Playground (EN)](https://wehhew.github.io/latticelog/playground/?lang=en) · [Agent Workspace Guard Preset](https://wehhew.github.io/latticelog/playground/?preset=guard&lang=en) (100% offline Lattice Datalog + SVG Proof DAG)
-- **Package registry**: [`wehhew/latticelog_mcp@0.2.2`](https://mooncakes.io/docs/wehhew/latticelog_mcp) (`moonx wehhew/latticelog_mcp@0.2.2`, ~**103 ms** warm start, 0 stray `stdout` bytes); or build locally from source via `moon build` below
-- **Ecosystem**: Core engine [`wehhew/latticelog`](https://github.com/wehhew/latticelog) · JS/TS SDK [`@latticelog/core@0.2.3`](https://www.npmjs.com/package/@latticelog/core) · [Ecosystem Overview](https://wehhew.github.io/latticelog/guides/07-ecosystem-overview/) · Host pre-hook benchmark [`wehhew/openseek-guard-bench`](https://github.com/wehhew/openseek-guard-bench)
+- **Package registry**: [`wehhew/latticelog_mcp@0.3.0`](https://mooncakes.io/docs/wehhew/latticelog_mcp) (`moonx wehhew/latticelog_mcp@0.3.0`, ~**103 ms** warm start, 0 stray `stdout` bytes); or build locally from source via `moon build` below
+- **Ecosystem**: Core engine [`wehhew/latticelog@0.3.0`](https://github.com/wehhew/latticelog) · JS/TS SDK [`@latticelog/core@0.3.0`](https://www.npmjs.com/package/@latticelog/core) · [Ecosystem Overview](https://wehhew.github.io/latticelog/guides/07-ecosystem-overview/) · Host pre-hook benchmark [`wehhew/openseek-guard-bench`](https://github.com/wehhew/openseek-guard-bench)
 
 ![LatticeLog Guard v0.2.1 Carbon Graphite MCP App demo: SBOM DENY -> Pure-SVG Why-Provenance Proof DAG -> fork() What-If DENY to ALLOW with parent_isolated=true -> L3 audit_diff Post-Audit](docs/assets/guard-demo.gif)
 
@@ -30,13 +30,13 @@ Three installation options are supported — **no MoonBit toolchain required** w
 | --- | --- | --- |
 | **`npx -y @latticelog/mcp`** *(zero MoonBit install)* | Node.js >= 18 | Resolves the prebuilt native binary from platform `optionalDependencies` (`linux-x64`, `linux-arm64`, `darwin-arm64`, `win32-x64`) with zero postinstall network downloads. |
 | **Prebuilt GitHub Release binary** | None | Download `latticelog-mcp-<platform>.tar.gz` / `.zip` + `SHA256SUMS.txt` from [GitHub Releases](https://github.com/wehhew/latticelog-mcp/releases) and point `"command"` to the binary path. |
-| **`moonx wehhew/latticelog_mcp@0.2.2`** | [MoonBit CLI](https://www.moonbitlang.com/) | Runs the published `mooncakes.io` Wasm package via `moonx` (on Windows GUI apps that do not inherit user `PATH`, use `%USERPROFILE%\.moon\bin\moonx.exe`). |
+| **`moonx wehhew/latticelog_mcp@0.3.0`** | [MoonBit CLI](https://www.moonbitlang.com/) | Runs the published `mooncakes.io` Wasm package via `moonx` (on Windows GUI apps that do not inherit user `PATH`, use `%USERPROFILE%\.moon\bin\moonx.exe`). |
 
 > **Transport & UI Scope**: Communicates strictly over NDJSON stdio (single-line JSON-RPC 2.0, **never** `Content-Length` headers). **The interactive SEP-1865 UI panel (`ui://latticelog/guard.html`) targets SEP-1865 MCP Apps hosts and the Antigravity plugin (`examples/antigravity-plugin/`); OpenSeek (`2026-07-28`), Claude Desktop, and Cursor consume the MCP tools over standard NDJSON stdio.**
 
 ### 1. Claude Desktop (Standard NDJSON Stdio MCP Tools)
 
-Add to `claude_desktop_config.json` (zero MoonBit install via `npx`; or use `"command": "moonx", "args": ["wehhew/latticelog_mcp@0.2.2"]` or a standalone GitHub Release binary path):
+Add to `claude_desktop_config.json` (zero MoonBit install via `npx`; or use `"command": "moonx", "args": ["wehhew/latticelog_mcp@0.3.0"]` or a standalone GitHub Release binary path):
 
 ```json
 {
@@ -73,7 +73,7 @@ mkdir -p ~/.gemini/config/plugins
 cp -R examples/antigravity-plugin/latticelog-guard ~/.gemini/config/plugins/latticelog-guard
 ```
 
-*(Windows: copy to `%USERPROFILE%\.gemini\config\plugins\latticelog-guard\`; see the [plugin README](examples/antigravity-plugin/latticelog-guard/README.md) for local `v0.2.2` binary & hot-reload setup.)*
+*(Windows: copy to `%USERPROFILE%\.gemini\config\plugins\latticelog-guard\`; see the [plugin README](examples/antigravity-plugin/latticelog-guard/README.md) for local `v0.3.0` binary & hot-reload setup.)*
 
 ### 4. OpenSeek (Stateless MCP `2026-07-28` Stdio Tools, Zero Downgrade)
 

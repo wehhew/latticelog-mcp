@@ -1,7 +1,7 @@
 {
   "name": "latticelog-guard",
   "displayName": "LatticeLog Guard",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "基于 wehhew/latticelog 的零依赖 Wasm/Native 神经符号策略、SBOM 供应链、RBAC 权限与工作区安全护栏（内置交互式 Proof DAG 因果图与 What-If 反事实模拟面板） | Zero-dependency neuro-symbolic policy, SBOM, RBAC, and workspace guardrail with interactive Proof DAG & What-If UI.",
   "author": {
     "name": "wehhew",

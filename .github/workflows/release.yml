@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version override (without leading v, e.g. 0.2.2; defaults to moon.mod version)"
+        description: "Release version override (without leading v, e.g. 0.3.0; defaults to moon.mod version)"
         required: false
         type: string
       publish_npm:
@@ -205,12 +205,9 @@ jobs:
         if: matrix.archive_kind == 'tar'
         run: |
           mkdir -p _build/release-archives
-          cp LICENSE README.md "_build/release-stage/${{ matrix.platform }}/"
-          ARCHIVE_FILES=("${{ matrix.bin_name }}" LICENSE README.md)
-          if [ -f THIRD_PARTY_NOTICES.md ]; then
-            cp THIRD_PARTY_NOTICES.md "_build/release-stage/${{ matrix.platform }}/"
-            ARCHIVE_FILES+=(THIRD_PARTY_NOTICES.md)
-          fi
+          test -f THIRD_PARTY_NOTICES.md || { echo "Missing required THIRD_PARTY_NOTICES.md" >&2; exit 1; }
+          cp LICENSE README.md THIRD_PARTY_NOTICES.md "_build/release-stage/${{ matrix.platform }}/"
+          ARCHIVE_FILES=("${{ matrix.bin_name }}" LICENSE README.md THIRD_PARTY_NOTICES.md)
           if [ "${{ matrix.strip_mode }}" = "darwin" ]; then
             COPYFILE_DISABLE=1 tar --no-xattrs -C "_build/release-stage/${{ matrix.platform }}" -czf "_build/release-archives/${{ matrix.archive_name }}" \
               "${ARCHIVE_FILES[@]}"
@@ -225,16 +222,14 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path "_build/release-archives" | Out-Null
-          Copy-Item LICENSE, README.md "_build/release-stage/${{ matrix.platform }}/"
+          if (-not (Test-Path "THIRD_PARTY_NOTICES.md")) { throw "Missing required THIRD_PARTY_NOTICES.md" }
+          Copy-Item LICENSE, README.md, THIRD_PARTY_NOTICES.md "_build/release-stage/${{ matrix.platform }}/"
           $archivePaths = @(
             "_build/release-stage/${{ matrix.platform }}/${{ matrix.bin_name }}",
             "_build/release-stage/${{ matrix.platform }}/LICENSE",
-            "_build/release-stage/${{ matrix.platform }}/README.md"
+            "_build/release-stage/${{ matrix.platform }}/README.md",
+            "_build/release-stage/${{ matrix.platform }}/THIRD_PARTY_NOTICES.md"
           )
-          if (Test-Path "THIRD_PARTY_NOTICES.md") {
-            Copy-Item "THIRD_PARTY_NOTICES.md" "_build/release-stage/${{ matrix.platform }}/"
-            $archivePaths += "_build/release-stage/${{ matrix.platform }}/THIRD_PARTY_NOTICES.md"
-          }
           Compress-Archive -Force `
             -Path $archivePaths `
             -DestinationPath "_build/release-archives/${{ matrix.archive_name }}"
