@@ -236,10 +236,10 @@ class McpClient:
             {
                 "protocolVersion": "2025-11-25",
                 "capabilities": {},
-                "clientInfo": {"name": "latticelog-mcp-stress", "version": "0.2.2"},
+                "clientInfo": {"name": "latticelog-mcp-stress", "version": "0.3.0"},
             },
         )
-        assert resp["result"]["serverInfo"]["version"] == "0.2.2"
+        assert resp["result"]["serverInfo"]["version"] == "0.3.0"
         self.notify("notifications/initialized", {})
         return dt_ms
 
@@ -1747,7 +1747,7 @@ def main() -> int:
 
     report: dict[str, Any] = {
         "schema": "latticelog_mcp.stress.v1",
-        "version": "0.2.2",
+        "version": "0.3.0",
         "mode": "quick" if args.quick else "full",
         "fingerprint": collect_fingerprint(),
         "results": {},

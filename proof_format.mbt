@@ -1,6 +1,6 @@
 ///|
 /// Proof DAG pruner & human/LLM-readable causal chain renderer.
-/// Handles all 6 node kinds emitted by `wehhew/latticelog@0.2.2`:
+/// Handles all 6 node kinds emitted by `wehhew/latticelog@0.3.0`:
 /// `EdbFact`, `RuleDerivation`, `LatticeJoin`, `Widened`, `Narrowed`, `NegatedAbsence`.
 
 ///|

@@ -14,7 +14,7 @@
  *   node scripts/package_npm_mcp.mjs --current-binary _build/native/release/build/latticelog_mcp.exe --pack --smoke
  *
  *   # Release workflow staging & packing all 4 platforms strictly:
- *   node scripts/package_npm_mcp.mjs --version 0.2.2 --require-all-platforms \
+ *   node scripts/package_npm_mcp.mjs --version 0.3.0 --require-all-platforms \
  *     --binary linux-x64=... --binary linux-arm64=... --binary darwin-arm64=... \
  *     --binary win32-x64=... --pack --smoke
  */
@@ -587,7 +587,10 @@ function stagePackages(version, outDir, binaries, requireAllPlatforms) {
 
   const licensePath = path.join(REPO_ROOT, "LICENSE");
   const noticesPath = path.join(REPO_ROOT, "THIRD_PARTY_NOTICES.md");
-  const hasNotices = fs.existsSync(noticesPath);
+  if (!fs.existsSync(noticesPath)) {
+    throw new Error(`Missing required attribution file: ${noticesPath}`);
+  }
+  const hasNotices = true;
   const stagedDirs = [];
 
   // 1. Stage meta-package `@latticelog/mcp`
